@@ -4,7 +4,8 @@
 # LICENSE file in the root directory of this source tree.
 
 """The SparseCore row-wise Adagrad kernel's FP16 stochastic writeback, on CPU: the
-rounding and the random bits it draws (the kernel itself needs a SparseCore)."""
+rounding and the random bits it draws (the kernel itself needs a SparseCore), and
+the round-to-nearest FP16 rounding of initialized tables."""
 
 import unittest
 
@@ -15,6 +16,7 @@ from recir.ops.pallas.embeddings.sparsecore_rowwise_adagrad import (
     _hash32,
     _stochastic_round_fp16,
     fp16_rounding_key,
+    round_fp16_nearest,
 )
 
 _DRAWS = 8192
@@ -35,6 +37,7 @@ class StochasticRoundFp16Test(unittest.TestCase):
             [
                 rng.uniform(-0.05, 0.05, 24),  # embedding-scale normals
                 rng.uniform(-(2.0**-14), 2.0**-14, 8),  # FP16 subnormals
+                [2.0**-26, -1e-30, 1e-40],  # below half the smallest subnormal
                 rng.uniform(1000, 60000, 4),
             ]
         ).astype(np.float32)
@@ -82,6 +85,40 @@ class StochasticRoundFp16Test(unittest.TestCase):
             np.broadcast_to(
                 values.astype(np.float16).astype(np.float32), rounded.shape
             ),
+        )
+
+
+class RoundFp16NearestTest(unittest.TestCase):
+    def _assert_matches_numpy(self, values: np.ndarray) -> None:
+        values = values.astype(np.float32)
+        rounded = np.asarray(jax.jit(round_fp16_nearest)(jnp.asarray(values)))
+        np.testing.assert_array_equal(
+            rounded.view(np.int32),
+            values.astype(np.float16).astype(np.float32).view(np.int32),
+        )
+
+    def test_uniform_values_match_numpy(self) -> None:
+        rng = np.random.default_rng(0)
+        for bound in (2.357e-5, 5.59e-5, 3.162e-3, 0.05):
+            self._assert_matches_numpy(rng.uniform(-bound, bound, 100_000))
+
+    def test_edge_values_match_numpy(self) -> None:
+        self._assert_matches_numpy(
+            np.array(
+                [
+                    2.0**-24,
+                    2.0**-25,
+                    3 * 2.0**-25,
+                    2.0**-14,
+                    np.nextafter(np.float32(2.0**-14), np.float32(0)),
+                    65504.0,
+                    65520.0,
+                    1e6,
+                    -0.0,
+                    np.inf,
+                    np.nan,
+                ]
+            )
         )
 
 

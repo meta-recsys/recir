@@ -65,14 +65,21 @@ def _stochastic_round_fp16(x: jax.Array, bits: jax.Array) -> jax.Array:
         (i + jax.lax.shift_right_logical(bits, jnp.int32(19))) & jnp.int32(-0x2000),
         jnp.float32,
     )
-    # FP16 subnormals (|x| < 2**-14) are multiples of 2**-24.
-    t = jax.lax.bitcast_convert_type(a, jnp.float32) * jnp.float32(2**24)
-    whole = t.astype(jnp.int32)
-    u = jax.lax.shift_right_logical(bits, jnp.int32(8)).astype(
+    # FP16 subnormals (|x| < 2**-14) are multiples of 2**-24: keep the mantissa bits
+    # above that scale, and round up with probability equal to the bits below it.
+    # Integer ops only: SparseCore's float-to-int convert rounds instead of truncating.
+    shift = jnp.int32(126) - jax.lax.shift_right_logical(a, jnp.int32(23))
+    m = jnp.where(
+        (a >= jnp.int32(0x800000)) & (shift <= 31),
+        (a & jnp.int32(0x7FFFFF)) | jnp.int32(0x800000),
+        jnp.int32(0),
+    )
+    shift = jnp.clip(shift, 1, 31)
+    mask = jax.lax.shift_left(jnp.int32(1), shift) - jnp.int32(1)
+    up = ((bits & mask) < (m & mask)).astype(jnp.int32)
+    sub = (jax.lax.shift_right_logical(m, shift) + up).astype(
         jnp.float32
     ) * jnp.float32(2**-24)
-    up = (u < t - whole.astype(jnp.float32)).astype(jnp.int32)
-    sub = (whole + up).astype(jnp.float32) * jnp.float32(2**-24)
     y = jnp.where(a >= jnp.int32(0x38800000), normal, jnp.where(i < 0, -sub, sub))
     # Above 65504: 65520 and beyond convert to infinity, the rest to 65504.
     big = jnp.where(
@@ -80,6 +87,37 @@ def _stochastic_round_fp16(x: jax.Array, bits: jax.Array) -> jax.Array:
     )
     y = jnp.where(a > jnp.int32(0x477FE000), jnp.where(i < 0, -big, big), y)
     return jnp.where(a >= jnp.int32(0x7F800000), x, y)
+
+
+def round_fp16_nearest(x: jax.Array) -> jax.Array:
+    """FP32 values rounded to the nearest FP16 value (ties to even); the result stays
+    FP32 and equals numpy's float16 round trip, subnormals, overflow and NaN included.
+
+    Done in integer bit math because XLA may elide an ``astype(float16)`` round trip.
+    """
+    i = jax.lax.bitcast_convert_type(x, jnp.int32)
+    a = i & jnp.int32(0x7FFFFFFF)
+    # FP16 normals keep 10 of FP32's 23 mantissa bits; 65520 and beyond become inf.
+    lsb = jax.lax.shift_right_logical(a, jnp.int32(13)) & jnp.int32(1)
+    normal = (a + jnp.int32(0xFFF) + lsb) & jnp.int32(-0x2000)
+    normal = jnp.where(normal >= jnp.int32(0x47800000), jnp.int32(0x7F800000), normal)
+    # FP16 subnormals (|x| < 2**-14) are multiples of 2**-24: round the mantissa
+    # shifted to that scale.
+    shift = jnp.clip(
+        jnp.int32(126) - jax.lax.shift_right_logical(a, jnp.int32(23)), 1, 25
+    )
+    m = (a & jnp.int32(0x7FFFFF)) | jnp.int32(0x800000)
+    q = jax.lax.shift_right_logical(m, shift)
+    rem = m & (jax.lax.shift_left(jnp.int32(1), shift) - jnp.int32(1))
+    half = jax.lax.shift_left(jnp.int32(1), shift - jnp.int32(1))
+    up = (rem > half) | ((rem == half) & ((q & jnp.int32(1)) == jnp.int32(1)))
+    q = q + up.astype(jnp.int32)
+    sub = jax.lax.bitcast_convert_type(
+        q.astype(jnp.float32) * jnp.float32(2**-24), jnp.int32
+    )
+    y = jnp.where(a >= jnp.int32(0x38800000), normal, sub)
+    y = jnp.where(a >= jnp.int32(0x7F800000), a, y)
+    return jax.lax.bitcast_convert_type(y | (i ^ a), jnp.float32)
 
 
 def fp16_rounding_key(counter: jax.Array, stream: int, device: jax.Array) -> jax.Array:

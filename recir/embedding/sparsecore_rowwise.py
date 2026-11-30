@@ -42,6 +42,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
 from recir.ops.pallas.embeddings.sparsecore_rowwise_adagrad import (
     fp16_rounding_key,
+    round_fp16_nearest,
     rowwise_adagrad_update,
 )
 
@@ -425,9 +426,7 @@ class SparseCoreRowwiseTables:
                 if self._tables[sub.table].fp16:
                     ev = self.ev_w[sub.stack]
                     self.ev_w[sub.stack] = jax.jit(
-                        lambda v: v._replace(
-                            table=v.table.astype(jnp.float16).astype(jnp.float32)
-                        ),
+                        lambda v: v._replace(table=round_fp16_nearest(v.table)),
                         donate_argnums=0,
                         out_shardings=_keep_formats(ev),
                     )(ev)
