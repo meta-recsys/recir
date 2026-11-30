@@ -65,14 +65,21 @@ def _stochastic_round_fp16(x: jax.Array, bits: jax.Array) -> jax.Array:
         (i + jax.lax.shift_right_logical(bits, jnp.int32(19))) & jnp.int32(-0x2000),
         jnp.float32,
     )
-    # FP16 subnormals (|x| < 2**-14) are multiples of 2**-24.
-    t = jax.lax.bitcast_convert_type(a, jnp.float32) * jnp.float32(2**24)
-    whole = t.astype(jnp.int32)
-    u = jax.lax.shift_right_logical(bits, jnp.int32(8)).astype(
+    # FP16 subnormals (|x| < 2**-14) are multiples of 2**-24: keep the mantissa bits
+    # above that scale, and round up with probability equal to the bits below it.
+    # Integer ops only: SparseCore's float-to-int convert rounds instead of truncating.
+    shift = jnp.int32(126) - jax.lax.shift_right_logical(a, jnp.int32(23))
+    m = jnp.where(
+        (a >= jnp.int32(0x800000)) & (shift <= 31),
+        (a & jnp.int32(0x7FFFFF)) | jnp.int32(0x800000),
+        jnp.int32(0),
+    )
+    shift = jnp.clip(shift, 1, 31)
+    mask = jax.lax.shift_left(jnp.int32(1), shift) - jnp.int32(1)
+    up = ((bits & mask) < (m & mask)).astype(jnp.int32)
+    sub = (jax.lax.shift_right_logical(m, shift) + up).astype(
         jnp.float32
     ) * jnp.float32(2**-24)
-    up = (u < t - whole.astype(jnp.float32)).astype(jnp.int32)
-    sub = (whole + up).astype(jnp.float32) * jnp.float32(2**-24)
     y = jnp.where(a >= jnp.int32(0x38800000), normal, jnp.where(i < 0, -sub, sub))
     # Above 65504: 65520 and beyond convert to infinity, the rest to 65504.
     big = jnp.where(

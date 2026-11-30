@@ -37,6 +37,7 @@ class StochasticRoundFp16Test(unittest.TestCase):
             [
                 rng.uniform(-0.05, 0.05, 24),  # embedding-scale normals
                 rng.uniform(-(2.0**-14), 2.0**-14, 8),  # FP16 subnormals
+                [2.0**-26, -1e-30, 1e-40],  # below half the smallest subnormal
                 rng.uniform(1000, 60000, 4),
             ]
         ).astype(np.float32)
