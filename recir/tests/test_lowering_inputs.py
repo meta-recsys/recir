@@ -29,13 +29,9 @@ from recir.observability.lowering_observer import SnapshotLoweringObserver
 from recir.passes.iter_graph_module import IterGraphModule
 from recir.pipeline import build_pipeline, PipelinedGraphModule, SteadyStateGraphModule
 from recir.pipeline_strategies import sdd_pipeline_config
-from recir.tests.test_utils import _graph, _NoopBackend, _region_graph, _twelve_ops
+from recir.tests.test_utils import _graph, _NoopBackend, _region_graph, _two_runs
 from torch import fx
 from torch.fx.experimental.proxy_tensor import make_fx
-
-
-def _two_runs(x: torch.Tensor) -> torch.Tensor:
-    return _twelve_ops(_twelve_ops(x))
 
 
 def _pipeline() -> PipelinedGraphModule:
@@ -206,7 +202,7 @@ class LifecycleTest(unittest.TestCase):
         observer = _recorder()
         lower_inputs(_graph(), _extract_once, observer)
         self.assertEqual(
-            _events(observer),
+            _events(observer)[:2],
             [("input", "whole"), ("subgraph_extracted", "whole")],
         )
 
@@ -217,6 +213,15 @@ class LifecycleTest(unittest.TestCase):
             [e for e in _events(observer) if e[0] == "input"],
             [("input", "setup"), ("input", "main"), ("input", "cleanup")],
         )
+
+    def test_lowered_reports_the_result(self) -> None:
+        observer = _recorder()
+        result = lower_inputs(_graph(), _extract_once, observer)
+        self.assertEqual(
+            _events(observer),
+            [("input", "whole"), ("subgraph_extracted", "whole"), ("lowered", "whole")],
+        )
+        observer.lowered.assert_called_once_with(WHOLE, result)
 
     def test_a_raising_lowering_raises_after_its_input_is_reported(self) -> None:
         observer = _recorder()
