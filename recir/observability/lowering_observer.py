@@ -12,6 +12,8 @@ from recir.composite import Part
 from recir.lowering.lowering_utils import ExtractedSubgraph, LazilyBuiltModule
 from recir.observability.builds import BuildTicket
 from recir.observability.guard import contained
+from recir.observability.stages import DispatchStage
+from torch import fx
 
 
 class SnapshotLoweringObserver:
@@ -19,16 +21,23 @@ class SnapshotLoweringObserver:
     The snapshot's observer of one backend dispatch in a step compile: told
     what lowering does, input by input.
 
-    This class is responsible for giving each extracted subgraph that builds
-    lazily a ticket for its build, and installing the ticket as the module's
+    This class is responsible for writing each input into the dispatch's
+    ``stage`` before it is lowered, and for giving each extracted subgraph that
+    builds lazily a ticket for its build, installed as the module's
     ``compile_scope``. A module that is not a ``LazilyBuiltModule``
     gets none, since nothing would ever enter it. Every event runs under
     ``contained``, so a fault is logged and never fails lowering; an event
     edits nothing lowering returns beyond that ``compile_scope``.
     """
 
-    def __init__(self, backend: str) -> None:
+    def __init__(self, stage: DispatchStage, backend: str) -> None:
+        self._dispatch = stage
         self._backend = backend
+
+    def input(self, part: Part, gm: fx.GraphModule) -> None:
+        """``gm``, the dispatch input ``part``, is about to be lowered."""
+        with contained(f"{part.label} input not recorded"):
+            self._dispatch.add_input(part, gm)
 
     def subgraph_extracted(self, part: Part, subgraph: ExtractedSubgraph) -> None:
         """``subgraph`` was extracted from the dispatch input ``part``."""
