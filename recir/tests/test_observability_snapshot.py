@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import logging
 import os
@@ -26,7 +27,7 @@ from recir.compiler import compilation
 from recir.compiler.tracing import _GraphSpec, _trace_graphs, _trace_record
 from recir.composite import Part
 from recir.lowering import lowering_utils
-from recir.lowering.lowering_inputs import WHOLE
+from recir.lowering.lowering_inputs import lower_inputs, WHOLE
 from recir.lowering.lowering_utils import ExtractedSubgraph, LazilyBuiltModule
 from recir.lowering.partial_lower import partial_lower
 from recir.observability import builds, compiles, snapshot
@@ -35,9 +36,16 @@ from recir.observability.compiles import StepCompile, TlparseCompile, TraceRecor
 from recir.observability.graph_dump import GraphDump
 from recir.observability.lowering_observer import SnapshotLoweringObserver
 from recir.observability.settings import Settings, Tier
-from recir.pipeline import PipelinedGraphModule, SteadyStateGraphModule
+from recir.observability.stages import DispatchStage
+from recir.pipeline import build_pipeline, PipelinedGraphModule, SteadyStateGraphModule
+from recir.pipeline_strategies import sdd_pipeline_config
 from recir.region_transforms import RegionTransform
-from recir.tests.test_utils import _graph, _NoopBackend, _PassthroughParallel
+from recir.tests.test_utils import (
+    _graph,
+    _NoopBackend,
+    _PassthroughParallel,
+    _region_graph,
+)
 from recir.training.compile import compile_step
 from torch import fx
 from torch._dynamo import convert_frame
@@ -65,8 +73,10 @@ def _train_step(model: nn.Module, opt: torch.optim.Optimizer, x: torch.Tensor) -
     opt.step()
 
 
-def _step_inputs() -> tuple[nn.Module, torch.optim.Optimizer, torch.Tensor]:
-    model = _ToyModel()
+def _step_inputs(
+    model_cls: type[nn.Module] = _ToyModel,
+) -> tuple[nn.Module, torch.optim.Optimizer, torch.Tensor]:
+    model = model_cls()
     opt = torch.optim.Adam(model.parameters(), lr=0.01, foreach=True)
     x = torch.randn(2, 4)
     # One eager step materializes Adam's state, as on a resumed job.
@@ -74,14 +84,26 @@ def _step_inputs() -> tuple[nn.Module, torch.optim.Optimizer, torch.Tensor]:
     return model, opt, x
 
 
-def _trace() -> tuple[fx.GraphModule, Any]:
-    return recir.trace(_train_step, *_step_inputs())
+def _trace(model_cls: type[nn.Module] = _ToyModel) -> tuple[fx.GraphModule, Any]:
+    return recir.trace(_train_step, *_step_inputs(model_cls))
 
 
-def _compile_traced(gm: fx.GraphModule, flat_state: Any) -> Any:
+def _compile_traced(
+    gm: fx.GraphModule, flat_state: Any, backend: _NoopBackend | None = None
+) -> Any:
     return recir.compile_from_gm(
-        gm, flat_state, parallel_mode=_PassthroughParallel(), backend=_NoopBackend()
+        gm,
+        flat_state,
+        parallel_mode=_PassthroughParallel(),
+        backend=_NoopBackend() if backend is None else backend,
     )
+
+
+class _InputsBackend(_NoopBackend):
+    """Hands each dispatch input back unlowered, a composite module's parts included."""
+
+    def dispatch(self, gm: fx.GraphModule) -> nn.Module:
+        return self._lower_inputs(gm, lambda graph, /, **callbacks: graph)
 
 
 class _Capture(logging.Handler):
@@ -424,6 +446,36 @@ class CompileFromGmTest(unittest.TestCase):
             self.metrics()["fail_reason"], "raised after RecIR stage assembly"
         )
 
+    def artifact(self, name: str) -> str:
+        [text] = [
+            payload
+            for n, m, payload in self.capture.events
+            if n == "artifact" and m["artifact"]["name"] == name
+        ]
+        assert text is not None
+        return text
+
+    def test_each_pipeline_stage_is_written_as_a_dispatch_input(self) -> None:
+        pipelined = build_pipeline(_region_graph(), sdd_pipeline_config())
+        assert isinstance(pipelined, PipelinedGraphModule)
+        with mock.patch.object(compilation, "build_pipeline", return_value=pipelined):
+            _compile_traced(*_trace(), backend=_InputsBackend())
+        self.assertEqual(
+            self.artifact("recir_dispatch_input_stage0_route_start_graph"),
+            GraphDump(pipelined.stage_graph_modules()[0]).text(),
+        )
+
+    def test_steady_state_graph_is_written_as_the_dispatch_input(self) -> None:
+        config = dataclasses.replace(
+            sdd_pipeline_config(), materialize_steady_state=True
+        )
+        steady = build_pipeline(_region_graph(), config)
+        assert isinstance(steady, SteadyStateGraphModule)
+        with mock.patch.object(compilation, "build_pipeline", return_value=steady):
+            _compile_traced(*_trace(), backend=_InputsBackend())
+        text = self.artifact("recir_dispatch_input_steady_graph")
+        self.assertIn("pipeline_stage_1_state_", text)
+
     def test_compile_work_runs_outside_any_compile_id(self) -> None:
         seen = []
 
@@ -602,6 +654,13 @@ class _SnapshotTestCase(unittest.TestCase):
         name, metadata, _ = self.capture.events[-1]
         self.assertEqual(name, "compilation_metrics")
         return metadata["compilation_metrics"]
+
+    def artifacts(self) -> dict[str, str | None]:
+        return {
+            m["artifact"]["name"]: payload
+            for n, m, payload in self.capture.events
+            if n == "artifact"
+        }
 
     def build_names(self) -> list[str]:
         """The builds that started, in start order."""
@@ -915,6 +974,96 @@ class SubgraphBuildTest(_SnapshotTestCase):
         self.assertEqual(self.build_names(), ["recir build whole subgraph_0"])
 
 
+def _compile_inductor(model_cls: type[nn.Module] = _ToyModel) -> Any:
+    gm, flat_state = _trace(model_cls)
+    # Builds are lazy: nothing reaches Inductor until the first forward.
+    return recir.compile_from_gm(
+        gm, flat_state, parallel_mode=_PassthroughParallel(), backend=InductorBackend()
+    )
+
+
+class _SpannedModel(_ToyModel):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.profiler.record_function("## toy_forward ##"):
+            return super().forward(x)
+
+
+class DispatchTest(_SnapshotTestCase):
+    def test_dispatch_input_graphs(self) -> None:
+        _compile_inductor(_SpannedModel)
+        artifacts = self.artifacts()
+        for label in ("setup", "main", "cleanup"):
+            self.assertIn(f"recir_dispatch_input_{label}_graph", artifacts)
+        # Written before partial lowering strips the profiler ops.
+        setup = artifacts["recir_dispatch_input_setup_graph"]
+        assert setup is not None
+        self.assertIn("profiler", setup)
+
+    def test_input_snapshot_fault_never_fails_the_compile(self) -> None:
+        with (
+            mock.patch.object(DispatchStage, "add_input", side_effect=RuntimeError),
+            self.assertLogs("recir.observability", level="WARNING") as logs,
+        ):
+            compiled = _compile_inductor()
+        self.assertIsNotNone(compiled.gm)
+        self.assertTrue(any("input not recorded" in m for m in logs.output))
+
+    def test_failed_dispatch_names_the_stage_before_it(self) -> None:
+        with (
+            mock.patch(
+                "recir.backends.inductor.partial_lower",
+                side_effect=RuntimeError("lowering failed"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            _compile_inductor()
+        self.assertEqual(
+            self.metrics()["fail_reason"], "raised after RecIR stage assembly"
+        )
+
+    def test_lowering_that_raises_names_the_stage_before_it(self) -> None:
+        failing = mock.Mock(side_effect=RuntimeError("lowering failed"))
+        with self.assertRaises(RuntimeError):
+            with _dispatching():
+                lower_inputs(_graph(), failing, _observer())
+        self.assertEqual(
+            self.metrics()["fail_reason"], "raised after RecIR stage trace"
+        )
+
+    def test_dispatch_stage_completes_when_the_dispatch_ends(self) -> None:
+        with _dispatching() as step:
+            InductorBackend().dispatch(_graph())
+        _, stage = step.stages
+        self.assertIsInstance(stage, DispatchStage)
+        self.assertTrue(stage.completed)
+
+    def test_a_backend_that_lowers_on_its_own_still_completes_the_stage(self) -> None:
+        with _dispatching() as step:
+            _NoopBackend().dispatch(_graph())
+        _, stage = step.stages
+        self.assertIsInstance(stage, DispatchStage)
+        self.assertTrue(stage.completed)
+
+    def test_a_raising_dispatch_leaves_the_stage_incomplete(self) -> None:
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            with _dispatching() as step:
+                raise ValueError("dispatch")
+        _, stage = step.stages
+        self.assertFalse(stage.completed)
+        self.assertIsNone(snapshot.lowering_observer())
+
+    def test_stage_fault_never_fails_the_dispatch(self) -> None:
+        with (
+            mock.patch.object(DispatchStage, "__init__", side_effect=RuntimeError),
+            self.assertLogs(_LOGGER, level="WARNING") as logs,
+            _dispatching(),
+        ):
+            self.assertIsNone(snapshot.lowering_observer())
+            lowered = InductorBackend().dispatch(_graph())
+        self.assertIsInstance(lowered, nn.Module)
+        self.assertIn("dispatch stage not begun: RuntimeError", logs.output[0])
+
+
 class _FakeModule(LazilyBuiltModule):
     """An extracted module whose "compile" only records what it saw."""
 
@@ -995,3 +1144,7 @@ class FakeBackendTest(_SnapshotTestCase):
     def test_module_without_the_build_hook_gets_no_build(self) -> None:
         lowered = self.lower(_graph(), module_factory=lambda gm: nn.Module())
         self.assertEqual(_lazy_modules(lowered), [])
+
+    def test_dispatch_input_is_written_for_any_backend(self) -> None:
+        self.lower(_graph())
+        self.assertIn("recir_dispatch_input_whole_graph", self.artifacts())

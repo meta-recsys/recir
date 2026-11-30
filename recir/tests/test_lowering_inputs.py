@@ -184,9 +184,45 @@ class ObserverTest(unittest.TestCase):
             ),
             self.assertLogs("recir.observability", level="WARNING") as logs,
         ):
-            lowered = lower_inputs(_graph(), lower, SnapshotLoweringObserver("test"))
+            lowered = lower_inputs(
+                _graph(), lower, SnapshotLoweringObserver(mock.Mock(), "test")
+            )
         self.assertIn("subgraph_0", dict(lowered.named_children()))
         self.assertIn("whole subgraph_0 build not reserved", logs.output[0])
+
+
+def _events(observer: Any) -> list[tuple[str, str]]:
+    return [(name, args[0].name) for name, args, _ in observer.mock_calls]
+
+
+def _raising(
+    gm: fx.GraphModule, *, on_subgraph_extracted: Any = None
+) -> fx.GraphModule:
+    raise RuntimeError("lowering")
+
+
+class LifecycleTest(unittest.TestCase):
+    def test_each_input_is_reported_before_its_subgraphs(self) -> None:
+        observer = _recorder()
+        lower_inputs(_graph(), _extract_once, observer)
+        self.assertEqual(
+            _events(observer),
+            [("input", "whole"), ("subgraph_extracted", "whole")],
+        )
+
+    def test_every_phase_is_reported_in_order(self) -> None:
+        observer = _recorder()
+        lower_inputs(_iter_graph(), _extract_once, observer)
+        self.assertEqual(
+            [e for e in _events(observer) if e[0] == "input"],
+            [("input", "setup"), ("input", "main"), ("input", "cleanup")],
+        )
+
+    def test_a_raising_lowering_raises_after_its_input_is_reported(self) -> None:
+        observer = _recorder()
+        with self.assertRaisesRegex(RuntimeError, "lowering"):
+            lower_inputs(_graph(), _raising, observer)
+        self.assertEqual(_events(observer), [("input", "whole")])
 
 
 class _LoweringBackend(_NoopBackend):
