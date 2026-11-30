@@ -4,11 +4,12 @@
 # This source code is licensed under the BSD-3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
+import enum
 import logging
 import operator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, ClassVar, List, Optional, Set, Tuple
 
 import torch
 
@@ -43,6 +44,12 @@ class ExtractedSubgraph:
     module: torch.nn.Module
 
 
+class BuildKind(enum.Enum):
+    """The backend builds an observer handles beyond giving them a compile id."""
+
+    INDUCTOR = "inductor"
+
+
 class LazilyBuiltModule(torch.nn.Module):
     """
     Base class for all extracted-subgraph modules that compile on their first forward.
@@ -50,10 +57,13 @@ class LazilyBuiltModule(torch.nn.Module):
     This class is responsible for what an observer uses to see that build:
     ``compile_scope()``, which the module runs its backend compile inside,
     from its ``forward``, and which does nothing unless an observer replaced
-    it. This can be extended to a new backend by subclassing and entering
-    ``compile_scope()`` around exactly the work that compiles.
+    it; and ``build_kind``, which names the backend build for an observer
+    that handles it specially, or is None. This can be extended to a new
+    backend by subclassing and entering ``compile_scope()`` around exactly
+    the work that compiles.
     """
 
+    build_kind: ClassVar[BuildKind | None] = None
     # A class default, so a module pickled before the attribute existed has it.
     compile_scope: Callable[[], AbstractContextManager[object]] = nullcontext
 

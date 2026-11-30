@@ -12,6 +12,7 @@ from typing import Any, Callable, cast, List, Optional, Tuple
 
 import torch
 from recir.lowering.lowering_utils import (
+    BuildKind,
     ExtractedSubgraph,
     has_meta_kernel,
     LazilyBuiltModule,
@@ -291,6 +292,8 @@ class _StreamSyncOrderingGraphPass(CustomGraphPass):
 
 
 class _InductorModule(LazilyBuiltModule):
+    build_kind = BuildKind.INDUCTOR
+
     def __init__(self, gm: torch.fx.GraphModule) -> None:
         super().__init__()
         self.gm = gm
