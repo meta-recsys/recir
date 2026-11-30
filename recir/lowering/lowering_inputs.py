@@ -39,6 +39,7 @@ def _lower_input(
 ) -> nn.Module:
     if observer is None:
         return lower(gm)
+    observer.input(part, gm)
     return lower(
         gm, on_subgraph_extracted=functools.partial(observer.subgraph_extracted, part)
     )
@@ -52,8 +53,8 @@ def lower_inputs(
     """
     Lower each input of ``gm`` with ``lower`` and put the results back: each
     part of a ``CompositeModule``, or ``gm`` itself as the ``whole`` part.
-    ``observer``, when given, is told of each subgraph lowering extracts, with
-    the input it came from. Returns the lowered module.
+    ``observer``, when given, is told of each input before it is lowered and
+    of each subgraph lowering extracts from it. Returns the lowered module.
     """
     if isinstance(gm, fx.GraphModule):
         return _lower_input(lower, observer, WHOLE, gm)
