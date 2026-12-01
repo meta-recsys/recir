@@ -68,7 +68,7 @@ class BuildTicket:
     What an extracted subgraph keeps for its build: plain data, taken when
     the subgraph is extracted.
 
-    This class is responsible for creating a build each time the
+    This class is responsible for creating a ``build_cls`` build each time the
     subgraph's forward compiles it, and running that compile as the build.
     The dispatch observer installs ``building`` as the module's
     ``compile_scope``. The build is named after the dispatch input ``part``
@@ -78,10 +78,12 @@ class BuildTicket:
 
     def __init__(
         self,
+        build_cls: type[SubgraphBuild],
         part: Part,
         subgraph: ExtractedSubgraph,
         backend: str,
     ) -> None:
+        self._build_cls = build_cls
         self._name = f"recir build {part.label} {subgraph.name}"
         self._counts: dict[str, int] = GraphDump(subgraph.gm).counts
         self._code_location: tuple[str, int] | None = code_location(
@@ -94,7 +96,7 @@ class BuildTicket:
     def building(self) -> Iterator[None]:
         """Run the subgraph's backend compile inside this context, as a new build while snapshots are on."""
         with snapshotted(
-            lambda: SubgraphBuild(
+            lambda: self._build_cls(
                 self._name,
                 self._counts,
                 self._code_location,

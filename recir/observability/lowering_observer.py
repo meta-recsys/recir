@@ -9,11 +9,21 @@
 from __future__ import annotations
 
 from recir.composite import Part
-from recir.lowering.lowering_utils import ExtractedSubgraph, LazilyBuiltModule
-from recir.observability.builds import BuildTicket
+from recir.lowering.lowering_utils import (
+    BuildKind,
+    ExtractedSubgraph,
+    LazilyBuiltModule,
+)
+from recir.observability.builds import BuildTicket, SubgraphBuild
 from recir.observability.guard import contained
+from recir.observability.inductor_build import InductorBuild
 from recir.observability.stages import DispatchStage
 from torch import fx, nn
+
+# The build class of each LazilyBuiltModule.build_kind handled beyond a compile id.
+_BUILD_CLASSES: dict[BuildKind | None, type[SubgraphBuild]] = {
+    BuildKind.INDUCTOR: InductorBuild
+}
 
 
 class SnapshotLoweringObserver:
@@ -24,8 +34,9 @@ class SnapshotLoweringObserver:
     This class is responsible for writing into the dispatch's ``stage`` each
     input before it is lowered, each subgraph extracted from it, and the
     parent left after extraction, and for giving each extracted subgraph that
-    builds lazily a ticket for its build, installed as the module's
-    ``compile_scope``. A module that is not a ``LazilyBuiltModule``
+    builds lazily a ticket for its build, of the class its module's
+    ``build_kind`` names or a plain ``SubgraphBuild``, installed as the
+    module's ``compile_scope``. A module that is not a ``LazilyBuiltModule``
     gets none, since nothing would ever enter it. Every event runs under
     ``contained``, so a fault is logged and never fails lowering; an event
     edits nothing lowering returns beyond that ``compile_scope``.
@@ -45,7 +56,8 @@ class SnapshotLoweringObserver:
         with contained(f"{part.label} {subgraph.name} build not reserved"):
             module = subgraph.module
             if isinstance(module, LazilyBuiltModule):
-                ticket = BuildTicket(part, subgraph, self._backend)
+                build_cls = _BUILD_CLASSES.get(module.build_kind, SubgraphBuild)
+                ticket = BuildTicket(build_cls, part, subgraph, self._backend)
                 module.compile_scope = ticket.building
         with contained(f"{part.label} {subgraph.name} not recorded"):
             self._dispatch.add_subgraph(part, subgraph)
