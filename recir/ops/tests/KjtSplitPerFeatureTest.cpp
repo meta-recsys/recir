@@ -5,8 +5,232 @@
 #include <ATen/ATen.h>
 #include <gtest/gtest.h>
 
+#include <string>
+#include <tuple>
+#include <vector>
+
 namespace facebook::recir {
 namespace {
+
+// Per-sequence reference for the jagged concat and split layouts.
+at::Tensor sequenceValues(
+    const at::Tensor& values,
+    const std::optional<at::Tensor>& offsets,
+    int64_t sequence) {
+  if (!offsets.has_value()) {
+    return values.select(0, sequence);
+  }
+  return values.slice(
+      0,
+      (*offsets)[sequence].item<int64_t>(),
+      (*offsets)[sequence + 1].item<int64_t>());
+}
+
+at::Tensor referenceConcat2DJagged(
+    const at::Tensor& valuesA,
+    const at::Tensor& valuesB,
+    const std::optional<at::Tensor>& offsetsA,
+    const std::optional<at::Tensor>& offsetsB,
+    bool isReplace,
+    int64_t numPrefix) {
+  const auto batchSize =
+      offsetsA.has_value() ? offsetsA->numel() - 1 : offsetsB->numel() - 1;
+  std::vector<at::Tensor> parts;
+  for (int64_t sequence = 0; sequence < batchSize; ++sequence) {
+    const auto a = sequenceValues(valuesA, offsetsA, sequence);
+    const auto b = sequenceValues(valuesB, offsetsB, sequence);
+    if (isReplace) {
+      parts.push_back(a.slice(0, 0, a.size(0) - b.size(0)));
+      parts.push_back(b);
+    } else {
+      parts.push_back(b.slice(0, 0, numPrefix));
+      parts.push_back(a);
+      parts.push_back(b.slice(0, numPrefix));
+    }
+  }
+  const auto result = at::cat(parts, 0);
+  return isReplace && valuesA.dim() == 3 ? result.view_as(valuesA) : result;
+}
+
+std::tuple<at::Tensor, at::Tensor> referenceSplit2DJagged(
+    const at::Tensor& values,
+    const at::Tensor& lengthsA,
+    const at::Tensor& lengthsB,
+    int64_t numPrefix) {
+  std::vector<at::Tensor> partsA;
+  std::vector<at::Tensor> partsB;
+  int64_t start = 0;
+  for (int64_t sequence = 0; sequence < lengthsA.numel(); ++sequence) {
+    const auto lengthA = lengthsA[sequence].item<int64_t>();
+    const auto lengthB = lengthsB[sequence].item<int64_t>();
+    const auto rows = values.slice(0, start, start + lengthA + lengthB);
+    partsA.push_back(rows.slice(0, numPrefix, numPrefix + lengthA));
+    partsB.push_back(rows.slice(0, 0, numPrefix));
+    partsB.push_back(rows.slice(0, numPrefix + lengthA));
+    start += lengthA + lengthB;
+  }
+  return {at::cat(partsA, 0), at::cat(partsB, 0)};
+}
+
+at::Tensor lengthsToOffsets(const at::Tensor& lengths) {
+  return at::cat({at::zeros({1}, lengths.options()), lengths.cumsum(0)});
+}
+
+// Lengths include zeros and values at or above the prefix size.
+std::tuple<at::Tensor, at::Tensor>
+randomLengths(int64_t batchSize, int64_t numPrefix, int64_t seed) {
+  at::manual_seed(seed);
+  const auto options = at::TensorOptions().dtype(at::kLong);
+  const auto lengthsA = at::randint(0, 6, {batchSize}, options);
+  const auto lengthsB =
+      at::randint(numPrefix, numPrefix + 6, {batchSize}, options);
+  return {lengthsA, lengthsB};
+}
+
+void expectConcatSplitMatchesReference(int64_t batchSize, int64_t numPrefix) {
+  const auto [lengthsA, lengthsB] =
+      randomLengths(batchSize, numPrefix, batchSize * 10 + numPrefix);
+  const auto offsetsA = lengthsToOffsets(lengthsA);
+  const auto offsetsB = lengthsToOffsets(lengthsB);
+  const auto numRowsA = lengthsA.sum().item<int64_t>();
+  const auto numRowsB = lengthsB.sum().item<int64_t>();
+  const auto floatOptions = at::TensorOptions().dtype(at::kFloat);
+  const auto valuesA = at::randn({numRowsA, 4}, floatOptions);
+  const auto valuesB = at::randn({numRowsB, 4}, floatOptions);
+
+  const auto concatenated =
+      concat2DJagged(0, valuesA, valuesB, offsetsA, offsetsB, false, numPrefix);
+  EXPECT_TRUE(concatenated.equal(referenceConcat2DJagged(
+      valuesA, valuesB, offsetsA, offsetsB, false, numPrefix)));
+
+  const auto [splitA, splitB] = split2DJagged(
+      concatenated,
+      0,
+      offsetsA.to(at::kInt),
+      offsetsB.to(at::kInt),
+      numRowsA,
+      numRowsB,
+      false,
+      false,
+      0,
+      numPrefix,
+      batchSize);
+  const auto [expectedA, expectedB] =
+      referenceSplit2DJagged(concatenated, lengthsA, lengthsB, numPrefix);
+  EXPECT_TRUE(splitA.equal(expectedA));
+  EXPECT_TRUE(splitB.equal(expectedB));
+  EXPECT_TRUE(splitA.equal(valuesA));
+  EXPECT_TRUE(splitB.equal(valuesB));
+}
+
+TEST(JaggedConcatSplitTest, MatchesPerSequenceReference) {
+  for (const int64_t batchSize : {1, 7, 64}) {
+    for (const int64_t numPrefix : {0, 1, 2}) {
+      SCOPED_TRACE(
+          "batch size " + std::to_string(batchSize) + ", prefix " +
+          std::to_string(numPrefix));
+      expectConcatSplitMatchesReference(batchSize, numPrefix);
+    }
+  }
+}
+
+TEST(JaggedConcatSplitTest, ReplacesSuffixLikeReference) {
+  const auto [lengthsB, extraA] = randomLengths(9, 0, 3);
+  const auto lengthsA = lengthsB + extraA;
+  const auto offsetsA = lengthsToOffsets(lengthsA);
+  const auto offsetsB = lengthsToOffsets(lengthsB);
+  const auto floatOptions = at::TensorOptions().dtype(at::kFloat);
+  const auto valuesA =
+      at::randn({lengthsA.sum().item<int64_t>(), 3}, floatOptions);
+  const auto valuesB =
+      at::randn({lengthsB.sum().item<int64_t>(), 3}, floatOptions);
+
+  EXPECT_TRUE(concat2DJagged(0, valuesA, valuesB, offsetsA, offsetsB, true, 0)
+                  .equal(referenceConcat2DJagged(
+                      valuesA, valuesB, offsetsA, offsetsB, true, 0)));
+}
+
+TEST(JaggedConcatSplitTest, ReplacesDenseSuffixLikeReference) {
+  const auto lengthsB =
+      at::tensor({0, 2, 4, 1}, at::TensorOptions().dtype(at::kLong));
+  const auto offsetsB = lengthsToOffsets(lengthsB);
+  const auto floatOptions = at::TensorOptions().dtype(at::kFloat);
+  const auto valuesA = at::randn({4, 4, 3}, floatOptions);
+  const auto valuesB = at::randn({7, 3}, floatOptions);
+
+  const auto result =
+      concat2DJagged(0, valuesA, valuesB, std::nullopt, offsetsB, true, 0);
+
+  EXPECT_EQ(result.sizes(), valuesA.sizes());
+  EXPECT_TRUE(result.equal(referenceConcat2DJagged(
+      valuesA, valuesB, std::nullopt, offsetsB, true, 0)));
+}
+
+TEST(JaggedConcatSplitTest, HandlesDenseSidesLikeReference) {
+  const auto [lengthsA, lengthsB] = randomLengths(5, 0, 11);
+  const auto offsetsA = lengthsToOffsets(lengthsA);
+  const auto offsetsB = lengthsToOffsets(lengthsB);
+  const auto floatOptions = at::TensorOptions().dtype(at::kFloat);
+  const auto denseA = at::randn({5, 3, 2}, floatOptions);
+  const auto denseB = at::randn({5, 3, 2}, floatOptions);
+  const auto jaggedA =
+      at::randn({lengthsA.sum().item<int64_t>(), 2}, floatOptions);
+  const auto jaggedB =
+      at::randn({lengthsB.sum().item<int64_t>(), 2}, floatOptions);
+  const auto denseLengths = at::full({5}, 3, lengthsA.options());
+
+  const auto denseLeft =
+      concat2DJagged(0, denseA, jaggedB, std::nullopt, offsetsB, false, 0);
+  EXPECT_TRUE(denseLeft.equal(referenceConcat2DJagged(
+      denseA, jaggedB, std::nullopt, offsetsB, false, 0)));
+  const auto [leftA, leftB] = split2DJagged(
+      denseLeft,
+      0,
+      offsetsB,
+      offsetsB,
+      0,
+      jaggedB.size(0),
+      true,
+      false,
+      3,
+      0,
+      5);
+  EXPECT_TRUE(leftA.equal(denseA));
+  EXPECT_TRUE(leftB.equal(jaggedB));
+
+  const auto denseRight =
+      concat2DJagged(0, jaggedA, denseB, offsetsA, std::nullopt, false, 0);
+  EXPECT_TRUE(denseRight.equal(referenceConcat2DJagged(
+      jaggedA, denseB, offsetsA, std::nullopt, false, 0)));
+  const auto [rightA, rightB] = split2DJagged(
+      denseRight,
+      0,
+      offsetsA,
+      offsetsA,
+      jaggedA.size(0),
+      0,
+      false,
+      true,
+      3,
+      0,
+      5);
+  EXPECT_TRUE(rightA.equal(jaggedA));
+  EXPECT_TRUE(rightB.equal(denseB));
+  const auto [expectedA, expectedB] =
+      referenceSplit2DJagged(denseRight, lengthsA, denseLengths, 0);
+  EXPECT_TRUE(rightA.equal(expectedA));
+  EXPECT_TRUE(rightB.reshape({-1, 2}).equal(expectedB));
+}
+
+TEST(JaggedConcatSplitTest, RejectsMismatchedSplitLengths) {
+  const auto options = at::TensorOptions().dtype(at::kLong);
+  const auto offsets = at::tensor({0, 1, 3}, options);
+  const auto values = at::zeros({6, 1}, at::TensorOptions().dtype(at::kFloat));
+
+  EXPECT_THROW(
+      split2DJagged(values, 0, offsets, offsets, 3, 2, false, false, 0, 0, 2),
+      c10::Error);
+}
 
 TEST(KjtSplitPerFeatureTest, SplitsValuesAtPerFeatureOffsets) {
   const auto options = at::TensorOptions().dtype(at::kLong);
