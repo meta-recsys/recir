@@ -17,6 +17,7 @@ from recir.backends.types import BackendType
 from recir.lowering.device_state import DeviceStateManager
 from recir.lowering.xla_device_state import XLADeviceStateManager
 from recir.lowering.xla_lower import partial_lower_xla
+from recir.passes.concat_row_sums import split_concat_row_sums as _split_concat_row_sums
 from recir.passes.fsdp_collectives import (
     bucket_grad_reduce_scatters as _bucket_grad_reduce_scatters,
     merge_backward_gathers as _merge_backward_gathers,
@@ -70,8 +71,21 @@ class XLAGSPMDBackend(_XLABackendBase):
 
     _backend_type: ClassVar[BackendType] = BackendType.XLA_GSPMD
 
-    def __init__(self, *, dump_hlo: bool = False, **kwargs: Any) -> None:
-        super().__init__(dump_hlo=dump_hlo, **kwargs)
+    def __init__(
+        self,
+        *,
+        dump_hlo: bool = False,
+        split_concat_row_sums: bool = False,
+        optimize_passes: Optional[Sequence[GraphPatch]] = None,
+        **kwargs: Any,
+    ) -> None:
+        if split_concat_row_sums:
+            if optimize_passes is not None:
+                raise ValueError(
+                    "split_concat_row_sums requires default optimize_passes"
+                )
+            optimize_passes = (_split_concat_row_sums,)
+        super().__init__(dump_hlo=dump_hlo, optimize_passes=optimize_passes, **kwargs)
         self._fsdp_axis_size: Optional[int] = None
 
     def dispatch(self, gm: fx.GraphModule) -> nn.Module:
