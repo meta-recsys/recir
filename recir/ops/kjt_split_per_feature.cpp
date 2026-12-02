@@ -30,15 +30,60 @@ JaggedRange getJaggedRange(
   return {start, end};
 }
 
-at::Tensor getBatchValues(
-    const at::Tensor& values,
-    const std::optional<at::Tensor>& cpuOffsets,
-    int64_t batch) {
-  if (!cpuOffsets.has_value()) {
-    return values.select(0, batch);
+at::Tensor jaggedOffsets(
+    const std::optional<at::Tensor>& offsets,
+    int64_t batchSize,
+    int64_t denseSize,
+    const at::TensorOptions& options) {
+  if (offsets.has_value()) {
+    TORCH_CHECK(offsets->dim() == 1, "jagged offsets must be one-dimensional");
+    TORCH_CHECK(
+        offsets->numel() == batchSize + 1,
+        "jagged offsets size must match the batch size");
+    return offsets->to(options.dtype(at::kLong));
   }
-  const auto range = getJaggedRange(*cpuOffsets, batch, values.size(0));
-  return values.slice(0, range.start, range.end);
+  return at::arange(batchSize + 1, options.dtype(at::kLong)) * denseSize;
+}
+
+// Sequence id and position within that sequence for every row of a jagged
+// layout, computed on the device so no offsets are read on the host.
+std::pair<at::Tensor, at::Tensor> rowSequenceAndPosition(
+    const at::Tensor& offsets,
+    int64_t numRows) {
+  const auto rows = at::arange(numRows, offsets.options());
+  // right=true lands on the last of several equal offsets, skipping empty
+  // sequences.
+  const auto sequence = at::searchsorted(offsets, rows, false, true) - 1;
+  return {sequence, rows - offsets.index_select(0, sequence)};
+}
+
+// Rows of every A and B sequence in the per-sequence layout
+// [B[:numPrefix], A, B[numPrefix:]].
+std::pair<at::Tensor, at::Tensor> interleavedRowIndices(
+    const at::Tensor& offsetsA,
+    const at::Tensor& offsetsB,
+    int64_t numRowsA,
+    int64_t numRowsB,
+    int64_t numPrefix) {
+  const auto batchSize = offsetsA.numel() - 1;
+  const auto startsA = offsetsA.slice(0, 0, batchSize);
+  const auto lengthsA = offsetsA.slice(0, 1) - startsA;
+  const auto starts = startsA + offsetsB.slice(0, 0, batchSize);
+  const auto [sequenceA, positionA] =
+      rowSequenceAndPosition(offsetsA, numRowsA);
+  const auto [sequenceB, positionB] =
+      rowSequenceAndPosition(offsetsB, numRowsB);
+  auto indexA = starts.index_select(0, sequenceA) + positionA;
+  auto indexB = starts.index_select(0, sequenceB) + positionB;
+  if (numPrefix > 0) {
+    indexA = indexA + numPrefix;
+    indexB = indexB +
+        lengthsA.index_select(0, sequenceB)
+            .masked_fill(positionB < numPrefix, 0);
+  } else {
+    indexB = indexB + lengthsA.index_select(0, sequenceB);
+  }
+  return {indexA, indexB};
 }
 
 } // namespace
@@ -142,69 +187,53 @@ at::Tensor concat2DJagged(
       valuesA.size(-1) == valuesB.size(-1),
       "values_a and values_b must have the same embedding dimension");
 
-  const auto cpuOffsetsA = offsetsA.has_value()
-      ? std::make_optional(offsetsA->cpu().contiguous())
-      : std::nullopt;
-  const auto cpuOffsetsB = offsetsB.has_value()
-      ? std::make_optional(offsetsB->cpu().contiguous())
-      : std::nullopt;
-
   int64_t batchSize;
   if (!offsetsA.has_value()) {
     TORCH_CHECK(valuesA.dim() == 3, "dense values_a must be three-dimensional");
     batchSize = valuesA.size(0);
-    TORCH_CHECK(
-        offsetsB->numel() == batchSize + 1,
-        "offsets_b size must match the dense batch size");
   } else if (!offsetsB.has_value()) {
     TORCH_CHECK(valuesB.dim() == 3, "dense values_b must be three-dimensional");
     batchSize = valuesB.size(0);
-    TORCH_CHECK(
-        offsetsA->numel() == batchSize + 1,
-        "offsets_a size must match the dense batch size");
   } else {
-    TORCH_CHECK(
-        offsetsA->dim() == 1 && offsetsB->dim() == 1,
-        "jagged offsets must be one-dimensional");
-    TORCH_CHECK(
-        offsetsA->numel() == offsetsB->numel(),
-        "offsets_a and offsets_b must have the same size");
     TORCH_CHECK(offsetsA->numel() > 0, "jagged offsets cannot be empty");
     batchSize = offsetsA->numel() - 1;
   }
+  const auto dimension = valuesA.size(-1);
+  const auto flatA = valuesA.reshape({-1, dimension});
+  const auto flatB = valuesB.reshape({-1, dimension});
+  const auto options = valuesA.options();
+  const auto runtimeOffsetsA = jaggedOffsets(
+      offsetsA, batchSize, valuesA.dim() == 3 ? valuesA.size(1) : 0, options);
+  const auto runtimeOffsetsB = jaggedOffsets(
+      offsetsB, batchSize, valuesB.dim() == 3 ? valuesB.size(1) : 0, options);
 
-  std::vector<at::Tensor> batches;
-  batches.reserve(batchSize);
-  for (int64_t batch = 0; batch < batchSize; ++batch) {
-    const auto batchA = getBatchValues(valuesA, cpuOffsetsA, batch);
-    const auto batchB = getBatchValues(valuesB, cpuOffsetsB, batch);
-    if (isReplace) {
-      TORCH_CHECK(
-          batchB.size(0) <= batchA.size(0),
-          "replacement values_b cannot be longer than values_a");
-      batches.push_back(
-          at::cat(
-              {batchA.slice(0, 0, batchA.size(0) - batchB.size(0)), batchB},
-              0));
-      continue;
-    }
-
+  if (isReplace) {
     TORCH_CHECK(
-        numPrefixFromRight <= batchB.size(0),
-        "n_prefix_from_right cannot exceed a values_b sequence length");
-    batches.push_back(
-        at::cat(
-            {batchB.slice(0, 0, numPrefixFromRight),
-             batchA,
-             batchB.slice(0, numPrefixFromRight)},
-            0));
+        flatB.size(0) <= flatA.size(0),
+        "replacement values_b cannot be longer than values_a");
+    const auto lengthsA =
+        runtimeOffsetsA.slice(0, 1) - runtimeOffsetsA.slice(0, 0, batchSize);
+    const auto lengthsB =
+        runtimeOffsetsB.slice(0, 1) - runtimeOffsetsB.slice(0, 0, batchSize);
+    const auto replacedStarts =
+        runtimeOffsetsA.slice(0, 0, batchSize) + lengthsA - lengthsB;
+    const auto [sequenceB, positionB] =
+        rowSequenceAndPosition(runtimeOffsetsB, flatB.size(0));
+    const auto destination =
+        replacedStarts.index_select(0, sequenceB) + positionB;
+    const auto flatResult = flatA.clone().index_copy_(0, destination, flatB);
+    return valuesA.dim() == 3 ? flatResult.view_as(valuesA) : flatResult;
   }
 
-  const auto flatResult = batches.empty()
-      ? at::empty({0, valuesA.size(-1)}, valuesA.options())
-      : at::cat(batches, 0);
-  return isReplace && valuesA.dim() == 3 ? flatResult.view_as(valuesA)
-                                         : flatResult;
+  const auto [destinationA, destinationB] = interleavedRowIndices(
+      runtimeOffsetsA,
+      runtimeOffsetsB,
+      flatA.size(0),
+      flatB.size(0),
+      numPrefixFromRight);
+  return at::empty({flatA.size(0) + flatB.size(0), dimension}, options)
+      .index_copy_(0, destinationA, flatA)
+      .index_copy_(0, destinationB, flatB);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> weightedLayerNorm(
@@ -453,45 +482,28 @@ std::tuple<at::Tensor, at::Tensor> split2DJagged(
     int64_t numPrefixToRight,
     int64_t batchSize) {
   static_cast<void>(maxSeqLen);
-  const auto cpuOffsetsA = offsetsA.cpu().contiguous();
-  const auto cpuOffsetsB = offsetsB.cpu().contiguous();
-  std::vector<at::Tensor> batchesA;
-  std::vector<at::Tensor> batchesB;
-  batchesA.reserve(batchSize);
-  batchesB.reserve(batchSize);
-  int64_t inputOffset = 0;
-  for (int64_t batch = 0; batch < batchSize; ++batch) {
-    const auto lengthA = isDenseA
-        ? denseSize
-        : getJaggedRange(cpuOffsetsA, batch, sequenceLengthA).end -
-            getJaggedRange(cpuOffsetsA, batch, sequenceLengthA).start;
-    const auto lengthB = isDenseB
-        ? denseSize
-        : getJaggedRange(cpuOffsetsB, batch, sequenceLengthB).end -
-            getJaggedRange(cpuOffsetsB, batch, sequenceLengthB).start;
-    TORCH_CHECK(
-        numPrefixToRight <= lengthB,
-        "n_prefix_to_right cannot exceed a values_b sequence length");
-    const auto batchValues =
-        values.slice(0, inputOffset, inputOffset + lengthA + lengthB);
-    batchesA.push_back(
-        batchValues.slice(0, numPrefixToRight, numPrefixToRight + lengthA));
-    batchesB.push_back(
-        at::cat(
-            {batchValues.slice(0, 0, numPrefixToRight),
-             batchValues.slice(0, numPrefixToRight + lengthA)},
-            0));
-    inputOffset += lengthA + lengthB;
-  }
+  const auto numRowsA = isDenseA ? batchSize * denseSize : sequenceLengthA;
+  const auto numRowsB = isDenseB ? batchSize * denseSize : sequenceLengthB;
   TORCH_CHECK(
-      inputOffset == values.size(0), "split lengths do not match values");
-
-  auto valuesA = batchesA.empty()
-      ? at::empty({0, values.size(1)}, values.options())
-      : at::cat(batchesA, 0);
-  auto valuesB = batchesB.empty()
-      ? at::empty({0, values.size(1)}, values.options())
-      : at::cat(batchesB, 0);
+      numRowsA + numRowsB == values.size(0),
+      "split lengths do not match values");
+  const auto options = values.options();
+  const auto [sourceA, sourceB] = interleavedRowIndices(
+      jaggedOffsets(
+          isDenseA ? std::nullopt : std::make_optional(offsetsA),
+          batchSize,
+          denseSize,
+          options),
+      jaggedOffsets(
+          isDenseB ? std::nullopt : std::make_optional(offsetsB),
+          batchSize,
+          denseSize,
+          options),
+      numRowsA,
+      numRowsB,
+      numPrefixToRight);
+  auto valuesA = values.index_select(0, sourceA);
+  auto valuesB = values.index_select(0, sourceB);
   if (isDenseA) {
     valuesA = valuesA.view({batchSize, denseSize, values.size(1)});
   }
