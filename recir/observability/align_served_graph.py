@@ -8,7 +8,7 @@
 
   align_served_graph PUBLISH_GRAPH_JSON SERVED_GRAPH_JSON [SERVED_NODE ...]
 
-PUBLISH_GRAPH_JSON is ``publish_graph.json`` from ``RECIR_GRAPH_ARTIFACT_DIR``;
+PUBLISH_GRAPH_JSON is ``publish_graph.json`` from ``recir_graph_artifact_dir``;
 SERVED_GRAPH_JSON is the served graph of the same model as a JSON list of node
 records, each with ``name``, ``op`` and ``target``.
 """

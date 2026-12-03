@@ -21,7 +21,8 @@ Two robust strategies, composable in a single pass:
    ``.eval()`` dropout is the identity, so removing it from a ``.train()``-traced
    graph yields the inference graph.  Note: ``eliminate_dead_code`` alone cannot
    remove ``native_dropout`` because it is impure (consumes RNG state), so the
-   node must be explicitly replaced.
+   node must be explicitly replaced.  Custom kernels with dropout fused in are
+   switched to eval mode instead (:func:`disable_fused_dropout`).
 
 2. **Module-region replacement (Level 2)** — group nodes by the module *class*
    recorded in ``nn_module_stack`` metadata (populated by ``make_fx`` with
@@ -219,6 +220,84 @@ def _dropout_region(node: fx.Node) -> set[fx.Node]:
     return region
 
 
+def _fused_dropout_arg_indices(target: object) -> tuple[int, int | None] | None:
+    """Schema positions of ``training`` and ``seed`` for ops with fused dropout."""
+    schema = getattr(target, "_schema", None)
+    if schema is None:
+        return None
+    names = [argument.name for argument in schema.arguments]
+    if "training" not in names or not any("dropout" in name for name in names):
+        return None
+    seed = names.index("seed") if "seed" in names else None
+    return names.index("training"), seed
+
+
+def _set_node_arg(node: fx.Node, index: int, name: str, value: bool | int) -> None:
+    if index < len(node.args):
+        args = list(node.args)
+        args[index] = value
+        node.args = tuple(args)
+    else:
+        node.kwargs = {**node.kwargs, name: value}
+
+
+def _erase_unused_producers(graph: fx.Graph, node: object) -> None:
+    # Random ops are impure to eliminate_dead_code, so an orphaned
+    # randint -> _local_scalar_dense seed chain must be erased explicitly.
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if (
+            not isinstance(current, fx.Node)
+            or current.op != OP.CALL_FUNCTION
+            or current.users
+        ):
+            continue
+        inputs = list(current.all_input_nodes)
+        graph.erase_node(current)
+        pending.extend(inputs)
+
+
+def disable_fused_dropout(gm: fx.GraphModule) -> int:
+    """Run dropout fused into custom kernels in eval mode; return the op count.
+
+    Kernels such as a fused layer-norm/multiply/dropout take ``training`` and
+    dropout arguments, and a traced training step passes ``training=True`` with
+    a seed drawn from a traced ``randint``.  On every op whose schema carries
+    both a ``training`` and a dropout argument, set ``training=False`` and a
+    constant seed, and erase the seed's now-unused producers.
+    """
+    rewritten = 0
+    for node in list(gm.graph.nodes):
+        if node.op != OP.CALL_FUNCTION:
+            continue
+        indices = _fused_dropout_arg_indices(node.target)
+        if indices is None:
+            continue
+        training_index, seed_index = indices
+        _set_node_arg(node, training_index, "training", False)
+        if seed_index is not None:
+            seed = (
+                node.args[seed_index]
+                if seed_index < len(node.args)
+                else node.kwargs.get("seed")
+            )
+            _set_node_arg(node, seed_index, "seed", 0)
+            _erase_unused_producers(gm.graph, seed)
+        rewritten += 1
+    return rewritten
+
+
+def random_op_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    """Nodes calling an op tagged ``nondeterministic_seeded`` (it draws from the RNG)."""
+    return [
+        node
+        for node in gm.graph.nodes
+        if node.op == OP.CALL_FUNCTION
+        and torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ())
+    ]
+
+
 def _module_class_fqns(node: fx.Node) -> set[str]:
     """Class FQNs recorded for ``node`` in ``nn_module_stack`` metadata.
 
@@ -371,15 +450,28 @@ class InferenceSwapTransform(RegionTransform):
                 continue
             region_gm = _extract_subgraph(gm, region_nodes)
             _replace_region(gm, region_nodes, factory(region_gm))
+        fused_dropouts = (
+            disable_fused_dropout(gm) if self._enable_dropout_removal else 0
+        )
         pruned = 0
         if self._prune_module_classes:
             pruned = self._prune_module_regions(gm)
         rebuild_graph(gm)
         logger.info(
-            "InferenceSwapTransform swapped %d region(s), pruned %d",
+            "InferenceSwapTransform swapped %d region(s), disabled dropout in %d "
+            "fused op(s), pruned %d",
             len(regions),
+            fused_dropouts,
             pruned,
         )
+        remaining = random_op_nodes(gm)
+        if remaining:
+            logger.warning(
+                "InferenceSwapTransform: the inference graph still draws random "
+                "numbers in %d node(s): %s",
+                len(remaining),
+                [f"{node.name}={node.target}" for node in remaining],
+            )
 
     def _detect_regions(
         self,
