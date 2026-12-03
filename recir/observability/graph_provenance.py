@@ -8,7 +8,7 @@
 
 Every node of the captured inference graph keeps the name of the training-step
 node it came from (``recir_train_node``); nodes a publish pass adds record the
-pass instead (``recir_inserted_by``). With ``RECIR_GRAPH_ARTIFACT_DIR`` set, the
+pass instead (``recir_inserted_by``). With the ``recir_graph_artifact_dir`` option set, the
 training step, the captured inference graph and the final publish graph are
 written there as JSON, so a served node can be traced back to the training node
 and module that produced it.
@@ -27,7 +27,6 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 TRAIN_NODE_KEY: str = "recir_train_node"
 INSERTED_BY_KEY: str = "recir_inserted_by"
-ARTIFACT_DIR_ENV: str = "RECIR_GRAPH_ARTIFACT_DIR"
 
 _XAR_PREFIX: re.Pattern[str] = re.compile(r"/mnt/xarfuse/[^/]+/[^/]+/")
 
@@ -99,11 +98,12 @@ def node_record(node: torch.fx.Node) -> dict[str, Any]:
     }
 
 
-def write_graph_artifact(module: torch.nn.Module, name: str) -> str | None:
-    """Write every GraphModule in ``module`` to ``$RECIR_GRAPH_ARTIFACT_DIR/<name>.json``,
-    keyed by submodule path. Returns the path, or None when the env var is unset.
+def write_graph_artifact(
+    module: torch.nn.Module, name: str, directory: str
+) -> str | None:
+    """Write every GraphModule in ``module`` to ``<directory>/<name>.json``, keyed
+    by submodule path. Returns the path, or None when ``directory`` is empty.
     Diagnostics never fail the publish."""
-    directory = os.environ.get(ARTIFACT_DIR_ENV)
     if not directory:
         return None
     path = os.path.join(directory, f"{name}.json")
