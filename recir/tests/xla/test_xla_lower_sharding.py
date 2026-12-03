@@ -40,9 +40,13 @@ from typing import Any, Tuple
 from unittest import mock
 
 import jax  # @manual
+import ml_dtypes
 import numpy as np
 import torch
+from jax._src import array as jax_array  # @manual
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from recir.backends.types import BackendType
+from recir.lowering import xla_lower
 from recir.lowering.xla_lower import (
     _copy_jax_addressable_shards_to_torch,
     _gspmd_mesh,
@@ -50,6 +54,7 @@ from recir.lowering.xla_lower import (
     _single_device_array_to_numpy_uncached,
     _XLAModule,
 )
+from torch.fx.experimental.proxy_tensor import make_fx
 
 
 def _mesh() -> Mesh:
@@ -548,6 +553,163 @@ class HostArrayAssemblyTest(unittest.TestCase):
         out = self._assert_one_dispatch(torch.from_numpy(host), is_batch_input=True)
         self.assertEqual(out.dtype, np.bool_)
         np.testing.assert_array_equal(np.asarray(jax.device_get(out)), host)
+
+
+def _gspmd_train_step_module() -> _XLAModule:
+    """A GSPMD segment that updates an FSDP-sharded weight from a batch input,
+    the shape of a lowered train step: the updated weight comes back as a
+    ``jax.Array`` and is fed to the next call."""
+
+    def step(w: torch.Tensor, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        y = x @ w
+        return w - 0.01 * (x.t() @ y), (y * y).sum()
+
+    n = jax.device_count()
+    gm = make_fx(step)(torch.ones(2 * n, 3), torch.ones(4 * n, 2 * n))
+    w_node, x_node = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    w_node.meta["is_fsdp_sharded"] = True
+    x_node.meta["is_batch_input"] = True
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    output.args[0][0].meta["is_fsdp_sharded"] = True
+    module = _XLAModule(gm, backend_type=BackendType.XLA_GSPMD)
+    module.keep_jax_output = True
+    return module
+
+
+class PlannedLocalPutTest(unittest.TestCase):
+    """``_put_process_local_data`` caches the per-device slicing that
+    ``jax.make_array_from_process_local_data`` redoes every call. The same
+    slices must reach the same ``batched_device_put``."""
+
+    def setUp(self) -> None:
+        self.mesh: Mesh = _mesh()
+        self.n: int = jax.device_count()
+
+    def _capture(self, put: Any) -> Tuple[Any, list, list]:
+        """(aval, devices, per-device values) handed to batched_device_put."""
+        seen = {}
+
+        def fake(aval: Any, sharding: Any, xs: Any, devices: Any, *a: Any, **k: Any):
+            seen.update(
+                aval=aval, xs=[np.asarray(x) for x in xs], devices=list(devices)
+            )
+            return None
+
+        with mock.patch.object(xla_lower.pxla, "batched_device_put", side_effect=fake):
+            put()
+        return seen["aval"], seen["devices"], seen["xs"]
+
+    def _assert_same_put(
+        self, sharding: Any, local: np.ndarray, gshape: Tuple[int, ...]
+    ):
+        ref = self._capture(
+            lambda: jax_array._array_from_process_local_data(local, sharding, gshape)
+        )
+        xla_lower._local_put_plan.cache_clear()
+        for _ in range(2):  # plan built, then reused
+            got = self._capture(
+                lambda: xla_lower._put_process_local_data(sharding, local, gshape)
+            )
+            self.assertEqual(ref[0], got[0])
+            self.assertEqual(ref[1], got[1])
+            self.assertEqual(len(ref[2]), len(got[2]))
+            for a, b in zip(ref[2], got[2]):
+                self.assertEqual(a.dtype, b.dtype)
+                self.assertEqual(a.shape, b.shape)
+                self.assertEqual(a.tobytes(), b.tobytes())
+        info = xla_lower._local_put_plan.cache_info()
+        self.assertEqual((1, 1), (info.misses, info.hits), "plan not reused")
+
+    def test_same_slices_as_jax_for_this_process_only_shards(self) -> None:
+        # A process that addresses only the last half of the mesh: its local
+        # data is its own rows, which JAX maps onto those devices' slices.
+        sharding = NamedSharding(self.mesh, P("torch_dist", None))
+        gshape = (2 * self.n, 3)
+        full = sharding.addressable_devices_indices_map(gshape)
+        mine = dict(list(full.items())[self.n // 2 :])
+        local = np.arange(self.n * 3, dtype=np.int32).reshape(self.n, 3)
+        with (
+            mock.patch.object(
+                NamedSharding, "addressable_devices_indices_map", return_value=mine
+            ),
+            mock.patch.object(
+                jax_array, "num_addressable_indices", return_value=self.n
+            ),
+        ):
+            self._assert_same_put(sharding, local, gshape)
+
+    def test_same_slices_as_jax_single_process(self) -> None:
+        cases = [
+            (
+                P("torch_dist", None),
+                np.arange(4 * self.n * 3, dtype=np.float32).reshape(4 * self.n, 3),
+            ),
+            (
+                P(None, "torch_dist"),
+                np.arange(3 * 2 * self.n, dtype=np.int32).reshape(3, 2 * self.n),
+            ),
+            (P(), np.arange(6, dtype=np.float32)),
+            (P("torch_dist"), (np.arange(2 * self.n) % 3) == 0),
+            (
+                P("torch_dist", None),
+                np.arange(2 * self.n * 2, dtype=np.float32)
+                .reshape(2 * self.n, 2)
+                .astype(ml_dtypes.bfloat16),
+            ),
+        ]
+        for spec, local in cases:
+            with self.subTest(spec=spec, dtype=local.dtype):
+                self._assert_same_put(
+                    NamedSharding(self.mesh, spec), local, local.shape
+                )
+
+    def test_rejects_mismatched_ranks_before_put(self) -> None:
+        sharding = NamedSharding(self.mesh, P("torch_dist", None))
+        global_shape = (2 * self.n, 3)
+        for local_shape in ((2 * self.n, 3, 1), (2 * self.n,)):
+            with self.subTest(local_shape=local_shape):
+                local = np.zeros(local_shape, dtype=np.float32)
+                with mock.patch.object(xla_lower.pxla, "batched_device_put") as put:
+                    with self.assertRaisesRegex(ValueError, "same rank"):
+                        xla_lower._put_process_local_data(sharding, local, global_shape)
+                put.assert_not_called()
+
+    def test_to_sharded_jax_matches_jax(self) -> None:
+        host = torch.arange(4 * self.n * 3, dtype=torch.int32).reshape(4 * self.n, 3)
+        on = _XLAModule._to_sharded_jax(host, self.mesh, is_batch_input=True)
+        off = jax.make_array_from_process_local_data(
+            on.sharding, host.numpy(), tuple(host.shape)
+        )
+        self.assertEqual(off.sharding, on.sharding)
+        self.assertEqual(off.dtype, on.dtype)
+        for a, b in zip(off.addressable_shards, on.addressable_shards):
+            self.assertEqual(a.device, b.device)
+            self.assertEqual(np.asarray(a.data).tobytes(), np.asarray(b.data).tobytes())
+
+    def test_train_steps_bit_identical(self) -> None:
+        def run(planned: bool) -> list:
+            rng = np.random.default_rng(1)
+            w: Any = torch.from_numpy(
+                rng.standard_normal((2 * self.n, 3)).astype(np.float32)
+            )
+            outs = []
+            reference = mock.patch.object(
+                xla_lower,
+                "_put_process_local_data",
+                side_effect=jax.make_array_from_process_local_data,
+            )
+            with contextlib.nullcontext() if planned else reference:
+                module = _gspmd_train_step_module()
+                for _ in range(3):
+                    x = torch.from_numpy(
+                        rng.standard_normal((4 * self.n, 2 * self.n)).astype(np.float32)
+                    )
+                    w, loss = module(w, x)
+                    outs.append(np.asarray(jax.device_get(w)).tobytes())
+                    outs.append(np.asarray(loss).tobytes())
+            return outs
+
+        self.assertEqual(run(planned=False), run(planned=True))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ import ml_dtypes
 import numpy as np
 import recir.torchax as torchax
 import torch
+from jax._src import array as jax_array, core as jax_core  # @manual
+from jax._src.interpreters import pxla  # @manual
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.backends.types import BackendType
 from recir.compiler.batch_dim import (
@@ -279,6 +281,81 @@ def aot_topology(topology_desc: Any) -> Generator[None, None, None]:
         yield
     finally:
         _AOT_TOPOLOGY.reset(token)
+
+
+@functools.lru_cache(maxsize=1024)
+def _local_put_plan(
+    sharding: NamedSharding,
+    local_shape: Tuple[int, ...],
+    global_shape: Tuple[int, ...],
+    dtype: Any,
+) -> Tuple[Tuple[Any, ...], Tuple[Tuple[slice, ...], ...], Any]:
+    """(addressable devices, each one's slice of the process-local data, the
+    global aval) for putting local data of this shape onto ``sharding``."""
+    if len(local_shape) != len(global_shape):
+        raise ValueError(
+            f"Process data shape {local_shape} must have the same rank "
+            f"as global shape {global_shape}"
+        )
+    for i, (data_dim, global_dim) in enumerate(zip(local_shape, global_shape)):
+        if data_dim != global_dim and (
+            jax_array.num_addressable_indices(sharding, i, global_shape) != data_dim
+        ):
+            raise ValueError(
+                f"Process data of shape {local_shape} matches neither the global "
+                f"nor the per-process shape of {global_shape} in dimension {i}"
+            )
+    full = (slice(None),) * len(global_shape)
+    if sharding.is_fully_replicated:
+        devices = list(sharding._internal_device_list.addressable_device_list)
+        slices = [full] * len(devices)
+    else:
+        index_map: dict[Any, Tuple[slice, ...]] = {}
+        for d, index in sharding.addressable_devices_indices_map(global_shape).items():
+            assert index is not None
+            index_map[d] = index
+        devices = list(index_map.keys())
+        shard_shape = jax_array._get_shape_from_index(
+            next(iter(index_map.values())), global_shape
+        )
+        starts = [
+            sorted({(index[i].start or 0) for index in index_map.values()})
+            for i in range(len(global_shape))
+        ]
+
+        def local(i: int, slc: slice) -> slice:
+            if local_shape[i] == global_shape[i]:
+                return slc
+            start = starts[i].index(slc.start or 0) * shard_shape[i]
+            return slice(start, start + shard_shape[i])
+
+        slices = [
+            tuple(local(i, slc) for i, slc in enumerate(index_map[d])) for d in devices
+        ]
+    aval = jax_core.update_aval_with_sharding(
+        jax_core.ShapedArray(global_shape, dtype), sharding
+    )
+    return tuple(devices), tuple(slices), aval
+
+
+def _put_process_local_data(
+    sharding: NamedSharding, local_data: np.ndarray, global_shape: Tuple[int, ...]
+) -> jax.Array:
+    """``jax.make_array_from_process_local_data`` for one host array, with the
+    per-device slices planned once per (sharding, shapes, dtype)."""
+    if (
+        local_data.ndim == 0
+        or jax.dtypes.canonicalize_dtype(local_data.dtype) != local_data.dtype
+    ):
+        return jax.make_array_from_process_local_data(
+            sharding, local_data, global_shape
+        )
+    devices, slices, aval = _local_put_plan(
+        sharding, local_data.shape, global_shape, local_data.dtype
+    )
+    return pxla.batched_device_put(
+        aval, sharding, [local_data[s] for s in slices], list(devices)
+    )
 
 
 def _get_global_devices() -> List[Any]:
@@ -963,9 +1040,7 @@ class _XLAModule(LazilyBuiltModule):
             spec_parts: List[Any] = [None] * max(ndim, input_batch_dim + 1)
             spec_parts[input_batch_dim] = batch_axis_resource
             sharding = NamedSharding(mesh, P(*spec_parts))
-            return jax.make_array_from_process_local_data(
-                sharding, nparray, tuple(global_shape)
-            )
+            return _put_process_local_data(sharding, nparray, tuple(global_shape))
         if is_fsdp_tensor and 0 <= fsdp_shard_dim < nparray.ndim:
             # FSDP: input is a local shard (after shard_params). Same
             # rationale as the is_batch_input branch above -- the
@@ -978,13 +1053,9 @@ class _XLAModule(LazilyBuiltModule):
             spec_parts[fsdp_shard_dim] = fsdp_axis_name
             spec = P(*spec_parts)
             sharding = NamedSharding(mesh, spec)
-            return jax.make_array_from_process_local_data(
-                sharding, nparray, tuple(global_shape)
-            )
+            return _put_process_local_data(sharding, nparray, tuple(global_shape))
         sharding = NamedSharding(mesh, P())
-        return jax.make_array_from_process_local_data(
-            sharding, nparray, tuple(nparray.shape)
-        )
+        return _put_process_local_data(sharding, nparray, tuple(nparray.shape))
 
     def _jit_shard_map(
         self,
