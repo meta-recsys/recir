@@ -295,10 +295,7 @@ def _segment_id_by_cumsum(boundaries: Any, n: int) -> Any:
     Returns:
         ``[n]`` int32 segment id for each position ``0..n-1``.
     """
-    delta = (
-        jnp.zeros((n,), jnp.int32).at[boundaries.astype(jnp.int32)].add(1, mode="drop")
-    )
-    return jnp.cumsum(delta)
+    return _scatter_add_cumsum(boundaries, 1, n)
 
 
 def _segment_broadcast(per_segment: Any, starts: Any, n: int) -> Any:
@@ -312,10 +309,18 @@ def _segment_broadcast(per_segment: Any, starts: Any, n: int) -> Any:
     """
     values = per_segment.astype(jnp.int32)
     jumps = jnp.diff(values, prepend=jnp.zeros((1,), jnp.int32))
+    return _scatter_add_cumsum(starts, jumps, n)
+
+
+def _scatter_add_cumsum(positions: Any, updates: Any, n: int) -> Any:
+    """``cumsum`` of ``updates`` scatter-added at ``positions``, ignoring those
+    ``>= n``. They land in one spare slot so every scatter index is in range;
+    out-of-range scatters halt the TPU core even with ``mode="drop"``."""
+    index = jnp.minimum(positions.astype(jnp.int32), n)
     delta = (
-        jnp.zeros((n,), jnp.int32).at[starts.astype(jnp.int32)].add(jumps, mode="drop")
+        jnp.zeros((n + 1,), jnp.int32).at[index].add(updates, mode="promise_in_bounds")
     )
-    return jnp.cumsum(delta)
+    return jnp.cumsum(delta[:n])
 
 
 def _jax_concat_2d_jagged(
