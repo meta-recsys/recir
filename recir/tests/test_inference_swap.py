@@ -27,6 +27,7 @@ from recir.region_transforms.inference_swap import (
     deterministic_argmax,
     identity_passthrough,
     InferenceSwapTransform,
+    random_op_nodes,
 )
 from recir.utils.graph import OP
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -223,6 +224,77 @@ class TestDropoutRemoval(unittest.TestCase):
         self.assertGreater(_count_target(gm, "dropout"), 0)
         InferenceSwapTransform().transform_graph(gm, OrderedDict())
         self.assertEqual(_count_target(gm, "dropout"), 0)
+
+
+@torch.library.custom_op("recir_inference_swap_test::fused_dropout", mutates_args=())
+def _fused_dropout(
+    x: torch.Tensor, dropout_ratio: float, training: bool, seed: int
+) -> torch.Tensor:
+    # Zeros make a still-active training flag fail loudly.
+    return torch.zeros_like(x) if training else x.clone()
+
+
+@torch.library.custom_op("recir_inference_swap_test::training_only", mutates_args=())
+def _training_only(x: torch.Tensor, training: bool) -> torch.Tensor:
+    return x.clone()
+
+
+def _fused_dropout_graph() -> fx.GraphModule:
+    """``training_only(fused_dropout(x, 0.1, True, seed))`` with a traced seed."""
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    randint = graph.call_function(
+        torch.ops.aten.randint.low, args=(0, 2**62, [1]), kwargs={"device": "cpu"}
+    )
+    seed = graph.call_function(torch.ops.aten._local_scalar_dense.default, (randint,))
+    dropped = graph.call_function(
+        torch.ops.recir_inference_swap_test.fused_dropout.default,
+        (x, 0.1, True, seed),
+    )
+    kept = graph.call_function(
+        torch.ops.recir_inference_swap_test.training_only.default, (dropped, True)
+    )
+    graph.output(kept)
+    return fx.GraphModule({}, graph)
+
+
+def _call(gm: fx.GraphModule, target: object) -> fx.Node:
+    return next(node for node in gm.graph.nodes if node.target is target)
+
+
+class TestFusedDropout(unittest.TestCase):
+    def test_runs_fused_dropout_in_eval_mode_with_constant_seed(self) -> None:
+        gm = _fused_dropout_graph()
+        x = torch.arange(4, dtype=torch.float32)
+        torch.testing.assert_close(gm(x), torch.zeros(4))
+        self.assertEqual(len(random_op_nodes(gm)), 1)
+
+        apply_inference_swaps(gm)
+
+        dropout = _call(gm, torch.ops.recir_inference_swap_test.fused_dropout.default)
+        self.assertEqual(dropout.args[2:], (False, 0))
+        self.assertEqual(random_op_nodes(gm), [])
+        self.assertEqual(_count_target(gm, "_local_scalar_dense"), 0)
+        torch.testing.assert_close(gm(x), x)
+
+    def test_leaves_training_flag_without_dropout_argument(self) -> None:
+        gm = _fused_dropout_graph()
+
+        apply_inference_swaps(gm)
+
+        training_only = _call(
+            gm, torch.ops.recir_inference_swap_test.training_only.default
+        )
+        self.assertEqual(training_only.args[1], True)
+
+    def test_disable_dropout_removal_keeps_fused_dropout(self) -> None:
+        gm = _fused_dropout_graph()
+
+        apply_inference_swaps(gm, enable_dropout_removal=False)
+
+        dropout = _call(gm, torch.ops.recir_inference_swap_test.fused_dropout.default)
+        self.assertEqual(dropout.args[2], True)
+        self.assertEqual(len(random_op_nodes(gm)), 1)
 
 
 # -- stochastic sampling (Level 2 swap -> deterministic) -------------------
