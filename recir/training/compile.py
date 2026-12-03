@@ -73,6 +73,9 @@ LR_SPARSE_BUFFER: str = "_lr_sparse_buffer"
 LR_ITER_BUFFER: str = "_lr_iter_buffer"
 WARMUP_ATTR: str = "_recir_warmup"
 IN_GRAPH_METRICS_ATTR: str = "_recir_in_graph_metrics"
+# Set True on the module to tag ``named_tensors["prediction"]`` in the traced
+# graph, so fabricate_inference_graph can select it for publishing.
+MARK_INFERENCE_OUTPUT_ATTR: str = "_recir_mark_inference_output"
 
 # ``flatten_batch(batch, global_loss_denom=...)`` -> the flat step args.
 FlattenBatch = Callable[..., Tuple[Any, ...]]
@@ -229,9 +232,9 @@ def recir_train_step(
     all_losses, named_tensors = mod(*batch_args)
     # Tag the prediction in the traced graph so fabricate_inference_graph can
     # select it post-trace (identity at runtime, a mark_boundary clone). Marking
-    # here (not in the shared model forward) keeps it recir-specific and env-gated.
+    # here (not in the shared model forward) keeps it recir-specific and opt-in.
     if (
-        os.environ.get("RECIR_PUBLISH_TRAINING_GRAPH") == "1"
+        getattr(mod, MARK_INFERENCE_OUTPUT_ATTR, False)
         and "prediction" in named_tensors
     ):
         from recir.region_transforms.training_to_inference import mark_inference_output
