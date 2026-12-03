@@ -52,6 +52,11 @@ from recir.compiler.tracing import _GraphSpec, _trace_graphs, trace
 from recir.distributed.parallel_mode import GSPMDParallel, HybridParallel
 from recir.distributed.sharding_plan import EmbeddingShardingPlan
 from recir.observability.compiles import entry_point
+from recir.passes.pass_registry import (
+    graph_passes_from_env,
+    GraphPass,
+    resolve_graph_passes,
+)
 from recir.pipeline import PipelineConfig
 from torch.distributed import ProcessGroup
 from torch.distributed.distributed_c10d import _get_default_group, _world
@@ -134,6 +139,12 @@ class RecirCompileSpec:
     # Params whose FQN contains this substring are row-sharded over all chips
     # (e.g. recir.embedding.tpu.SHARDED_TABLE_PREFIX); None = all replicated.
     fsdp_table_substr: Optional[str] = None
+    # Stage-6 graph passes run after the backend's own: names registered in
+    # recir.passes.pass_registry.named_graph_passes, or the pass callables.
+    # Defaults to the names in RECIR_GRAPH_PASSES.
+    graph_passes: Sequence[str | GraphPass] = field(
+        default_factory=graph_passes_from_env
+    )
 
 
 def create_tbe_process_group(
@@ -486,7 +497,21 @@ def compile_hdp_step(
     #     end-to-end while the InductorBackend lowering path is stabilized.
     #   * else -> InductorBackend(): trace -> partition -> Inductor lowering
     #     (still under development; revisit later).
-    backend = None if spec.use_legacy_compile else InductorBackend()
+    graph_passes = resolve_graph_passes(spec.graph_passes)
+    if spec.use_legacy_compile and graph_passes:
+        raise ValueError(
+            "graph_passes need a recir backend; use_legacy_compile has none"
+        )
+    backend = (
+        None
+        if spec.use_legacy_compile
+        else InductorBackend(
+            optimize_passes=(
+                *InductorBackend.default_optimize_passes(),
+                *graph_passes,
+            )
+        )
+    )
     return compile_step(
         recir_train_step,
         model,
@@ -550,6 +575,11 @@ def compile_gspmd_step(
         raise ValueError(
             f"Invalid RECIR_SPLIT_CONCAT_ROW_SUMS: {split_concat_row_sums!r}"
         )
+    optimize_passes = XLAGSPMDBackend.default_optimize_passes()
+    if split_concat_row_sums == "1":
+        from recir.passes.concat_row_sums import split_concat_row_sums as split_row_sums
+
+        optimize_passes = (*optimize_passes, split_row_sums)
     step_fn: Callable[..., Any] = train_step_fn or recir_train_step
     parallel_mode = GSPMDParallel(
         "replicate",
@@ -565,7 +595,10 @@ def compile_gspmd_step(
         trace_batch,
         parallel_mode=parallel_mode,
         backend=XLAGSPMDBackend(
-            split_concat_row_sums=split_concat_row_sums == "1",
+            optimize_passes=(
+                *optimize_passes,
+                *resolve_graph_passes(spec.graph_passes),
+            )
         ),
         dispatchers=dispatchers,
         region_transforms=spec.region_transforms,

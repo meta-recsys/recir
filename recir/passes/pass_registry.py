@@ -6,6 +6,7 @@
 
 import collections
 import logging
+import os
 import tempfile
 import time
 from functools import wraps
@@ -17,6 +18,38 @@ from recir.utils.graph import dump_graphs_to_files
 
 
 logger: logging.Logger = logging.getLogger("graph_optimization")
+
+# A stage-6 pass: ``pass(gm)`` or ``pass(gm, flat_state)``.
+GraphPass = Callable[..., Any]
+GRAPH_PASSES_ENV: str = "RECIR_GRAPH_PASSES"
+
+
+def named_graph_passes() -> dict[str, GraphPass]:
+    """Graph passes that a compile can enable by name."""
+    return {}
+
+
+def graph_passes_from_env() -> tuple[str, ...]:
+    """The comma-separated pass names in ``RECIR_GRAPH_PASSES``."""
+    names = (name.strip() for name in os.environ.get(GRAPH_PASSES_ENV, "").split(","))
+    return tuple(name for name in names if name)
+
+
+def resolve_graph_passes(passes: Iterable[str | GraphPass]) -> tuple[GraphPass, ...]:
+    """Look up each name in :func:`named_graph_passes`; callables pass through."""
+    named = named_graph_passes()
+    resolved: list[GraphPass] = []
+    for graph_pass in passes:
+        if not isinstance(graph_pass, str):
+            resolved.append(graph_pass)
+        elif graph_pass in named:
+            resolved.append(named[graph_pass])
+        else:
+            registered = ", ".join(sorted(named)) or "none"
+            raise ValueError(
+                f"Unknown graph pass {graph_pass!r}; registered passes: {registered}"
+            )
+    return tuple(resolved)
 
 
 class PassRegistry:
