@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from recir.passes import pass_registry
+from recir.passes.jagged_queries import fuse_jagged_queries
 from recir.passes.pass_registry import graph_passes_from_env, resolve_graph_passes
 
 
@@ -56,3 +57,8 @@ class GraphPassesTest(unittest.TestCase):
     def test_unset_env_selects_no_passes(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual((), graph_passes_from_env())
+
+    def test_fuse_jagged_queries_is_registered(self) -> None:
+        self.assertEqual(
+            (fuse_jagged_queries,), resolve_graph_passes(["fuse_jagged_queries"])
+        )
