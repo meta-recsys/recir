@@ -26,7 +26,10 @@ GRAPH_PASSES_ENV: str = "RECIR_GRAPH_PASSES"
 
 def named_graph_passes() -> dict[str, GraphPass]:
     """Graph passes that a compile can enable by name."""
-    return {}
+    # Imported on lookup so importing the registry does not register RecIR ops.
+    from recir.passes.jagged_queries import fuse_jagged_queries
+
+    return {"fuse_jagged_queries": fuse_jagged_queries}
 
 
 def graph_passes_from_env() -> tuple[str, ...]:
