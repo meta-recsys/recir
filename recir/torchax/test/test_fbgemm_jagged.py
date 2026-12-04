@@ -600,6 +600,29 @@ class RecirConcatJaggedEdgeCaseTest(unittest.TestCase):
         for d in (1, 4):
             self._assert_matches_oracle([3], [2], d)
 
+    def test_trailing_empty_samples_scatter_in_range(self) -> None:
+        # Trailing empty samples start at the total length; their scatter
+        # index is clipped into a spare slot, never past the buffer.
+        import jax
+        import jax.numpy as jnp
+        from recir.torchax.ops.jagged_ops import _jax_concat_2d_jagged
+
+        self._assert_matches_oracle([2, 0, 0], [1, 0, 0], 4)
+        jaxpr = jax.make_jaxpr(
+            lambda vl, ol, vr, orr: _jax_concat_2d_jagged(vl, ol, vr, orr, 3)
+        )(
+            jnp.zeros((2, 4)),
+            jnp.asarray([0, 2, 2, 2], jnp.int32),
+            jnp.zeros((1, 4)),
+            jnp.asarray([0, 1, 1, 1], jnp.int32),
+        )
+        scatters = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "scatter-add"]
+        self.assertTrue(scatters)
+        for eqn in scatters:
+            self.assertEqual(
+                eqn.params["mode"], jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS
+            )
+
 
 class RecirJaggedGradientTest(unittest.TestCase):
     """Independent padding and gradient oracles for the reused movement ops."""
