@@ -122,6 +122,11 @@ class TestCoreAtenOps(unittest.TestCase):
         torch.manual_seed(0)
         self.env = tensor.Environment()
 
+    def test_aten__assert_async_0(self) -> None:
+        args = (torch.tensor(True), "message")
+        kwargs = {}
+        run_export_and_compare(self, torch.ops.aten._assert_async.msg, args, kwargs)
+
     def test_aten_abs_0(self) -> None:
         args = (torch.randn((10, 10)).to(torch.float32),)
         kwargs = {}
