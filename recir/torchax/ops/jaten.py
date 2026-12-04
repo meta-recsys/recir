@@ -6544,6 +6544,7 @@ def _aten_floor_divide(x: Any, y: Any) -> Any:
     return res
 
 
+@op(torch.ops.aten._assert_async)
 @op(torch.ops.aten._assert_tensor_metadata)
 @op(torch.ops.aten._assert_scalar)  # pyre-ignore[56]
 def _aten__assert_tensor_metadata(*args: Any, **kwargs: Any) -> Any:
