@@ -42,6 +42,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
 from recir.ops.pallas.embeddings.sparsecore_rowwise_adagrad import (
     fp16_rounding_key,
+    round_fp16_nearest,
     rowwise_adagrad_update,
 )
 
@@ -489,13 +490,16 @@ class SparseCoreRowwiseTables:
         return specs
 
     def initialize(
-        self, global_sizes: Dict[str, int], host_weights: Dict[str, np.ndarray]
+        self,
+        global_sizes: Dict[str, int],
+        host_weights: Dict[str, np.ndarray],
+        seed: int = 0,
     ) -> None:
         """Create the tables and the momentum on device.
 
-        W is uniform(-init_bound, init_bound) per table, or ``host_weights[table]``
-        ([num_embeddings, D]) where given, so a run can start from the same weights
-        as another backend.
+        W is uniform(-init_bound, init_bound) per table, drawn from ``seed``, or
+        ``host_weights[table]`` ([num_embeddings, D]) where given, so a run can
+        start from the same weights as another backend.
         """
 
         # float32 regardless of the requested dtype: JTE requires it, and under
@@ -530,7 +534,7 @@ class SparseCoreRowwiseTables:
             )
             for s in specs.values()
         }
-        rngs = jax.random.split(jax.random.PRNGKey(0), width * len(stacks))
+        rngs = jax.random.split(jax.random.PRNGKey(seed), width * len(stacks))
         for i, (stack, ts) in enumerate(sorted(stacks.items())):
             self.ev_w[stack] = self._jte_embedding._init_stacked_embedding_table(
                 rng=rngs[i * width : (i + 1) * width],
@@ -545,9 +549,7 @@ class SparseCoreRowwiseTables:
                 if self._tables[sub.table].fp16:
                     ev = self.ev_w[sub.stack]
                     self.ev_w[sub.stack] = jax.jit(
-                        lambda v: v._replace(
-                            table=v.table.astype(jnp.float16).astype(jnp.float32)
-                        ),
+                        lambda v: v._replace(table=round_fp16_nearest(v.table)),
                         donate_argnums=0,
                         out_shardings=_keep_formats(ev),
                     )(ev)
