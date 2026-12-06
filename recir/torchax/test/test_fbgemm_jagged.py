@@ -317,6 +317,48 @@ class RecirJaggedOpsMakeFxTest(unittest.TestCase):
         )
 
 
+class DenseToJaggedImplTest(unittest.TestCase):
+    """The per-device ``dense_to_jagged`` kernel under jax.jit against a NumPy
+    oracle: the scatter (short sequences) and the block-copy loop (long ones),
+    1-D and 2-D features, with total_L above and below the packed length."""
+
+    def _check(
+        self, lengths: list[int], n: int, feature: tuple[int, ...], total_l: int
+    ) -> None:
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_ops import _jax_dense_to_jagged_forward_impl
+
+        rng = np.random.default_rng(len(lengths) * 31 + n)
+        dense = rng.standard_normal((len(lengths), n) + feature).astype(np.float32)
+        offsets = np.array(_offsets(lengths), dtype=np.int64)
+        packed = np.concatenate([dense[i, :k] for i, k in enumerate(lengths)])
+        want = np.zeros((total_l,) + feature, np.float32)
+        want[: min(total_l, len(packed))] = packed[:total_l]
+        got = jax.jit(lambda d, o: _jax_dense_to_jagged_forward_impl(d, [o], total_l))(
+            jnp.asarray(dense), jnp.asarray(offsets)
+        )
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+    def test_one_row_per_sequence(self) -> None:
+        for feature in ((), (5,)):
+            self._check([1, 0, 1, 1, 0, 0, 1], 1, feature, 6)
+            self._check([0, 0, 1], 1, feature, 1)
+            self._check([1, 1, 0, 1], 1, feature, 2)
+
+    def test_short_sequences(self) -> None:
+        for feature in ((), (5,)):
+            self._check([3, 0, 4, 1, 4, 2, 0, 4, 1, 3, 2], 4, feature, 30)
+            self._check([3, 0, 4, 1, 4, 2, 0, 4, 1, 3, 2], 4, feature, 20)
+
+    def test_long_sequences(self) -> None:
+        lengths = [520, 0, 513, 1, 517]
+        for feature in ((), (3,)):
+            self._check(lengths, 520, feature, sum(lengths) + 7)
+            self._check(lengths, 520, feature, sum(lengths) - 9)
+
+
 class RecirJaggedOpsMultiDeviceJitTest(unittest.TestCase):
     """Exercises the MULTI-device shard_map branch UNDER jax.jit -- the path the
     TPU bench actually uses. The other tests only hit the single-device
