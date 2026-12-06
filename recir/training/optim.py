@@ -443,7 +443,7 @@ def build_torch_optimizer(
     optimizer IS ``lr_tensor`` -- the same 0-d tensor object, not a copy and
     not a float. That is what lets the WarmupController drive the LR by
     mutating the buffer in place, and what lets make_fx trace against a lifted
-    proxy instead of a baked constant. ``recir_train_step`` asserts this before
+    proxy instead of a baked constant. ``compile_step`` checks this before
     tracing, so any branch added here has to preserve it.
 
     ``lr_tensor``'s initial value must equal ``cfg.lr``.
