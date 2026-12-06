@@ -378,6 +378,7 @@ class TPUSparseArch(nn.Module):
                 ].numpy()
                 for name, w in self._sparsecore_host_weights.items()
             },
+            seed=int(os.environ.get("RECIR_SPARSECORE_INIT_SEED", "0")),
         )
         self._sparsecore_host_weights = {}
 
