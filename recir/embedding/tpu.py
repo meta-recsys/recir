@@ -878,14 +878,15 @@ class TPUSparseArchDispatcher:
                     "[tpu] SparseCore features without a gradient (unused by the loss): %s",
                     [k for i, k in enumerate(sc_keys) if i not in grad_indices],
                 )
-            sparsecore.expect_gradients(grad_indices)
 
             def _host_ids(
                 values: torch.Tensor,
                 lengths: torch.Tensor,
                 sc_keys: List[str] = sc_keys,
             ) -> Dict[str, np.ndarray]:
-                ids_2d, _ = _slice_per_feature(values, lengths, keys, seqlens)
+                ids_2d, _ = _slice_per_feature(
+                    values, lengths, keys, seqlens, device_major
+                )
                 return {k: ids_2d[keys.index(k)].reshape(-1).numpy() for k in sc_keys}
 
             def _sparsecore_fwd(
@@ -893,7 +894,11 @@ class TPUSparseArchDispatcher:
                 lengths: torch.Tensor,
                 sparsecore: SparseCoreRowwiseTables = sparsecore,
                 host_ids: Callable[..., Dict[str, np.ndarray]] = _host_ids,
+                grad_indices: List[int] = grad_indices,
             ) -> List[Any]:
+                # Set per call: each graph sharing the tables (train, eval,
+                # other buckets) has its own backward breaks.
+                sparsecore.expect_gradients(grad_indices)
                 return sparsecore.lookup(host_ids(values, lengths))
 
             dispatch_id = install_graph_break_dispatch(
