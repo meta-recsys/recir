@@ -7,13 +7,20 @@
 # pyre-ignore-all-errors
 
 import copy
+import os
 import unittest
+from typing import Any, Tuple
+from unittest import mock
 
 import torch
 import torch.nn as nn
 from functorch import make_fx
 from recir.backends.types import BackendType
-from recir.lowering.xla_lower import _XLAModule, partial_lower_xla
+from recir.lowering.xla_lower import (
+    _XLAModule,
+    logger as xla_lower_logger,
+    partial_lower_xla,
+)
 
 
 class SimpleModel(nn.Module):
@@ -43,6 +50,64 @@ def _get_test_graph_module(device: str = "cuda") -> torch.fx.GraphModule:
 
 class TestPartialLowerXLA(unittest.TestCase):
     """Test partial_lower_xla graph segmentation and lowering."""
+
+    def test_small_segment_before_break_lowered_only_under_shard_map(self) -> None:
+        """Under shard_map the parent graph holds global arrays, so even a
+        one-op segment must run per device; GSPMD keeps it eager."""
+
+        def _break(t: torch.Tensor) -> torch.Tensor:
+            return t
+
+        for backend_type, expected in (
+            (BackendType.XLA_SHARD_MAP, 1),
+            (BackendType.XLA_GSPMD, 0),
+        ):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = torch.empty(1)
+            scalar = graph.call_function(torch.ops.aten.view.default, (x, []))
+            scalar.meta["val"] = torch.empty(())
+            out = graph.call_function(_break, (scalar,))
+            out.meta["xla_graph_break"] = True
+            graph.output(out)
+            gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+            lowered = partial_lower_xla(gm, backend_type=backend_type)
+            modules = [m for m in lowered.modules() if isinstance(m, _XLAModule)]
+            self.assertEqual(len(modules), expected, backend_type)
+            for m in modules:
+                self.assertEqual(m.break_input_indices, {0})
+
+    def test_handoff_between_subgraphs_is_stamped(self) -> None:
+        """An output read only by later subgraphs and graph breaks is a
+        handoff; one an eager op also reads is not."""
+
+        def _break(t: torch.Tensor) -> torch.Tensor:
+            return t
+
+        graph = torch.fx.Graph()
+
+        def _node(target: Any, args: Tuple[Any, ...]) -> torch.fx.Node:
+            n = graph.call_function(target, args)
+            n.meta["val"] = torch.empty(4)
+            return n
+
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty(4)
+        a = _node(torch.ops.aten.relu.default, (x,))
+        d = _node(torch.ops.aten.neg.default, (x,))
+        b = _node(_break, (a,))
+        b.meta["xla_graph_break"] = True
+        e = _node(torch.ops.aten.abs.default, (d,))
+        c = _node(torch.ops.aten.add.Tensor, (b, a))
+        f = _node(torch.ops.aten.add.Tensor, (c, d))
+        graph.output(_node(torch.ops.aten.add.Tensor, (f, e)))
+        partial_lower_xla(
+            torch.fx.GraphModule(torch.nn.Module(), graph),
+            backend_type=BackendType.XLA_SHARD_MAP,
+            node_predicate=lambda n: n is not e,
+        )
+        self.assertTrue(a.meta.get("xla_handoff"))
+        self.assertFalse(d.meta.get("xla_handoff"))
 
     def test_subgraph_naming(self) -> None:
         """Verify XLA subgraphs are named with xla_ prefix."""
@@ -261,6 +326,27 @@ class TestPartialLowerXLA(unittest.TestCase):
             low = lowered_gm(params, x)
             self.assertEqual(ref.device, low.device)
             torch.testing.assert_close(ref, low, atol=1e-4, rtol=1e-4)
+
+    def test_nonfinite_output_is_logged_with_its_op(self) -> None:
+        def fn(x, i):
+            return torch.log(x).index_select(0, i) * 2
+
+        x, i = torch.tensor([1.0, -1.0, 2.0, 3.0]), torch.tensor([0, 1])
+        lowered_gm = partial_lower_xla(
+            make_fx(fn)(x, i), backend_type=BackendType.XLA_SHARD_MAP
+        )
+        with mock.patch.dict(os.environ, {"RECIR_LOG_NONFINITE": "1"}):
+            with self.assertLogs(xla_lower_logger, level="INFO") as logs:
+                lowered_gm(x, i)
+                lowered_gm(torch.tensor([1.0, float("nan"), 2.0, 3.0]), i + 2)
+        out = "\n".join(logs.output)
+        self.assertIn("call 1: inputs []; outputs ['mul=aten.mul.Tensor(", out)
+        self.assertIn("FX graph:", out)
+        self.assertIn("call 2: inputs ['0(4,)']", out)
+        self.assertIn(
+            "call 2: integer inputs ['1(2,)[2,3]']; on the previous call ['1(2,)[0,1]']",
+            out,
+        )
 
     def test_xla_shard_map_produces_xla_hlo(self) -> None:
         """Verify that XLA_SHARD_MAP backend produces an XLA HLO graph on GPU.

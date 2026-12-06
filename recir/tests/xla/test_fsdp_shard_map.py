@@ -39,7 +39,7 @@ import torch.fx as fx
 from jax.sharding import PartitionSpec as P
 from recir.backends.types import BackendType
 from recir.distributed.sharding_spec import FSDPWeightShardSpec, set_state_layout
-from recir.lowering.xla_lower import _XLAModule
+from recir.lowering.xla_lower import _XLAModule, logger as xla_lower_logger
 
 # IMPORTANT: must run BEFORE any `import jax` so the cuda plugin path patch
 # is in effect when jax.devices() / jax.* first triggers plugin discovery.
@@ -72,12 +72,19 @@ class ShardMapFsdpSpecsTest(unittest.TestCase):
         gm: fx.GraphModule,
         torch_output_indices: Optional[set[int]] = None,
         device_output_indices: Optional[set[int]] = None,
+        final_output_indices: Optional[set[int]] = None,
+        break_input_indices: Optional[set[int]] = None,
     ) -> Tuple[Any, Any]:
         """Run the real ``_jit_shard_map`` and capture the specs it hands to
         ``shard_map``, short-circuiting before the JAX lowering."""
         module = _XLAModule(gm, backend_type=BackendType.XLA_SHARD_MAP)
         module.torch_output_indices = torch_output_indices
         module.device_output_indices = device_output_indices or set()
+        module.final_output_indices = final_output_indices or set()
+        # A device-resident output feeds a graph break.
+        module.break_input_indices = (
+            break_input_indices or set()
+        ) | module.device_output_indices
         captured: Dict[str, Any] = {}
 
         def _fake_shard_map(
@@ -290,14 +297,136 @@ class ShardMapFsdpSpecsTest(unittest.TestCase):
 
         self.assertEqual(out_specs, (P("torch_dist", None), P()))
 
+    def test_per_device_handoff_is_sharded_along_its_batch_dim(self) -> None:
+        # In a subgraph next to a device-resident break, a batch value handed to
+        # the next subgraph is this device's block along its batch_dim, entering
+        # and leaving; a final output keeps P().
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta.update(is_batch_input=True, batch_dim=1)
+        _set_val(x, (3, 8))
+        handoff = graph.call_function(torch.ops.aten.relu.default, args=(x,))
+        handoff.meta.update(is_batch_input=True, batch_dim=1)
+        _set_val(handoff, (3, 8))
+        ids = graph.call_function(torch.ops.aten.neg.default, args=(x,))
+        _set_val(ids, (3, 8))
+        loss = graph.call_function(torch.ops.aten.sum.default, args=(x,))
+        loss.meta["is_batch_input"] = True
+        _set_val(loss, (1,))
+        graph.output((handoff, ids, loss))
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+
+        in_specs, out_specs = self._capture_specs(
+            gm, device_output_indices={1}, final_output_indices={2}
+        )
+
+        self.assertEqual(in_specs, (P(None, "torch_dist"),))
+        self.assertEqual(out_specs, (P(None, "torch_dist"), P("torch_dist", None), P()))
+
+    def test_batch_handoff_without_device_resident_break_is_sharded(self) -> None:
+        # The parent graph holds every device's rows, so a batch value handed to
+        # an eager node leaves sharded even with no device-resident break.
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta.update(is_batch_input=True, batch_dim=0)
+        _set_val(x, (8, 3))
+        handoff = graph.call_function(torch.ops.aten.relu.default, args=(x,))
+        handoff.meta.update(is_batch_input=True, batch_dim=0)
+        _set_val(handoff, (8, 3))
+        graph.output((handoff,))
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+
+        _, out_specs = self._capture_specs(gm, torch_output_indices={0})
+
+        self.assertEqual(out_specs, (P("torch_dist", None),))
+
+    def test_untagged_break_input_is_sharded_on_dim_0(self) -> None:
+        # A graph break reads each device's block stacked on dim 0, even when
+        # batch propagation lost the tag on the way (e.g. through ``>>``).
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta.update(is_batch_input=True, batch_dim=0)
+        _set_val(x, (8,))
+        ids = graph.call_function(torch.ops.aten.__rshift__.Scalar, args=(x, 1))
+        _set_val(ids, (8,))
+        graph.output((ids,))
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+
+        _, out_specs = self._capture_specs(
+            gm, torch_output_indices={0}, break_input_indices={0}
+        )
+
+        self.assertEqual(out_specs, (P("torch_dist"),))
+
+    def test_untagged_handoff_crosses_on_dim_0(self) -> None:
+        # Producer and consumer of a handoff agree on dim 0, so each device
+        # reads back its own block whether the value is per device or not.
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta.update(is_batch_input=True, batch_dim=0)
+        _set_val(x, (8,))
+        ids = graph.call_function(torch.ops.aten.__rshift__.Scalar, args=(x, 1))
+        ids.meta["xla_handoff"] = True
+        _set_val(ids, (8,))
+        graph.output((ids,))
+        _, out_specs = self._capture_specs(fx.GraphModule(torch.nn.Module(), graph))
+        self.assertEqual(out_specs, (P("torch_dist"),))
+
+        graph = fx.Graph()
+        h = graph.placeholder("h")
+        h.meta["xla_handoff"] = True
+        _set_val(h, (8, 3))
+        graph.output((h,))
+        in_specs, _ = self._capture_specs(
+            fx.GraphModule(torch.nn.Module(), graph), final_output_indices={0}
+        )
+        self.assertEqual(in_specs, (P("torch_dist"),))
+
+    def test_weights_only_handoff_leaves_one_copy_per_device(self) -> None:
+        graph = fx.Graph()
+        w = graph.placeholder("w")
+        _set_val(w, (3,))
+        out = graph.call_function(torch.ops.aten.relu.default, args=(w,))
+        out.meta["xla_handoff"] = True
+        _set_val(out, (3,))
+        graph.output((out,))
+        in_specs, out_specs = self._capture_specs(
+            fx.GraphModule(torch.nn.Module(), graph)
+        )
+        self.assertEqual((in_specs, out_specs), ((P(),), (P("torch_dist"),)))
+
+    def test_0d_handoff_out_is_logged_with_its_op(self) -> None:
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        _set_val(x, (3,))
+        total = graph.call_function(torch.ops.aten.sum.default, args=(x,))
+        total.meta["xla_handoff"] = True
+        _set_val(total, ())
+        graph.output((total,))
+        with self.assertLogs(xla_lower_logger, level="INFO") as logs:
+            self._capture_specs(fx.GraphModule(torch.nn.Module(), graph))
+        self.assertIn(
+            f"shard_map: 0-d handoffs out: {total.name}=aten.sum.default(x)",
+            "\n".join(logs.output),
+        )
+
 
 class CompileXlaRouteTest(unittest.TestCase):
     """``_compile_xla`` runs a collective-free subgraph in ``shard_map`` when it
-    exchanges values with a device-resident graph break."""
+    has batch inputs, exchanges values with a device-resident graph break, or
+    hands values to or from another subgraph."""
 
-    def _route(self, device_output_indices: set[int], args: Tuple[Any, ...]) -> Any:
+    def _route(
+        self,
+        device_output_indices: set[int],
+        args: Tuple[Any, ...],
+        is_batch: bool = False,
+        handoff: bool = False,
+    ) -> Any:
         graph = fx.Graph()
         x = graph.placeholder("x")
+        x.meta["is_batch_input"] = is_batch
+        x.meta["xla_handoff"] = handoff
         _set_val(x, (8, 3))
         graph.output((x,))
         module = _XLAModule(
@@ -318,6 +447,8 @@ class CompileXlaRouteTest(unittest.TestCase):
         self.assertEqual("plain", self._route(set(), host_arg))
         self.assertEqual("shard_map", self._route({0}, host_arg))
         self.assertEqual("shard_map", self._route(set(), (jax.numpy.ones((8, 3)),)))
+        self.assertEqual("shard_map", self._route(set(), host_arg, is_batch=True))
+        self.assertEqual("shard_map", self._route(set(), host_arg, handoff=True))
 
 
 if __name__ == "__main__":
