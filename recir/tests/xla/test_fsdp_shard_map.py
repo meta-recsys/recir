@@ -72,12 +72,14 @@ class ShardMapFsdpSpecsTest(unittest.TestCase):
         gm: fx.GraphModule,
         torch_output_indices: Optional[set[int]] = None,
         device_output_indices: Optional[set[int]] = None,
+        final_output_indices: Optional[set[int]] = None,
     ) -> Tuple[Any, Any]:
         """Run the real ``_jit_shard_map`` and capture the specs it hands to
         ``shard_map``, short-circuiting before the JAX lowering."""
         module = _XLAModule(gm, backend_type=BackendType.XLA_SHARD_MAP)
         module.torch_output_indices = torch_output_indices
         module.device_output_indices = device_output_indices or set()
+        module.final_output_indices = final_output_indices or set()
         captured: Dict[str, Any] = {}
 
         def _fake_shard_map(
@@ -289,6 +291,32 @@ class ShardMapFsdpSpecsTest(unittest.TestCase):
         _, out_specs = self._capture_specs(gm, device_output_indices={0})
 
         self.assertEqual(out_specs, (P("torch_dist", None), P()))
+
+    def test_per_device_handoff_is_sharded_along_its_batch_dim(self) -> None:
+        # In a subgraph next to a device-resident break, a batch value handed to
+        # the next subgraph is this device's block along its batch_dim, entering
+        # and leaving; a final output keeps P().
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta.update(is_batch_input=True, batch_dim=1)
+        _set_val(x, (3, 8))
+        handoff = graph.call_function(torch.ops.aten.relu.default, args=(x,))
+        handoff.meta.update(is_batch_input=True, batch_dim=1)
+        _set_val(handoff, (3, 8))
+        ids = graph.call_function(torch.ops.aten.neg.default, args=(x,))
+        _set_val(ids, (3, 8))
+        loss = graph.call_function(torch.ops.aten.sum.default, args=(x,))
+        loss.meta["is_batch_input"] = True
+        _set_val(loss, (1,))
+        graph.output((handoff, ids, loss))
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+
+        in_specs, out_specs = self._capture_specs(
+            gm, device_output_indices={1}, final_output_indices={2}
+        )
+
+        self.assertEqual(in_specs, (P(None, "torch_dist"),))
+        self.assertEqual(out_specs, (P(None, "torch_dist"), P("torch_dist", None), P()))
 
 
 class CompileXlaRouteTest(unittest.TestCase):

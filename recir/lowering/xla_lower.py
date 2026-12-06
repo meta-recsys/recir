@@ -1027,11 +1027,17 @@ class _XLAModule(LazilyBuiltModule):
         is_fsdp: List[bool] = [get_state_layout(n) is not None for n in placeholders]
         # FSDP weights are fed as /N per-device shards (Shard(0)); the baked
         # all-gather in the traced body reconstructs the full weight. Batch
-        # inputs are Shard(0) along the batch dim. Everything else replicated.
+        # inputs are sharded along their batch_dim. Everything else replicated.
         # Without the is_fsdp branch, weights get P() (replicated) and the
         # body's all-gather double-expands them to N*full.
+        batch_dims = [
+            n.meta.get("batch_dim", 0) if is_batch[i] else 0
+            for i, n in enumerate(placeholders)
+        ]
         in_specs = tuple(
-            P("torch_dist") if (is_batch[i] or is_fsdp[i]) else P()
+            P(*[None] * batch_dims[i], "torch_dist")
+            if (is_batch[i] or is_fsdp[i])
+            else P()
             for i in range(len(placeholders))
         )
         # Output specs mirror ``_jit_gspmd``: FSDP-derived outputs (e.g. the
@@ -1052,9 +1058,16 @@ class _XLAModule(LazilyBuiltModule):
             )
             return val.ndim if hasattr(val, "ndim") else 0
 
+        per_device = bool(self.device_output_indices) or any(
+            isinstance(a, jax.Array) for a in args
+        )
         out_spec_list: List[Any] = []
         for i, leaf in enumerate(out_leaves):
             ndim = _leaf_ndim(leaf)
+            own_block = self._own_block_out_spec(i, leaf, ndim, mesh, per_device)
+            if own_block is not None:
+                out_spec_list.append(own_block)
+                continue
             out_val = (
                 leaf.meta.get("val", None) if isinstance(leaf, torch.fx.Node) else None
             )
@@ -1074,10 +1087,6 @@ class _XLAModule(LazilyBuiltModule):
             # Other user outputs preserve the historical replicated contract.
             if i in torch_indices and fsdp_src is None:
                 out_spec_list.append(P())
-                continue
-            # A device-resident graph break reads each device's own block.
-            if i in self.device_output_indices and ndim >= 1:
-                out_spec_list.append(P("torch_dist", *([None] * (ndim - 1))))
                 continue
             if fsdp_src is not None and ndim >= 1:
                 out_spec_list.append(P("torch_dist", *([None] * (ndim - 1))))
@@ -1138,6 +1147,7 @@ class _XLAModule(LazilyBuiltModule):
                 mesh,
                 is_batch_input=is_batch[j],
                 is_fsdp_tensor=is_fsdp[j],
+                input_batch_dim=batch_dims[j],
                 fsdp_host_shard_count=fsdp_host_shard_count,
             )
             for j, a in enumerate(args)
@@ -1160,6 +1170,7 @@ class _XLAModule(LazilyBuiltModule):
                     mesh,
                     is_batch_input=is_batch[j],
                     is_fsdp_tensor=is_fsdp[j],
+                    input_batch_dim=batch_dims[j],
                     fsdp_host_shard_count=fsdp_host_shard_count,
                 )
                 for j, a in enumerate(run_args)
@@ -1228,6 +1239,22 @@ class _XLAModule(LazilyBuiltModule):
             return self._postprocess_jax_output(jax_out, input_device)
 
         return lowered, run
+
+    def _own_block_out_spec(
+        self, index: int, leaf: Any, ndim: int, mesh: Mesh, per_device: bool
+    ) -> Optional[P]:
+        """The shard_map out-spec of an output that holds each device's own
+        block, else None. Around a device-resident graph break the step is split
+        into subgraphs (``per_device``): a batch value one subgraph hands to the
+        next leaves sharded along its batch_dim, as ``_jit_gspmd`` hands it over,
+        and the break itself reads each device's block along dim 0."""
+        if per_device and index not in self.final_output_indices:
+            sharding = self._batch_boundary_output_sharding(leaf, mesh)
+            if sharding is not None:
+                return sharding.spec
+        if index in self.device_output_indices and ndim >= 1:
+            return P("torch_dist", *([None] * (ndim - 1)))
+        return None
 
     @staticmethod
     def _batch_boundary_output_sharding(
