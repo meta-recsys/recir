@@ -109,6 +109,27 @@ class HardwareRNGTests(unittest.TestCase):
         self.assertLess(abs(float(np.mean(first == later)) - 0.82), 0.005)
         print("HARDWARE_RNG_CHIP_MEANS", means.tolist(), flush=True)
 
+    def test_shard_map_devices_draw_their_own_masks(self) -> None:
+        """Each data-parallel device masks its own rows independently, as each
+        production rank draws its own."""
+        mesh = Mesh(np.asarray(jax.devices()), ("torch_dist",))
+        with patch.dict(os.environ, {"RECIR_DROPOUT_PRNG_IMPL": "threefry2x32"}):
+            fn = jax.jit(
+                jax.shard_map(
+                    lambda c: _jbernoulli_keyed(jnp.zeros((4096, 32)), 0.9, c, 2, 0),
+                    mesh=mesh,
+                    in_specs=PartitionSpec(),
+                    out_specs=PartitionSpec("torch_dist"),
+                    check_vma=False,
+                )
+            )
+            masks = np.asarray(fn(jnp.uint32(500))).reshape(8, -1)
+            repeated = np.asarray(fn(jnp.uint32(500))).reshape(8, -1)
+        np.testing.assert_array_equal(masks, repeated)
+        for chip in range(1, 8):
+            agreement = np.mean(masks[0] == masks[chip])
+            self.assertLess(abs(float(agreement) - 0.82), 0.01)
+
     def test_probability_edges_and_output_dtypes(self) -> None:
         with patch.dict(os.environ, {"RECIR_DROPOUT_PRNG_IMPL": "rbg"}):
             for dtype in (jnp.float32, jnp.bfloat16):
