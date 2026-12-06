@@ -176,6 +176,9 @@ def _jbernoulli_keyed(
         return _hardware_bernoulli_mask(key, self.shape, p).astype(self.dtype)
     key = jax.random.fold_in(jax.random.PRNGKey(base_seed), _fold_counter(counter))
     key = jax.random.fold_in(key, site)
+    # Inside a data-parallel shard_map each device draws for its own batch.
+    if "torch_dist" in jax.sharding.get_abstract_mesh().manual_axes:
+        key = jax.random.fold_in(key, jax.lax.axis_index("torch_dist"))
     # Cast back to the caller's dtype: the consumer is ``noise.div_(p)`` then
     # ``input * noise``, so a bool mask would be wrong. torchax's InplaceOp gets
     # away with returning bool only because it lands in ``to_mutate.copy_(...)``

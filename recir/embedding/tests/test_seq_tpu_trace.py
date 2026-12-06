@@ -28,6 +28,7 @@ from recir.embedding.backend import (
 )
 from recir.embedding.tpu import (
     _seed_in_graph_tables_from_ec,
+    _slice_per_feature,
     DP_TABLE_PREFIX,
     SHARDED_TABLE_PREFIX,
     TPUEmbeddingBackend,
@@ -229,6 +230,17 @@ class SeqInGraphTraceTest(unittest.TestCase):
             torch.testing.assert_close(
                 out_flat[key].lengths(), out_presliced[key].lengths()
             )
+
+    def test_device_major_slices_each_chip_own_block(self) -> None:
+        keys, seqlens = ["a", "b"], {"a": 3, "b": 2}
+        # Chip c's block: a = 10c+0..2, b = 10c+5..6; lengths a = [c, 1], b = [2, c].
+        values = torch.tensor([0, 1, 2, 5, 6, 10, 11, 12, 15, 16])
+        lengths = torch.tensor([0, 1, 2, 0, 1, 1, 2, 1])
+        ids, lens = _slice_per_feature(values, lengths, keys, seqlens, True)
+        torch.testing.assert_close(ids[0], torch.tensor([[0, 1, 2], [10, 11, 12]]))
+        torch.testing.assert_close(ids[1], torch.tensor([[5, 6], [15, 16]]))
+        torch.testing.assert_close(lens[0], torch.tensor([0, 1, 1, 1]))
+        torch.testing.assert_close(lens[1], torch.tensor([2, 0, 2, 1]))
 
     def test_fx_trace_has_opaque_op(self) -> None:
         module, kjt, _ = _build_module_and_kjt()
