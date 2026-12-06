@@ -15,8 +15,8 @@ import numpy as np
 import torch
 from recir.api import make_compiled_runner
 from recir.backends.types import BackendType
-from recir.fb.examples.fm_v3_common.capacity import CapacityBucket, CapacitySelector
 from recir.fb.examples.fm_v3_common.padding_graph_set import PaddingGraphSet
+from recir.fb.mvai.capacity import CapacityBucket, CapacitySelector
 from recir.lowering.xla_device_state import XLADeviceStateManager
 from recir.lowering.xla_lower import _XLAModule
 from recir.training.graph_state import graph_local_state_indices, SharedGraphState
@@ -49,8 +49,9 @@ class TestCapacitySelection(TestCase):
     def test_remote_overflow_is_collective_before_error(self) -> None:
         work = Mock()
 
-        def all_reduce(tensor: torch.Tensor, op: object, async_op: bool) -> Mock:
-            work.wait.side_effect = lambda: tensor.fill_(2)
+        def all_reduce(tensor: torch.Tensor, op: object, **kwargs: object) -> Mock:
+            # A peer fits no bucket.
+            work.wait.side_effect = lambda: tensor.fill_(0)
             return work
 
         with (
@@ -68,8 +69,9 @@ class TestCapacitySelection(TestCase):
     def test_remote_host_selects_large_graph_for_everyone(self) -> None:
         work = Mock()
 
-        def all_reduce(tensor: torch.Tensor, op: object, async_op: bool) -> Mock:
-            work.wait.side_effect = lambda: tensor.fill_(1)
+        def all_reduce(tensor: torch.Tensor, op: object, **kwargs: object) -> Mock:
+            # A peer does not fit the first bucket.
+            work.wait.side_effect = lambda: tensor[:1].zero_()
             return work
 
         with (

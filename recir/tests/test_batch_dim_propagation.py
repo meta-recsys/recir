@@ -702,6 +702,22 @@ class IndexingScatterPropagationTest(unittest.TestCase):
         self.assertTrue(out.meta.get("is_batch_input"))
         self.assertEqual(out.meta.get("batch_dim"), 0)
 
+    def test_index_put_into_unbatched_self_does_not_propagate(self) -> None:
+        """A buffer written at batch positions keeps the buffer's shape."""
+        graph = fx.Graph()
+        table = _untagged_placeholder(graph, "table", torch.empty(1001))
+        idx = _make_placeholder(graph, "idx", torch.empty(128, dtype=torch.int64))
+        vals = _make_placeholder(graph, "vals", torch.empty(128))
+        out = graph.call_function(
+            torch.ops.aten.index_put.default, args=(table, [idx], vals)
+        )
+        _set_val(out, torch.empty(1001))
+        graph.output(out)
+
+        self._run_propagation_on(graph)
+
+        self.assertFalse(out.meta.get("is_batch_input"))
+
     def test_jagged_chain_preserves_batch_end_to_end(self) -> None:
         """index_select -> scatter_add -> index_put: the tag survives the
         whole jagged marshalling chain (mirrors the embedding->HSTU path)."""
