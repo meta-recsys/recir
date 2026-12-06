@@ -49,8 +49,9 @@ class TestCapacitySelection(TestCase):
     def test_remote_overflow_is_collective_before_error(self) -> None:
         work = Mock()
 
-        def all_reduce(tensor: torch.Tensor, op: object, async_op: bool) -> Mock:
-            work.wait.side_effect = lambda: tensor.fill_(2)
+        def all_reduce(tensor: torch.Tensor, op: object, **kwargs: object) -> Mock:
+            # A peer fits no bucket.
+            work.wait.side_effect = lambda: tensor.fill_(0)
             return work
 
         with (
@@ -68,8 +69,9 @@ class TestCapacitySelection(TestCase):
     def test_remote_host_selects_large_graph_for_everyone(self) -> None:
         work = Mock()
 
-        def all_reduce(tensor: torch.Tensor, op: object, async_op: bool) -> Mock:
-            work.wait.side_effect = lambda: tensor.fill_(1)
+        def all_reduce(tensor: torch.Tensor, op: object, **kwargs: object) -> Mock:
+            # A peer does not fit the first bucket.
+            work.wait.side_effect = lambda: tensor[:1].zero_()
             return work
 
         with (
