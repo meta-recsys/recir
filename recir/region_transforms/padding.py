@@ -325,14 +325,6 @@ def _unpad_fake(
     return grad.new_empty(shape)
 
 
-def _trim_lengths(lengths: torch.Tensor, budget: int) -> torch.Tensor:
-    """Trim *lengths* so they sum to at most *budget*, preserving order."""
-    capped = lengths.cumsum(0).clamp(max=budget)
-    return torch.diff(
-        capped, prepend=torch.zeros(1, dtype=lengths.dtype, device=lengths.device)
-    )
-
-
 def _per_chip_real_counts(
     batch: int, num_local: int, count: Optional[torch.Tensor]
 ) -> List[int]:
@@ -405,36 +397,30 @@ def pad_jagged_lengths(
     )
     tpb = per_host_target_batch // num_local
     rc = _per_chip_real_counts(B_real, num_local, count)
-    chip_bounds = list(itertools.accumulate(rc, initial=0))
+    assert max(rc, default=0) <= tpb, (
+        f"pad_jagged_lengths: a chip has {max(rc)} real rows, more than its "
+        f"{tpb} target rows"
+    )
 
-    key_lengths = lengths.reshape(num_keys, B_real)
-    # Every block's total in one host read: the per-key cumulative lengths at the
-    # chip boundaries.
-    csum = torch.cat([key_lengths.new_zeros(num_keys, 1), key_lengths.cumsum(1)], 1)
-    at = csum[:, chip_bounds].tolist()
-    out = lengths.new_empty(num_keys * num_local * tpb)
-    pos = 0
-    for k in range(num_keys):
-        budget_pb = per_host_budgets[k] // num_local
-        for c in range(num_local):
-            rc_c = rc[c]
-            bl = key_lengths[k].narrow(0, chip_bounds[c], rc_c)
-            num_dummy_c = tpb - rc_c
-            block_total = int(at[k][c + 1] - at[k][c])
-            if block_total > budget_pb:
-                bl = _trim_lengths(bl, budget_pb)
-                block_total = budget_pb
-            out.narrow(0, pos, rc_c).copy_(bl)
-            dummy_b = out.narrow(0, pos + rc_c, num_dummy_c)
-            pos += tpb
-            block_pad = budget_pb - block_total
-            if block_pad > 0 and num_dummy_c > 0:
-                per_d, rem = divmod(block_pad, num_dummy_c)
-                dummy_b.fill_(per_d)
-                dummy_b.narrow(0, 0, rem).add_(1)
-            else:
-                dummy_b.zero_()
-    return out
+    # Every block at once, as [num_keys, num_local, tpb] with its real rows first.
+    device = lengths.device
+    real_rows = torch.tensor(rc, device=device)
+    slot = torch.arange(tpb, device=device)
+    real = slot < real_rows.unsqueeze(1)
+    blocks = torch.zeros(num_keys, num_local, tpb, dtype=torch.int64, device=device)
+    blocks[:, real] = lengths.reshape(num_keys, B_real).to(torch.int64)
+    # A block over its budget keeps its leading lengths up to the budget.
+    budget = torch.tensor(
+        [b // num_local for b in per_host_budgets], dtype=torch.int64, device=device
+    ).view(num_keys, 1, 1)
+    capped = blocks.cumsum(2).clamp(max=budget)
+    trimmed = torch.diff(capped, dim=2, prepend=torch.zeros_like(capped[:, :, :1]))
+    # The dummy rows share what is left of the block's budget, the first ones
+    # one more.
+    left = budget - blocks.sum(2, keepdim=True).clamp(max=budget)
+    dummies = (tpb - real_rows).clamp(min=1).view(1, num_local, 1)
+    fill = left // dummies + ((slot - real_rows.unsqueeze(1)) < left % dummies)
+    return torch.where(real, trimmed, fill).reshape(-1).to(lengths.dtype)
 
 
 @pad_jagged_lengths.register_fake  # pyre-ignore[56]
