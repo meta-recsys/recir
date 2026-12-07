@@ -11,7 +11,7 @@ import importlib
 import math
 import os
 import unittest
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from typing import Any, cast
 from unittest import mock
 
@@ -20,9 +20,14 @@ import jax.numpy as jnp
 import numpy as np
 from recir.ops.pallas.jagged_hstu_attention import (
     _ALIGNMENT_ROWS,
+    _in_32bit_index_mode,
+    _interleave,
     _native_qkv_inputs,
     _single_block_fits,
+    _single_block_per_step,
+    _single_block_schedule,
     _single_block_stage,
+    _zero_unvisited_tail,
     jagged_hstu_attention_reference,
     pallas_jagged_hstu_attention,
     pallas_jagged_hstu_attention_backward,
@@ -253,6 +258,11 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
     def test_target_attention_and_empty_sequences(self) -> None:
         self._assert_parity([0, 6, 2, 0], [0, 2, 1, 0], max_seq_len=8)
 
+    def test_query_groups_with_many_key_blocks(self) -> None:
+        # 16-row query groups of 4-row blocks: the last group sees 22 key
+        # blocks, more than the forward's 4-bit step code holds.
+        self._assert_parity([70, 13, 80, 1], [0, 3, 5, 0], max_seq_len=80)
+
     def test_start_offset_residues(self) -> None:
         for residue in range(8):
             with self.subTest(residue=residue):
@@ -282,6 +292,15 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         np.testing.assert_allclose(small, mixed, rtol=2e-5, atol=2e-5)
 
     def test_backward_parity(self) -> None:
+        self._assert_backward_parity()
+
+    def test_fused_backward_parity(self) -> None:
+        # Layers longer than a block: one pipeline over (key block, query
+        # block) steps.
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_FUSED_BWD": "1"}):
+            self._assert_backward_parity()
+
+    def _assert_backward_parity(self) -> None:
         for lengths, num_targets, max_seq_len in (
             ([7, 3, 9], [0, 0, 0], 9),
             ([0, 6, 2, 0], [0, 2, 1, 0], 8),
@@ -397,8 +416,9 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         return traced, nested_jaxprs, pallas_calls[0]
 
     def _pipeline_steps(self, pallas_call: Any) -> int:
-        """The most query groups or key blocks the kernel's one pipeline runs:
-        the length of its work list, the scalar operand after the four inputs."""
+        """The most query groups, or the fused backward's (key block, query
+        block) steps, that the kernel's one pipeline runs: the length of its
+        work list, the scalar operand after the four inputs' scalars."""
         self.assertEqual(pallas_call.params["grid_mapping"].grid, (1,))
         return pallas_call.invars[4].aval.shape[0]
 
@@ -414,7 +434,7 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
     def _pipeline_scopes(
         self, nested_jaxprs: list[Any], buffered_shape: tuple[int, ...], count: int
     ) -> list[Any]:
-        """Pipeline loops over at least ``count`` double-buffered refs of
+        """Pipeline loops over at least ``count`` staged refs of
         ``buffered_shape``."""
         return [
             jaxpr
@@ -427,7 +447,7 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             and any(equation.primitive.name == "while" for equation in jaxpr.eqns)
         ]
 
-    def test_native_forward_traces_double_buffered_pipeline(self) -> None:
+    def test_native_forward_traces_staged_pipeline(self) -> None:
         traced, nested_jaxprs, pallas_call = self._trace_native_forward(
             max_seq_len=3072,
             block_q=256,
@@ -435,7 +455,7 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             query_tiles_per_program=4,
         )
         # A sequence lies in the first 3,079 rows of its stage: four 1,024-row
-        # query groups.
+        # query groups (the last sees 25 key blocks).
         self.assertEqual(self._pipeline_steps(pallas_call), 4)
         self.assertEqual(pallas_call.outvars[0].aval.shape, (3072, 128))
         self.assertEqual(traced.jaxpr.outvars[0].aval.shape, (3072, 1, 128))
@@ -449,9 +469,10 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             [aval.dtype for aval in output_scratch], [jnp.dtype(jnp.float32)]
         )
 
-        # K and V stream through one pipeline as double-buffered 2-D blocks.
-        pipeline_scopes = self._pipeline_scopes(nested_jaxprs, (2, 128, 128), 2)
-        self.assertEqual(len(pipeline_scopes), 1)
+        # Q, K and V stream through one pipeline as 2-D blocks in three stages;
+        # the output leaves double-buffered, with a spare row group.
+        pipeline_scopes = self._pipeline_scopes(nested_jaxprs, (3, 128, 128), 2)
+        self.assertTrue(pipeline_scopes)
         pipeline_primitives = {
             equation.primitive.name
             for jaxpr in _walk_nested_jaxprs(pipeline_scopes[0])
@@ -467,7 +488,8 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             for variable in jaxpr.invars
             if "vmem" in str(variable.aval)
         }
-        self.assertIn((2, 1024, 128), vmem_shapes)
+        self.assertIn((3, 1024, 128), vmem_shapes)
+        self.assertIn((2, 1032, 128), vmem_shapes)
         self.assertNotIn((3072, 128), vmem_shapes)
 
         dot_operand_shapes = {
@@ -501,12 +523,12 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         )
 
         # Q is staged in a buffer of the same shape as the K/V blocks.
-        pipeline_scopes = self._pipeline_scopes(nested_jaxprs, (2, 256, 128), 2)
+        pipeline_scopes = self._pipeline_scopes(nested_jaxprs, (3, 256, 128), 3)
         self.assertTrue(pipeline_scopes)
         buffered_refs = [
             variable.aval
             for variable in pipeline_scopes[0].invars
-            if variable.aval.shape == (2, 256, 128)
+            if variable.aval.shape == (3, 256, 128)
         ]
         self.assertEqual(
             {aval.dtype for aval in buffered_refs}, {jnp.dtype(jnp.bfloat16)}
@@ -834,33 +856,32 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         self.assertNotIn("fused", _kernel_name(dq_call))
         self.assertNotIn("fused", _kernel_name(dkv_call))
 
-    def _pipelines_with_buffers(
-        self, call: Any, shapes: Sequence[tuple[int, ...]]
-    ) -> list[Any]:
-        """The kernel's pipeline loops over double-buffered refs of ``shapes``."""
+    def _pipeline_buffer_shapes(self, call: Any) -> list[list[tuple[int, ...]]]:
+        """For each loop scope of the kernel, the sorted shapes of its
+        double-buffered 2-D stages and tiles."""
         return [
-            jaxpr
-            for jaxpr in _walk_nested_jaxprs(call.params["jaxpr"])
-            if any(equation.primitive.name == "while" for equation in jaxpr.eqns)
-            and sorted(
+            sorted(
                 tuple(variable.aval.shape)
                 for variable in jaxpr.invars
-                if len(getattr(variable.aval, "shape", ())) >= 3
+                if len(getattr(variable.aval, "shape", ())) == 3
                 and variable.aval.shape[0] == 2
             )
-            == sorted(shapes)
+            for jaxpr in _walk_nested_jaxprs(call.params["jaxpr"])
+            if any(
+                equation.primitive.name in ("while", "scan") for equation in jaxpr.eqns
+            )
         ]
 
     def test_fused_backward_pipelines_single_block_sequences(self) -> None:
         call = self._trace_fused_backward(max_seq_len=200, block=256)
         self.assertEqual(call.params["grid_mapping"].grid, (1,))
-        # One pipeline over the sequences stages q, k, v and dO as 2-D blocks
-        # and writes dK, dV and dQ as 2-D blocks with a spare row group. The
-        # inputs are padded to a block and a row group.
-        self.assertTrue(
-            self._pipelines_with_buffers(
-                call, [(2, 256, 128)] * 4 + [(2, 264, 128)] * 3
-            )
+        # One pipeline over the sequences, two per step, stages each one's q,
+        # k, v and dO as 2-D blocks and writes its dK, dV and dQ as 2-D blocks
+        # with a spare row group. The inputs are padded to a block and a row
+        # group.
+        self.assertIn(
+            sorted([(2, 256, 128)] * 4 * 2 + [(2, 264, 128)] * 3 * 2),
+            self._pipeline_buffer_shapes(call),
         )
         self.assertEqual(
             [variable.aval.shape for variable in call.outvars], [(264, 128)] * 3
@@ -872,12 +893,82 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         )
         self.assertIn("fwd_single_block", _kernel_name(call))
         self.assertEqual(call.params["grid_mapping"].grid, (1,))
-        self.assertTrue(
-            self._pipelines_with_buffers(call, [(2, 256, 128)] * 3 + [(2, 264, 128)])
+        # Four sequences per step.
+        self.assertIn(
+            sorted([(2, 256, 128)] * 3 * 4 + [(2, 264, 128)] * 4),
+            self._pipeline_buffer_shapes(call),
         )
         self.assertEqual(
             [variable.aval.shape for variable in call.outvars], [(264, 128)]
         )
+
+    def test_single_block_per_step(self) -> None:
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_SINGLE_BLOCK_PER_STEP": ""}):
+            self.assertEqual(_single_block_per_step(False, 1 << 20), 4)
+            self.assertEqual(_single_block_per_step(True, 1 << 20), 2)
+            # Fewer when the buffers would not fit.
+            self.assertEqual(_single_block_per_step(False, 15 << 20), 2)
+            self.assertEqual(_single_block_per_step(True, 60 << 20), 1)
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_SINGLE_BLOCK_PER_STEP": "3"}):
+            self.assertEqual(_single_block_per_step(True, 1 << 20), 3)
+        for value in ("0", "two"):
+            with mock.patch.dict(
+                os.environ, {"RECIR_HSTU_SINGLE_BLOCK_PER_STEP": value}
+            ):
+                with self.assertRaisesRegex(ValueError, "PER_STEP"):
+                    _single_block_per_step(False, 1 << 20)
+
+    def test_single_block_schedule(self) -> None:
+        # Lengths 5, 0 and 16, two per step: a zero-length sequence pads the
+        # second step, and two empty entries follow. Per field: stage start,
+        # input rows (to the end of the row group a sequence ends in), output
+        # rows (up to that group; the last sequence writes it too), and start,
+        # end and first target as stage rows.
+        schedule = _single_block_schedule(
+            jnp.asarray([0, 5, 5, 21], dtype=jnp.int32),
+            jnp.asarray([1, 0, 2], dtype=jnp.int32),
+            per_step=2,
+            block=32,
+        )
+        empty = [0, 0]
+        np.testing.assert_array_equal(
+            np.asarray(schedule).reshape(6, 6),
+            [
+                [0, 0, 0, 16] + empty,
+                [8, 8, 24, 8] + empty,
+                [0, 0, 16, 8] + empty,
+                [0, 5, 5, 5] + empty,
+                [5, 5, 21, 5] + empty,
+                [4, 5, 19, 5] + empty,
+            ],
+        )
+
+    def test_single_block_windows_stay_within_their_buffers(self) -> None:
+        # A 40-row sequence in 16-row blocks (longer than max_seq_len allows):
+        # its input window stops at the 16-row stage buffer and its output
+        # window at the 24-row output buffer, not in the next sequence's.
+        schedule = np.asarray(
+            _single_block_schedule(
+                jnp.asarray([0, 40, 45], dtype=jnp.int32),
+                jnp.asarray([0, 0], dtype=jnp.int32),
+                per_step=2,
+                block=16,
+            )
+        ).reshape(6, 4)
+        np.testing.assert_array_equal(schedule[1, :2], [16, 8])
+        np.testing.assert_array_equal(schedule[2, :2], [24, 8])
+
+    def test_interleave_starts_one_chain_per_round(self) -> None:
+        order: list[str] = []
+
+        def chain(name: str) -> Iterator[None]:
+            for phase in range(3):
+                order.append(f"{name}{phase}")
+                if phase < 2:
+                    yield
+
+        _interleave(chain(name) for name in "abc")
+        self.assertEqual(order, ["a0", "a1", "b0", "a2", "b1", "c0", "b2", "c1", "c2"])
 
     def _dot_output_shapes(self, call: Any) -> set[tuple[int, ...]]:
         return {
@@ -902,6 +993,60 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             self.assertNotIn((1, 128, 256), shapes)
             self.assertNotIn((1, 256, 256), shapes)
 
+    def test_strip_rows_from_the_environment(self) -> None:
+        # 64-row strips of the 208 computed rows: 64 rows see 128 keys twice,
+        # then 256 keys for the rest.
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_STRIP_ROWS": "64"}):
+            _, _, forward = self._trace_native_forward(
+                max_seq_len=200, block_q=256, block_k=256
+            )
+            backward = self._trace_fused_backward(max_seq_len=200, block=256)
+        for call in (forward, backward):
+            shapes = self._dot_output_shapes(call)
+            self.assertIn((1, 64, 128), shapes)
+            self.assertIn((1, 64, 256), shapes)
+            self.assertIn((1, 16, 256), shapes)
+            # The default 128-row strips' second strip.
+            self.assertNotIn((1, 80, 256), shapes)
+
+    def test_single_block_strip_rows_override(self) -> None:
+        # Single-block layers take RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS; layers
+        # longer than a block keep RECIR_HSTU_STRIP_ROWS on their diagonal.
+        env = {
+            "RECIR_HSTU_STRIP_ROWS": "64",
+            "RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS": "96",
+        }
+        with mock.patch.dict(os.environ, env):
+            single = self._trace_fused_backward(max_seq_len=200, block=256)
+            longer = self._trace_fused_backward(max_seq_len=600, block=256)
+        self.assertIn((1, 96, 128), self._dot_output_shapes(single))
+        self.assertNotIn((1, 64, 128), self._dot_output_shapes(single))
+        self.assertIn((1, 64, 128), self._dot_output_shapes(longer))
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_STRIP_ROWS": "60"}):
+            with self.assertRaisesRegex(ValueError, "RECIR_HSTU_STRIP_ROWS"):
+                self._trace_fused_backward(max_seq_len=200, block=256)
+
+    def _tanh_dtypes(self, call: Any) -> set[Any]:
+        return {
+            equation.invars[0].aval.dtype
+            for jaxpr in _walk_nested_jaxprs(call.params["jaxpr"])
+            for equation in jaxpr.eqns
+            if equation.primitive.name == "tanh"
+        }
+
+    def test_bf16_elementwise_computes_tanh_silu_in_bf16(self) -> None:
+        for bf16, dtype in (("0", jnp.float32), ("1", jnp.bfloat16)):
+            with mock.patch.dict(
+                os.environ,
+                {"RECIR_HSTU_TANH_SILU": "1", "RECIR_HSTU_BF16_ELEMENTWISE": bf16},
+            ):
+                _, _, forward = self._trace_native_forward(
+                    max_seq_len=600, block_q=256, block_k=256
+                )
+                backward = self._trace_fused_backward(max_seq_len=600, block=256)
+            for call in (forward, backward):
+                self.assertEqual(self._tanh_dtypes(call), {jnp.dtype(dtype)})
+
     def test_fused_backward_computes_diagonal_blocks_in_query_strips(self) -> None:
         shapes = self._dot_output_shapes(
             self._trace_fused_backward(max_seq_len=600, block=256)
@@ -911,9 +1056,38 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         self.assertIn((1, 128, 128), shapes)
         self.assertIn((1, 128, 256), shapes)
 
+    def _cond_count(self, call: Any) -> int:
+        return sum(
+            equation.primitive.name == "cond"
+            for jaxpr in _walk_nested_jaxprs(call.params["jaxpr"])
+            for equation in jaxpr.eqns
+        )
+
+    def test_fused_backward_skips_strips_past_the_end(self) -> None:
+        # 128-row diagonal strips of 256-row blocks: with skipping, the second
+        # strip of each diagonal block runs under its own condition; ``split``
+        # also runs off-diagonal blocks that end past the sequence as 256-row
+        # strips (one strip here, so the shapes stay whole).
+        base = self._trace_fused_backward(max_seq_len=600, block=256)
+        conds = {}
+        for value in ("1", "split"):
+            with mock.patch.dict(os.environ, {"RECIR_HSTU_SKIP_PAST_END": value}):
+                call = self._trace_fused_backward(max_seq_len=600, block=256)
+            conds[value] = self._cond_count(call)
+            self.assertEqual(
+                self._dot_output_shapes(call), self._dot_output_shapes(base)
+            )
+        self.assertGreater(conds["1"], self._cond_count(base))
+        self.assertGreater(conds["split"], conds["1"])
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_SKIP_PAST_END": "2"}):
+            with self.assertRaisesRegex(ValueError, "RECIR_HSTU_SKIP_PAST_END"):
+                self._trace_fused_backward(max_seq_len=600, block=256)
+
     def test_fused_backward_accumulates_dq_over_kv_blocks(self) -> None:
         call = self._trace_fused_backward(max_seq_len=600, block=256)
-        self.assertEqual(self._pipeline_steps(call), 3)
+        # Three key blocks: a step per (key block, query block) pair on or
+        # below the diagonal.
+        self.assertEqual(self._pipeline_steps(call), 6)
         kernel_jaxpr = next(_walk_nested_jaxprs(call.params["jaxpr"]))
         accumulators = [
             variable.aval
@@ -923,6 +1097,28 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
         self.assertEqual(
             [aval.dtype for aval in accumulators], [jnp.dtype(jnp.float32)]
         )
+
+    def test_tail_zero_zeroes_only_the_rows_after_the_last_sequence(self) -> None:
+        # 2-D arrays keep the 8-row group the last sequence ends in. Arrays under
+        # 2048 rows take a select; the kernel covers longer tails with whole
+        # 2048-row windows and shorter ones with two power-of-two windows. (On
+        # TPU, 2-D windows may also cover the rows padding the last (8, 128)
+        # tile, which the interpreter rejects as out of bounds.)
+        zero_tail = _in_32bit_index_mode(_zero_unvisited_tail)
+        for shape, ends in (
+            ((37, 128), (37, 36, 29, 0)),
+            ((2056, 128), (2056, 2051, 2045, 2000, 13, 0)),
+            ((4104, 128), (4104, 4000, 2049, 2044, 51)),
+            ((2050, 2, 128), (2050, 2049, 2047, 1, 0)),
+        ):
+            packed = jax.random.normal(jax.random.key(1), shape, jnp.float32)
+            align = 8 if len(shape) == 2 else 1
+            for end in ends:
+                with self.subTest(shape=shape, end=end):
+                    offsets = jnp.asarray([0, end // 2, end], dtype=jnp.int32)
+                    actual = zero_tail(packed, offsets, interpret=True)
+                    keep = end + (-end) % align
+                    np.testing.assert_array_equal(actual, packed.at[keep:].set(0))
 
     def test_rejects_invalid_shapes(self) -> None:
         q, k, v, offsets = self._inputs([3, 2])

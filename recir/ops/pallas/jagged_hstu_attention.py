@@ -43,7 +43,8 @@ _DEFAULT_QUERY_TILES_PER_PROGRAM = 4
 _DEFAULT_BACKWARD_QUERY_TILES_PER_PROGRAM = 2
 _FUSED_BACKWARD_VMEM_LIMIT = 56 * 1024 * 1024
 _FUSED_BACKWARD_SCORE_TILES = 4
-# Rows per query strip when a causal tile on the diagonal is computed in strips.
+# Rows per query strip when a causal tile on the diagonal is computed in strips;
+# see ``_query_strips`` for the overrides.
 _QUERY_STRIP_ROWS = 128
 _AXIS = "torch_dist"
 _PAD_SEQS_PER_DEVICE: int | None = None
@@ -294,60 +295,100 @@ def _native_sequence_layout(
 _TAIL_ZERO_BLOCK = 2048
 
 
-def _tail_zero_kernel(seq_off_ref, src, out_hbm_ref, *, rows: int, last: int) -> None:
-    index = pl.program_id(0)
+def _tail_zero_kernel(
+    seq_off_ref, src, out_hbm_ref, zeros_ref, sem, *, rows: int, last: int
+) -> None:
+    """DMA zeros from ``zeros_ref`` over ``[tail start, rows)``, in one program.
+
+    A tail of at least ``_TAIL_ZERO_BLOCK`` rows takes whole windows of that size,
+    the last one ending at ``rows``; a shorter tail takes two windows of the largest
+    power-of-two size that fits in it, one at each end. Windows overlap but never
+    leave the tail.
+    """
+    del src
     # 2-D rows are tiled in groups of 8, and the 2-D kernels write the group the
     # last sequence ends in.
     align = _ALIGNMENT_ROWS if len(out_hbm_ref.shape) == 2 else 1
     if align > 1:
         rows = _tile_rows(rows)
+    block = _TAIL_ZERO_BLOCK
+    tail_start = seq_off_ref[last]
+    tail_start = jnp.minimum(tail_start + (-tail_start) % align, rows)
+    tail = rows - tail_start
 
-    def _emit(dst_ref) -> None:
-        dst_ref[...] = jnp.zeros_like(dst_ref)
+    def _window(start: Any, size: int) -> Any:
+        if align > 1:
+            start = pl.multiple_of(start, align)
+        return pltpu.make_async_copy(
+            zeros_ref.at[pl.ds(0, size)], out_hbm_ref.at[pl.ds(start, size)], sem
+        )
 
-    def _window(_):
-        tail_start = seq_off_ref[last]
-        tail_start = tail_start + (-tail_start) % align
-        start_raw = jnp.maximum(index * _TAIL_ZERO_BLOCK, tail_start)
-        stop = jnp.minimum((index + 1) * _TAIL_ZERO_BLOCK, rows)
-        size = jnp.clip(stop - start_raw, 0, _TAIL_ZERO_BLOCK)
-        start = pl.multiple_of(jnp.clip(start_raw, 0, max(rows - align, 0)), align)
-        return pl.ds(start, size), *(0,) * (len(out_hbm_ref.shape) - 1)
+    @pl.when(tail > 0)
+    def _zero_scratch() -> None:
+        zeros_ref[...] = jnp.zeros_like(zeros_ref)
 
-    pltpu.emit_pipeline(
-        _emit,
-        grid=(1,),
-        out_specs=(
-            pl.BlockSpec(
-                (pl.BoundedSlice(_TAIL_ZERO_BLOCK), *out_hbm_ref.shape[1:]),
-                _window,
-                memory_space=pltpu.VMEM,
-            ),
-        ),
-    )(out_hbm_ref)
+    @pl.when(tail >= block)
+    def _whole_windows() -> None:
+        def _start(i: Any) -> Any:
+            return jnp.minimum(tail_start + i * block, rows - block)
+
+        count = pl.cdiv(tail, block)
+        jax.lax.fori_loop(
+            0, count, lambda i, c: (_window(_start(i), block).start(), c)[1], 0
+        )
+        jax.lax.fori_loop(
+            0, count, lambda i, c: (_window(_start(i), block).wait(), c)[1], 0
+        )
+
+    size = block // 2
+    while size >= align:
+
+        @pl.when((tail >= size) & (tail < 2 * size))
+        def _two_windows(size: int = size) -> None:
+            first, second = _window(tail_start, size), _window(rows - size, size)
+            first.start()
+            second.start()
+            first.wait()
+            second.wait()
+
+        size //= 2
 
 
-def _zero_unvisited_tail(packed: jax.Array, seq_offsets: jax.Array) -> jax.Array:
+def _zero_unvisited_tail(
+    packed: jax.Array, seq_offsets: jax.Array, *, interpret: bool = False
+) -> jax.Array:
     """Zero ``[seq_offsets[-1], L)``, the rows no grid program writes (for 2-D
     ``packed``, from the next multiple of 8).
 
-    Each block clamps its write to that region, so blocks before it transfer
-    nothing. Aliasing a zeroed buffer to the output also works, but memsets the
-    whole tensor.
+    One program DMAs a zeroed scratch over the tail. Aliasing a zeroed buffer to
+    the output also works, but memsets the whole tensor.
     """
     rows = int(packed.shape[0])
+    if rows < _TAIL_ZERO_BLOCK:
+        # Too small for the kernel's windows; one select costs less than a launch.
+        align = _ALIGNMENT_ROWS if packed.ndim == 2 else 1
+        end = seq_offsets[-1].astype(jnp.int32)
+        row = jnp.arange(rows, dtype=jnp.int32).reshape(-1, *(1,) * (packed.ndim - 1))
+        return jnp.where(row < end + (-end) % align, packed, jnp.zeros_like(packed))
+    # The TPU interpreter hands only ANY-space refs the caller's buffers.
+    space = pl.ANY if interpret else pltpu.HBM
     return pl.pallas_call(
         functools.partial(
             _tail_zero_kernel, rows=rows, last=int(seq_offsets.shape[0]) - 1
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(pl.cdiv(rows, _TAIL_ZERO_BLOCK),),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=space)],
+            out_specs=pl.BlockSpec(memory_space=space),
+            scratch_shapes=(
+                pltpu.VMEM((_TAIL_ZERO_BLOCK, *packed.shape[1:]), packed.dtype),
+                pltpu.SemaphoreType.DMA,
+            ),
         ),
         out_shape=jax.ShapeDtypeStruct(packed.shape, packed.dtype),
         input_output_aliases={1: 0},
+        interpret=pltpu.InterpretParams() if interpret else False,
         name="pallas_jagged_tail_zero",
     )(seq_offsets.astype(jnp.int32), packed)
 
@@ -407,6 +448,232 @@ def _native_qkv_inputs(
     return scalar_args, hbm_args
 
 
+def _when_traced(condition: Any, body: Callable[[], None]) -> None:
+    """``pl.when(condition)(body)``, or ``body()`` when ``condition`` is None."""
+    if condition is None:
+        body()
+    else:
+        pl.when(condition)(body)
+
+
+def _zero_stage_outside(lead_refs, trail_refs, local_start, local_end) -> None:
+    """Zero, in place, the rows of 2-D stages before ``local_start`` (in
+    ``lead_refs``; ``local_start`` < 8, the start of a sequence in its first
+    stage) and from ``local_end`` (in ``trail_refs``): ``_sequence_rows`` without
+    the copy, and only in the stages that hold a sequence boundary."""
+    if lead_refs:
+
+        @pl.when(local_start > 0)
+        def _zero_lead() -> None:
+            for ref in lead_refs:
+                # The packed (sublane) tile of the stage's dtype.
+                sub = _ALIGNMENT_ROWS * max(4 // jnp.dtype(ref.dtype).itemsize, 1)
+                row = jax.lax.broadcasted_iota(jnp.int32, (sub, 1), 0)
+                ref[:sub, :] = jnp.where(
+                    row >= local_start, ref[:sub, :], jnp.zeros((), ref.dtype)
+                )
+
+    if trail_refs:
+
+        @pl.when(local_end < trail_refs[0].shape[0])
+        def _zero_trail() -> None:
+            for ref in trail_refs:
+                row = jax.lax.broadcasted_iota(jnp.int32, (ref.shape[0], 1), 0)
+                ref[...] = jnp.where(
+                    row < local_end, ref[...], jnp.zeros((), ref.dtype)
+                )
+
+
+def _stage_bits(seq_offsets_ref, sequence):
+    """``_single_block_stage`` with the 8-row rounding as bit operations, which
+    for int32 give the same values as ``%`` in fewer scalar steps."""
+    start = seq_offsets_ref[sequence]
+    length = seq_offsets_ref[sequence + 1] - start
+    prefix = jnp.bitwise_and(start, _ALIGNMENT_ROWS - 1)
+    return pl.multiple_of(start - prefix, _ALIGNMENT_ROWS), length, prefix
+
+
+def _round_up_bits(rows):
+    """``rows`` rounded up to whole 8-row groups (bit operations)."""
+    return jnp.bitwise_and(rows + _ALIGNMENT_ROWS - 1, -_ALIGNMENT_ROWS)
+
+
+def _window(start_ref, size_ref, index):
+    """The ``pl.ds`` of a precomputed DMA window (8-row aligned): the pipelines'
+    index maps, evaluated several times per step, are then two SMEM loads."""
+    return pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), size_ref[index])
+
+
+def _out_rows_bits(local_end, block: int, last):
+    """Rows an output window of ``block`` rows writes, ``local_end`` being the
+    sequence's end in its rows: the 8-row groups before the end, and for the
+    last sequence the group it ends in (bit operations for ``%``)."""
+    low = jnp.bitwise_and(local_end, _ALIGNMENT_ROWS - 1)
+    up = jnp.bitwise_and(-local_end, _ALIGNMENT_ROWS - 1)
+    return jnp.where(
+        local_end <= block,
+        jnp.where(last, local_end + up, local_end - low),
+        block,
+    )
+
+
+def _carry_row_groups_bits(
+    tile_ref, carry_ref, prefix, end, *, starts=True, ends=True, last=False
+) -> None:
+    """``_carry_row_groups`` with bit operations for ``%``."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (_ALIGNMENT_ROWS, 1), 0)
+
+    @pl.when(starts)
+    def _take_carry() -> None:
+        tile_ref[:_ALIGNMENT_ROWS] = jnp.where(
+            row < prefix, carry_ref[...], tile_ref[:_ALIGNMENT_ROWS]
+        )
+
+    @pl.when(ends)
+    def _carry_end() -> None:
+        end_group = pl.multiple_of(
+            end - jnp.bitwise_and(end, _ALIGNMENT_ROWS - 1), _ALIGNMENT_ROWS
+        )
+        carry_ref[...] = tile_ref[pl.ds(end_group, _ALIGNMENT_ROWS)]
+
+        @pl.when(last)
+        def _zero_past_end() -> None:
+            tile_ref[pl.ds(end_group, _ALIGNMENT_ROWS)] = jnp.where(
+                row < end - end_group, carry_ref[...], 0
+            ).astype(tile_ref.dtype)
+
+
+# A step's pipeline flags (``_pipeline_flags``): per input window ``w``, bit
+# ``3 w`` (the step's window is new) and bits ``3 w + 1``-``3 w + 2`` (its stage);
+# for the output window, whether it is new, its stage and whether the step is
+# its last.
+_FLAG_OUT_NEW = 1 << 9
+_FLAG_OUT_STAGE = 10
+_FLAG_OUT_LAST = 1 << 11
+
+
+def _pipeline_flags(input_windows, output_window, count, stages: int):
+    """Per step, the decisions ``pltpu.emit_pipeline`` makes from the DMA
+    windows (``(start, rows)`` arrays per step; ``count`` steps): which windows
+    are new (differ from the previous step's), which stage holds each (inputs
+    have ``stages``, the output 2), and whether the step is its output window's
+    last."""
+    step = jnp.arange(output_window[0].shape[0], dtype=jnp.int32)
+
+    def new(start, rows):
+        return (step == 0) | (start != jnp.roll(start, 1)) | (rows != jnp.roll(rows, 1))
+
+    def stage(is_new, count: int):
+        return (jnp.cumsum(is_new.astype(jnp.int32)) - 1) % count
+
+    flags = jnp.zeros_like(step)
+    for window, (start, rows) in enumerate(input_windows):
+        is_new = new(start, rows)
+        flags |= jnp.left_shift(is_new.astype(jnp.int32), 3 * window)
+        flags |= jnp.left_shift(stage(is_new, stages), 3 * window + 1)
+    out_new = new(*output_window)
+    out_last = jnp.roll(out_new, -1) | (step == count[0] - 1)
+    flags |= jnp.where(out_new, _FLAG_OUT_NEW, 0)
+    flags |= jnp.left_shift(stage(out_new, 2), _FLAG_OUT_STAGE)
+    flags |= jnp.where(out_last, _FLAG_OUT_LAST, 0)
+    return flags.astype(jnp.int32)
+
+
+def _window_pipeline(
+    body, num_steps, flags_ref, input_windows, output_window, outputs, *, stages: int
+) -> None:
+    """``pltpu.emit_pipeline`` over ``num_steps`` steps with BoundedSlice row
+    windows, its decisions precomputed (``_pipeline_flags``), so that a step's
+    bookkeeping is a few SMEM loads. ``input_windows`` holds per window ``(start
+    ref, rows ref, operands)``, an operand being ``(hbm ref, stage buffers
+    [stages, rows, cols], DMA semaphores [stages])``; ``output_window`` the
+    output's ``(start ref, rows ref)`` and ``outputs`` its operands (2 stages).
+    A step fetches the inputs of the step ``stages - 1`` ahead whose window is
+    new, waits for its own, runs ``body(step, inputs, outputs)`` on the stages,
+    and at its output window's last step writes it; the next window's first
+    step waits for the write before the stage is reused."""
+    assert 2 <= stages <= 4, stages  # the flags hold 2 bits per stage index
+
+    def _stage(flags, shift: int, mask: int):
+        return jnp.bitwise_and(jnp.right_shift(flags, shift), mask)
+
+    def _input_copy(index, flags, window: int, operand):
+        start_ref, rows_ref, _ = input_windows[window]
+        hbm_ref, buffers, semaphores = operand
+        rows = pl.multiple_of(rows_ref[index], _ALIGNMENT_ROWS)
+        stage = _stage(flags, 3 * window + 1, 3)
+        return pltpu.make_async_copy(
+            hbm_ref.at[pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), rows)],
+            buffers.at[stage, pl.ds(0, rows)],
+            semaphores.at[stage],
+        )
+
+    def _output_copy(index, flags, operand):
+        start_ref, rows_ref = output_window
+        hbm_ref, buffers, semaphores = operand
+        rows = pl.multiple_of(rows_ref[index], _ALIGNMENT_ROWS)
+        stage = _stage(flags, _FLAG_OUT_STAGE, 1)
+        return pltpu.make_async_copy(
+            buffers.at[stage, pl.ds(0, rows)],
+            hbm_ref.at[pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), rows)],
+            semaphores.at[stage],
+        )
+
+    def _inputs(index, flags, action: str) -> None:
+        for window, (_, _, operands) in enumerate(input_windows):
+
+            @pl.when(_stage(flags, 3 * window, 1) != 0)
+            def _copy(window=window, operands=operands) -> None:
+                for operand in operands:
+                    copy = _input_copy(index, flags, window, operand)
+                    copy.start() if action == "start" else copy.wait()
+
+    def _fetch(index) -> None:
+        _inputs(index, flags_ref[index], "start")
+
+    def _step(step, carry):
+        flags = flags_ref[step]
+        ahead = step + stages - 1
+        pl.when(ahead < num_steps)(functools.partial(_fetch, ahead))
+        _inputs(step, flags, "wait")
+        out_stage = _stage(flags, _FLAG_OUT_STAGE, 1)
+        body(
+            step,
+            tuple(
+                tuple(
+                    operand[1].at[_stage(flags, 3 * window + 1, 3)]
+                    for operand in operands
+                )
+                for window, (_, _, operands) in enumerate(input_windows)
+            ),
+            tuple(operand[1].at[out_stage] for operand in outputs),
+        )
+
+        @pl.when(jnp.bitwise_and(flags, _FLAG_OUT_LAST) != 0)
+        def _write() -> None:
+            for operand in outputs:
+                _output_copy(step, flags, operand).start()
+
+        @pl.when((jnp.bitwise_and(flags, _FLAG_OUT_NEW) != 0) & (step > 0))
+        def _wait_previous() -> None:
+            previous = step - 1
+            previous_flags = flags_ref[previous]
+            for operand in outputs:
+                _output_copy(previous, previous_flags, operand).wait()
+
+        return carry
+
+    @pl.when(num_steps > 0)
+    def _run() -> None:
+        for index in range(stages - 1):
+            pl.when(index < num_steps)(functools.partial(_fetch, index))
+        jax.lax.fori_loop(0, num_steps, _step, 0)
+        last = num_steps - 1
+        last_flags = flags_ref[last]
+        for operand in outputs:
+            _output_copy(last, last_flags, operand).wait()
+
+
 def _jagged_fwd_kernel(  # noqa: C901
     seq_offsets_ref,
     aligned_offsets_ref,
@@ -415,45 +682,65 @@ def _jagged_fwd_kernel(  # noqa: C901
     group_sequence_ref,
     group_index_ref,
     num_groups_ref,
+    step_ref,
+    num_steps_ref,
+    kv_start_ref,
+    kv_rows_ref,
+    q_start_ref,
+    q_rows_ref,
+    out_rows_ref,
+    flags_ref,
     q_hbm_ref,
     k_hbm_ref,
     v_hbm_ref,
     out_hbm_ref,
     output_acc_ref,
     out_carry_ref,
+    v_save_ref,
+    q_buffers,
+    k_buffers,
+    v_buffers,
+    out_buffers,
+    q_semaphores,
+    k_semaphores,
+    v_semaphores,
+    out_semaphores,
     *,
     alpha: float,
     block_k: int,
     block_q: int,
     query_tiles_per_program: int,
     num_heads: int,
+    step_bits: int,
     tanh_silu: bool = False,
 ) -> None:
     """The forward for sequences longer than a block, on 2-D ``[rows, heads *
     dim]`` arrays like the single-block kernel.
 
-    The query groups that hold rows of their sequence are one pipeline, in
-    order: while one group computes, the next one's queries are staged and the
-    previous one's output is written. ``group_sequence_ref[i]`` and
-    ``group_index_ref[i]`` name the i-th group. Rows are stage rows (see
-    ``_single_block_stage``): group ``g`` holds query rows ``[g * group_rows, (g
-    + 1) * group_rows)`` of its sequence's stage and sees the key blocks
-    ``[b * block_k, (b + 1) * block_k)`` up to them. The output is written as in
+    The (query group, key block) steps of the query groups that hold rows of
+    their sequence are one pipeline, in order (see ``_fwd_steps``): while a step
+    computes, the keys and values (and at group boundaries the queries) of the
+    steps ahead are staged, and a group's output is written once the next group
+    computes (see ``_window_pipeline``). ``group_sequence_ref[i]`` and
+    ``group_index_ref[i]``
+    name the i-th group. Rows are stage rows (see ``_single_block_stage``):
+    group ``g`` holds query rows ``[g * group_rows, (g + 1) * group_rows)`` of
+    its sequence's stage and sees the key blocks ``[b * block_k, (b + 1) *
+    block_k)`` up to them. The output is written as in
     ``_single_block_pipeline``, handing the row group a sequence ends in to the
     next sequence.
     """
     num_sequences = seq_offsets_ref.shape[0] - 1
     inv_n = attn_scale_ref[0]
-    rows = _tile_rows(q_hbm_ref.shape[0])
     group_rows = block_q * query_tiles_per_program
     dim = out_hbm_ref.shape[1] // num_heads
 
     def _group(index):
         """(sequence, query group, stage start, length, prefix, the group's
-        first stage row) of the pipeline's ``index``-th group."""
+        first stage row) of the ``index``-th group."""
         sequence = group_sequence_ref[index]
         query_group = group_index_ref[index]
-        stage_start, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
+        stage_start, length, prefix = _stage_bits(seq_offsets_ref, sequence)
         return (
             sequence,
             query_group,
@@ -463,183 +750,371 @@ def _jagged_fwd_kernel(  # noqa: C901
             query_group * group_rows,
         )
 
+    def _step(index):
+        """(group, key block) of the pipeline's ``index``-th step."""
+        code = step_ref[index]
+        return (
+            jnp.right_shift(code, step_bits),
+            jnp.bitwise_and(code, (1 << step_bits) - 1),
+        )
+
     def _last(sequence):
         return seq_offsets_ref[sequence + 1] == seq_offsets_ref[num_sequences]
 
+    # The windows stage only the rows up to the sequence's end (in 8-row
+    # groups): the stage rows past it are never read, or are zeroed (V), or
+    # meet only masked weights (K) or queries past the end. They are
+    # precomputed per step (``_fwd_windows``).
     def _q_window(index):
-        _, _, stage_start, _, _, group_first = _group(index)
-        q_start = stage_start + group_first
-        return pl.ds(q_start, jnp.minimum(group_rows, rows - q_start)), 0
+        return _window(q_start_ref, q_rows_ref, index), 0
+
+    def _kv_window(index):
+        return _window(kv_start_ref, kv_rows_ref, index), 0
 
     def _out_window(index):
-        sequence, _, stage_start, length, prefix, group_first = _group(index)
-        local_end = prefix + length - group_first
-        out_rows = jnp.where(
-            local_end <= group_rows,
-            jnp.where(
-                _last(sequence),
-                local_end + (-local_end) % _ALIGNMENT_ROWS,
-                local_end - local_end % _ALIGNMENT_ROWS,
-            ),
-            group_rows,
-        )
-        return pl.ds(stage_start + group_first, out_rows), 0
+        return _window(q_start_ref, out_rows_ref, index), 0
 
-    def _query_group(q_stage_ref, out_ref) -> None:
-        sequence, query_group, stage_start, length, prefix, group_first = _group(
-            pl.program_id(0)
-        )
+    # On the diagonal, a query sees only keys at or before it. With logistic
+    # SiLU, Mosaic compiles the strips into a far slower kernel (8.8 -> 30 ms for
+    # a 3,584-row layer), so they are tanh-only here.
+    diagonal_strips = (
+        _query_strips(block_q) if block_q == block_k and tanh_silu else None
+    )
+
+    def _key_step(step, q_stage_ref, k_stage_ref, v_stage_ref, out_ref) -> None:
+        group, kv_block = _step(step)
+        sequence, query_group, stage_start, length, prefix, group_first = _group(group)
         end = prefix + length
         first_target = end - num_targets_ref[sequence]
-        output_acc_ref[...] = jnp.zeros_like(output_acc_ref)
+        key_first = kv_block * block_k
+        key_end = end - key_first
 
-        def _accumulate(k_stage_ref, v_stage_ref) -> None:
-            key_first = pl.program_id(0) * block_k
-            # V is zeroed outside the sequence like K: rows past the array's end
-            # hold stale data, which must not meet a zero weight.
-            k_tile = _split_heads(
-                _sequence_rows(k_stage_ref, prefix - key_first, length), num_heads
-            )
-            v_tile = _split_heads(
-                _sequence_rows(v_stage_ref, prefix - key_first, length), num_heads
-            )
+        # K and V are zeroed outside the sequence in place, as in
+        # ``_sequence_rows`` but only where it changes the stage: the rows
+        # before the sequence (key block 0) and, for V, the rows past its end
+        # (its last key block; rows past the array's end hold stale data, which
+        # must not meet a zero weight). Keys past the end only meet queries past
+        # the end or masked weights, so K keeps them. The pipeline reuses a
+        # stage without refetching it when the next step has the same rows (a
+        # sequence ending in the first rows of a key block, the next starting
+        # there): V's zeroed rows, the next sequence's, are then restored.
+        # Zeroing rows before a sequence is kept: the next one starts later.
+        following = jnp.minimum(step + 1, num_steps_ref[0] - 1)
+        reuse = (
+            (step + 1 < num_steps_ref[0])
+            & (kv_start_ref[following] == kv_start_ref[step])
+            & (kv_rows_ref[following] == kv_rows_ref[step])
+        )
+        trail = key_end < block_k
 
-            for query_tile in range(query_tiles_per_program):
-                query_offset = query_tile * block_q
-                query_first = group_first + query_offset
-                active = (query_first < end) & (
-                    key_first < jnp.minimum(query_first + block_q, end)
+        @pl.when(reuse & trail)
+        def _save_v() -> None:
+            v_save_ref[...] = v_stage_ref[...]
+
+        _zero_stage_outside(
+            (k_stage_ref, v_stage_ref), (v_stage_ref,), prefix - key_first, key_end
+        )
+
+        def _accumulate_query_tile(
+            query_offset, query_first, masked: bool, strips, emit=False
+        ) -> None:
+            """Accumulate each strip's query rows [first, first + rows) of the
+            query tile at ``query_offset`` against keys [0, keys) of the KV
+            tile; with ``emit`` (the tile's last KV tile, the diagonal), write
+            the rows' outputs instead."""
+            for first, strip_rows, keys in strips:
+                rows = pl.ds(
+                    pl.multiple_of(
+                        query_offset + first,
+                        math.gcd(block_q, first) if first else block_q,
+                    ),
+                    strip_rows,
                 )
-                # Every key is history and precedes every query.
-                interior = (key_first + block_k <= query_first) & (
-                    key_first + block_k <= first_target
+                q_tile = _split_heads(q_stage_ref[rows, :], num_heads)
+                k_tile = _split_heads(k_stage_ref[:keys, :], num_heads)
+                v_tile = _split_heads(v_stage_ref[:keys, :], num_heads)
+                scores = jax.lax.dot(
+                    q_tile,
+                    k_tile,
+                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
                 )
-
-                def _accumulate_query_tile(
-                    masked: bool,
-                    strips: list[tuple[int, int, int]],
-                    query_offset=query_offset,
-                    query_first=query_first,
-                ) -> None:
-                    """Accumulate each strip's query rows [first, first + rows)
-                    of the tile against keys [0, keys) of the KV tile."""
-                    q_tile = _split_heads(
-                        q_stage_ref[query_offset : query_offset + block_q, :],
-                        num_heads,
-                    )
-                    for first, strip_rows, keys in strips:
-                        scores = jax.lax.dot(
-                            q_tile[:, first : first + strip_rows, :],
-                            k_tile[:, :keys, :],
-                            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                            preferred_element_type=jnp.float32,
-                        )
-                        if tanh_silu:
-                            h = scores * (0.5 * alpha)
-                            weights = h + h * jnp.tanh(h)
-                        else:
-                            weights = jax.nn.silu(scores * alpha) * inv_n
-                        if masked:
-                            valid = _causal_stage_mask(
-                                query_first + first,
-                                strip_rows,
-                                keys,
-                                first_target,
-                                key_first,
-                            )
-                            weights = jnp.where(valid[None, :, :], weights, 0)
-                        weights = cast(Any, weights).astype(v_tile.dtype)
-                        output_update = jax.lax.dot(
-                            weights,
-                            v_tile[:, :keys, :],
-                            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                            preferred_element_type=jnp.float32,
-                        )
-                        acc_rows = pl.ds(query_offset + first, strip_rows)
-                        output_acc_ref[:, acc_rows, :] = (
-                            output_acc_ref[:, acc_rows, :] + output_update
-                        )
-
-                whole = [(0, block_q, block_k)]
-                pl.when(active & interior)(
-                    functools.partial(_accumulate_query_tile, False, whole)
-                )
-                # On the diagonal, a query sees only keys at or before it. With
-                # logistic SiLU, Mosaic compiles the strips into a far slower
-                # kernel (8.8 -> 30 ms for a 3,584-row layer), so they are
-                # tanh-only here.
-                if block_q == block_k and tanh_silu:
-                    diagonal = key_first == query_first
-                    pl.when(active & diagonal)(
-                        functools.partial(
-                            _accumulate_query_tile, True, _query_strips(block_q)
-                        )
-                    )
-                    masked_whole = active & ~interior & ~diagonal
+                if tanh_silu:
+                    _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
                 else:
-                    masked_whole = active & ~interior
-                pl.when(masked_whole)(
-                    functools.partial(_accumulate_query_tile, True, whole)
+                    weights = jax.nn.silu(scores * alpha) * inv_n
+                if masked:
+                    valid = _causal_stage_mask(
+                        query_first + first,
+                        strip_rows,
+                        keys,
+                        first_target,
+                        key_first,
+                    )
+                    weights = jnp.where(valid[None, :, :], weights, 0)
+                weights = cast(Any, weights).astype(v_tile.dtype)
+                output_update = jax.lax.dot(
+                    weights,
+                    v_tile,
+                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                )
+                # Key block 0 starts each row's sum, as from a zeroed
+                # accumulator: every query tile meets it first.
+                acc = output_acc_ref[:, rows, :]
+                acc = jnp.where(key_first == 0, jnp.zeros((), acc.dtype), acc)
+                if not emit:
+                    output_acc_ref[:, rows, :] = acc + output_update
+                    continue
+                output = acc + output_update
+                for head in range(num_heads):
+                    head_output = output[head]
+                    if tanh_silu:
+                        head_output = head_output * inv_n
+                    out_ref[rows, head * dim : (head + 1) * dim] = head_output.astype(
+                        out_ref.dtype
+                    )
+
+        def _query_tile(tile, carry):
+            """The query tile ``tile`` of the group, which sees the KV tile.
+            Rows past the sequence's end are not computed: whole tiles take
+            their first rows in ``_fwd_past_end_rows`` steps, diagonal tiles
+            their strips that start before the end. Each row's sum over the
+            keys is the whole tile's, and the rows past the end are written
+            nowhere."""
+            query_offset = pl.multiple_of(tile * block_q, block_q)
+            query_first = group_first + query_offset
+            tile_end = end - query_first
+            # Every key is history and precedes every query.
+            interior = (key_first + block_k <= query_first) & (
+                key_first + block_k <= first_target
+            )
+            compute = functools.partial(
+                _accumulate_query_tile, query_offset, query_first
+            )
+            counts = _fwd_past_end_rows(block_q)
+            for index, rows in enumerate(counts):
+                fits = None
+                if index:
+                    fits = tile_end > counts[index - 1]
+                if rows < block_q:
+                    below = tile_end <= rows
+                    fits = below if fits is None else fits & below
+                pl.when(interior if fits is None else interior & fits)(
+                    functools.partial(compute, False, [(0, rows, block_k)])
+                )
+            if diagonal_strips is not None:
+                diagonal = key_first == query_first
+                for count in range(1, len(diagonal_strips) + 1):
+                    fits = tile_end > diagonal_strips[count - 1][0]
+                    if count < len(diagonal_strips):
+                        fits = fits & (tile_end <= diagonal_strips[count][0])
+                    pl.when(diagonal & fits)(
+                        functools.partial(compute, True, diagonal_strips[:count], True)
+                    )
+                masked_whole = ~interior & ~diagonal
+            else:
+                masked_whole = ~interior
+            pl.when(masked_whole)(
+                functools.partial(compute, True, [(0, block_q, block_k)])
+            )
+            return carry
+
+        # The query tiles that hold rows of the sequence and see the KV tile.
+        first_tile = jnp.maximum((key_first - group_first) // block_q, 0)
+        last_tile = jnp.minimum(
+            _cdiv(end - group_first, block_q), query_tiles_per_program
+        )
+        if diagonal_strips is not None and len(diagonal_strips) > 1:
+            # A diagonal tile with all its strips and the whole tile after it
+            # run as one region (one per row count of the latter), as each
+            # region costs a pipeline drain: the tiles are computed as in
+            # ``_query_tile``, and the loop takes the tiles after them.
+            diagonal_offset = pl.multiple_of(first_tile * block_q, block_q)
+            diagonal_first = group_first + diagonal_offset
+            pair = (
+                (key_first == diagonal_first)
+                & (end - diagonal_first > diagonal_strips[-1][0])
+                & (first_tile + 1 < last_tile)
+                & (key_first + block_k <= first_target)
+            )
+            next_end = end - (diagonal_first + block_q)
+            counts = _fwd_past_end_rows(block_q)
+
+            def _pair(rows: int) -> None:
+                _accumulate_query_tile(
+                    diagonal_offset, diagonal_first, True, diagonal_strips, True
+                )
+                _accumulate_query_tile(
+                    diagonal_offset + block_q,
+                    diagonal_first + block_q,
+                    False,
+                    [(0, rows, block_k)],
                 )
 
-        def _kv_window(kv_block):
-            kv_start = pl.multiple_of(stage_start + kv_block * block_k, _ALIGNMENT_ROWS)
-            return pl.ds(kv_start, jnp.minimum(block_k, rows - kv_start)), 0
+            for index, rows in enumerate(counts):
+                fits = next_end > counts[index - 1] if index else None
+                if rows < block_q:
+                    below = next_end <= rows
+                    fits = below if fits is None else fits & below
+                pl.when(pair if fits is None else pair & fits)(
+                    functools.partial(_pair, rows)
+                )
+            first_tile = jnp.where(pair, first_tile + 2, first_tile)
+        jax.lax.fori_loop(first_tile, last_tile, _query_tile, 0)
 
-        kv_specs = tuple(
-            pl.BlockSpec(
-                (pl.BoundedSlice(block_k), ref.shape[1]),
-                _kv_window,
-                memory_space=pltpu.VMEM,
-                pipeline_mode=pl.Buffered(buffer_count=2),
+        @pl.when(reuse & trail)
+        def _restore_v() -> None:
+            v_stage_ref[...] = v_save_ref[...]
+
+        # The group's last key block: its last query tile's diagonal.
+        @pl.when(key_first + block_k >= jnp.minimum(group_first + group_rows, end))
+        def _finish_group() -> None:
+            # With diagonal strips, each query tile's diagonal (its last KV
+            # tile) wrote its outputs; otherwise they are written here, for the
+            # query tiles that hold rows of the sequence (the others' rows are
+            # past the output window).
+            if diagonal_strips is None:
+                for tile in range(query_tiles_per_program):
+                    tile_rows = slice(tile * block_q, (tile + 1) * block_q)
+
+                    def _emit_tile(tile_rows=tile_rows) -> None:
+                        for head in range(num_heads):
+                            output = output_acc_ref[head, tile_rows, :]
+                            if tanh_silu:
+                                output = output * inv_n
+                            out_ref[tile_rows, head * dim : (head + 1) * dim] = (
+                                output.astype(out_ref.dtype)
+                            )
+
+                    _when_traced(
+                        group_first + tile * block_q < end if tile else None,
+                        _emit_tile,
+                    )
+            local_end = end - group_first
+            _carry_row_groups_bits(
+                out_ref,
+                out_carry_ref,
+                prefix,
+                local_end,
+                starts=query_group == 0,
+                ends=local_end <= group_rows,
+                last=_last(sequence),
             )
-            for ref in (k_hbm_ref, v_hbm_ref)
-        )
-        pltpu.emit_pipeline(
-            _accumulate,
-            grid=(_cdiv(jnp.minimum(group_first + group_rows, end), block_k),),
-            in_specs=kv_specs,
-            dimension_semantics=(pltpu.ARBITRARY,),
-        )(k_hbm_ref, v_hbm_ref)
 
-        for head in range(num_heads):
-            output = output_acc_ref[head]
-            if tanh_silu:
-                output = output * inv_n
-            out_ref[:group_rows, head * dim : (head + 1) * dim] = output.astype(
-                out_ref.dtype
-            )
-        local_end = end - group_first
-        _carry_row_groups(
-            out_ref,
-            out_carry_ref,
-            prefix,
-            local_end,
-            starts=query_group == 0,
-            ends=local_end <= group_rows,
-            last=_last(sequence),
-        )
+    # A step stages the K and V of the step two ahead, and two steps before a
+    # group the group's queries; a group's output is written once the next
+    # group computes (see ``_window_pipeline``).
+    _window_pipeline(
+        lambda step, inputs, outputs: _key_step(step, *inputs[1], *inputs[0], *outputs),
+        num_steps_ref[0],
+        flags_ref,
+        (
+            (
+                kv_start_ref,
+                kv_rows_ref,
+                (
+                    (k_hbm_ref, k_buffers, k_semaphores),
+                    (v_hbm_ref, v_buffers, v_semaphores),
+                ),
+            ),
+            (q_start_ref, q_rows_ref, ((q_hbm_ref, q_buffers, q_semaphores),)),
+        ),
+        (q_start_ref, out_rows_ref),
+        ((out_hbm_ref, out_buffers, out_semaphores),),
+        stages=_INPUT_STAGES,
+    )
 
-    pltpu.emit_pipeline(
-        _query_group,
-        grid=(num_groups_ref[0],),
-        in_specs=(
-            pl.BlockSpec(
-                (pl.BoundedSlice(group_rows), q_hbm_ref.shape[1]),
-                _q_window,
-                memory_space=pltpu.VMEM,
-            ),
-        ),
-        # The group after the tile: a sequence ending at the tile's end carries
-        # it, and the last sequence can write it.
-        out_specs=(
-            pl.BlockSpec(
-                (pl.BoundedSlice(group_rows + _ALIGNMENT_ROWS), out_hbm_ref.shape[1]),
-                _out_window,
-                memory_space=pltpu.VMEM,
-            ),
-        ),
-    )(q_hbm_ref, out_hbm_ref)
+
+# Stages of the long-layer kernels' pipelined inputs: a step's DMA has the two
+# previous steps' compute to hide behind (some steps are short).
+_INPUT_STAGES = 3
+_BWD_INPUT_STAGES = 3
+_FWD_VMEM_LIMIT = 48 * 1024 * 1024
+# SMEM (1 MiB on v7x) for the long-layer kernels' per-step tables: the step
+# code, its DMA windows (``_fwd_windows``, ``_bwd_windows``) and pipeline flags.
+_STEP_TABLE_WORDS = 7
+_STEP_TABLE_BYTES = 640 * 1024
+
+# The fewest bits of a forward step's code (``_fwd_steps``) that hold its key
+# block; more when a query group sees more key blocks.
+_FWD_STEP_BITS = 4
+
+
+def _fwd_steps(
+    seq_offsets,
+    groups,
+    block_rows: int,
+    group_rows: int,
+    max_steps: int,
+    step_bits: int,
+):
+    """(group << step_bits | key block) of each (query group, key block)
+    step of the long-layer forward, in order, padded to ``max_steps``, and their
+    count: a group sees the key blocks up to its last row in its sequence."""
+    group_sequence, group_index, num_groups = groups
+    max_groups = group_sequence.shape[0]
+    starts = seq_offsets[group_sequence]
+    ends = seq_offsets[group_sequence + 1] - starts + starts % _ALIGNMENT_ROWS
+    kv_end = jnp.minimum((group_index + 1) * group_rows, ends)
+    count = (kv_end + block_rows - 1) // block_rows
+    count = jnp.where(jnp.arange(max_groups) < num_groups[0], count, 0)
+    step_group = jnp.repeat(
+        jnp.arange(max_groups, dtype=jnp.int32), count, total_repeat_length=max_steps
+    )
+    first_step = jnp.cumsum(count) - count
+    step_block = jnp.arange(max_steps, dtype=jnp.int32) - first_step[step_group]
+    code = jnp.left_shift(step_group, step_bits) | step_block
+    return code.astype(jnp.int32), jnp.sum(count).astype(jnp.int32).reshape(1)
+
+
+def _fwd_windows(
+    seq_offsets,
+    groups,
+    steps,
+    *,
+    rows: int,
+    block_k: int,
+    group_rows: int,
+    step_bits: int,
+):
+    """The DMA windows of the long-layer forward's steps (``_fwd_steps``): K and
+    V's (start, rows), the group's Q (start, rows) and its output rows (from Q's
+    start). A group's queries and a key block's rows are those up to the
+    sequence's end (in 8-row groups); the output's are ``_out_rows_bits``."""
+    group_sequence, group_index, _ = groups
+    code, _ = steps
+    num_sequences = seq_offsets.shape[0] - 1
+    starts = seq_offsets[group_sequence]
+    prefix = jnp.bitwise_and(starts, _ALIGNMENT_ROWS - 1)
+    stage_start = starts - prefix
+    group_end = prefix + seq_offsets[group_sequence + 1] - starts
+    group_first = group_index * group_rows
+    q_start = stage_start + group_first
+    q_rows = jnp.minimum(
+        jnp.minimum(group_rows, _round_up_bits(group_end - group_first)), rows - q_start
+    )
+    last = seq_offsets[group_sequence + 1] == seq_offsets[num_sequences]
+    out_rows = _out_rows_bits(group_end - group_first, group_rows, last)
+    step_group = jnp.right_shift(code, step_bits)
+    key_first = jnp.bitwise_and(code, (1 << step_bits) - 1) * block_k
+    kv_start = stage_start[step_group] + key_first
+    kv_rows = jnp.minimum(
+        jnp.minimum(block_k, _round_up_bits(group_end[step_group] - key_first)),
+        rows - kv_start,
+    )
+    # Padding steps are never staged.
+    valid = jnp.arange(code.shape[0]) < steps[1][0]
+    return tuple(
+        jnp.where(valid, window, 0).astype(jnp.int32)
+        for window in (
+            kv_start,
+            kv_rows,
+            q_start[step_group],
+            q_rows[step_group],
+            out_rows[step_group],
+        )
+    )
 
 
 def _sequence_blocks(
@@ -681,6 +1156,7 @@ def _native_jagged_hstu_attention(
 ) -> jax.Array:
     num_sequences = seq_offsets.shape[0] - 1
     num_heads = q.shape[1]
+    dqk = q.shape[2]
     dv = v.shape[2]
     aligned_offsets = _aligned_sequence_offsets(seq_offsets)
     # A sequence lies in the first ``seq_rows`` rows of its stage.
@@ -689,11 +1165,11 @@ def _native_jagged_hstu_attention(
     query_group_rows = block_q * query_tiles_per_program
     tail_rows = max(query_group_rows, block_k) + _ALIGNMENT_ROWS
     single_block = _single_block_fits(max_seq_len, block_q, block_k)
-    q_in, k_in, v_in = _flat_rows((q, k, v))
+    q_2d, k_2d, v_2d = _flat_rows((q, k, v))
     scalar_args, hbm_args = _native_qkv_inputs(
-        q_in,
-        k_in,
-        v_in,
+        q_2d,
+        k_2d,
+        v_2d,
         seq_offsets,
         num_targets,
         inv_n,
@@ -702,6 +1178,15 @@ def _native_jagged_hstu_attention(
     scalar_args = (scalar_args[0], aligned_offsets, *scalar_args[1:])
     out_shape = jax.ShapeDtypeStruct((hbm_args[0].shape[0], num_heads * dv), q.dtype)
     if single_block:
+        # Per sequence: double-buffered Q, K, V stages and output tile.
+        per_step = _single_block_per_step(
+            backward=False,
+            sequence_bytes=2
+            * (4 * block_k + _ALIGNMENT_ROWS)
+            * num_heads
+            * max(dqk, dv)
+            * q.dtype.itemsize,
+        )
         output = pl.pallas_call(
             functools.partial(
                 _jagged_fwd_single_block_kernel,
@@ -710,10 +1195,11 @@ def _native_jagged_hstu_attention(
                 seq_rows=seq_rows,
                 num_heads=num_heads,
                 tanh_silu=_tanh_silu_enabled(),
+                per_step=per_step,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
+                num_scalar_prefetch=2,
                 in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
                 out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
                 grid=(1,),
@@ -721,13 +1207,57 @@ def _native_jagged_hstu_attention(
                     pltpu.VMEM((_ALIGNMENT_ROWS, num_heads * dv), q.dtype),
                 ),
             ),
+            # Each sequence of a step takes its own stage and output buffers.
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=_FUSED_BACKWARD_VMEM_LIMIT,
+            ),
             name="pallas_jagged_hstu_attention_fwd_single_block",
-        )(*scalar_args, *hbm_args)
+        )(
+            _single_block_schedule(seq_offsets, num_targets, per_step, block_k),
+            scalar_args[-1],
+            *hbm_args,
+        )
     else:
         groups = _sequence_blocks(
             scalar_args[0],
             query_group_rows,
             num_sequences * pl.cdiv(seq_rows, query_group_rows),
+        )
+        group_kv_blocks = [
+            pl.cdiv(min((group + 1) * query_group_rows, seq_rows), block_k)
+            for group in range(pl.cdiv(seq_rows, query_group_rows))
+        ]
+        step_bits = max(_FWD_STEP_BITS, (max(group_kv_blocks) - 1).bit_length())
+        if num_sequences * sum(group_kv_blocks) * _STEP_TABLE_WORDS * 4 > (
+            _STEP_TABLE_BYTES
+        ):
+            raise ValueError(
+                f"the long-layer forward's step tables for {num_sequences} "
+                f"sequences of up to {max_seq_len} rows exceed SMEM"
+            )
+        steps = _fwd_steps(
+            scalar_args[0],
+            groups,
+            block_k,
+            query_group_rows,
+            num_sequences * sum(group_kv_blocks),
+            step_bits,
+        )
+        windows = _fwd_windows(
+            scalar_args[0],
+            groups,
+            steps,
+            rows=_tile_rows(hbm_args[0].shape[0]),
+            block_k=block_k,
+            group_rows=query_group_rows,
+            step_bits=step_bits,
+        )
+        kv_start, kv_rows, q_start, q_rows, out_rows = windows
+        flags = _pipeline_flags(
+            ((kv_start, kv_rows), (q_start, q_rows)),
+            (q_start, out_rows),
+            steps[1],
+            _INPUT_STAGES,
         )
         output = pl.pallas_call(
             functools.partial(
@@ -737,21 +1267,35 @@ def _native_jagged_hstu_attention(
                 block_q=block_q,
                 query_tiles_per_program=query_tiles_per_program,
                 num_heads=num_heads,
+                step_bits=step_bits,
                 tanh_silu=_tanh_silu_enabled(),
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=7,
+                num_scalar_prefetch=15,
                 in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
                 out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
                 grid=(1,),
                 scratch_shapes=(
                     pltpu.VMEM((num_heads, query_group_rows, dv), jnp.float32),
                     pltpu.VMEM((_ALIGNMENT_ROWS, num_heads * dv), q.dtype),
+                    pltpu.VMEM((block_k, num_heads * dv), v.dtype),
+                    # The pipeline's stages.
+                    pltpu.VMEM(
+                        (_INPUT_STAGES, query_group_rows, num_heads * dqk), q.dtype
+                    ),
+                    pltpu.VMEM((_INPUT_STAGES, block_k, num_heads * dqk), k.dtype),
+                    pltpu.VMEM((_INPUT_STAGES, block_k, num_heads * dv), v.dtype),
+                    pltpu.VMEM(
+                        (2, query_group_rows + _ALIGNMENT_ROWS, num_heads * dv), q.dtype
+                    ),
+                    *(pltpu.SemaphoreType.DMA((_INPUT_STAGES,)),) * 3,
+                    pltpu.SemaphoreType.DMA((2,)),
                 ),
             ),
+            compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_FWD_VMEM_LIMIT),
             name="pallas_jagged_hstu_attention_fwd_pipelined",
-        )(*scalar_args, *groups, *hbm_args)
+        )(*scalar_args, *groups, *steps, *windows, flags, *hbm_args)
     output = _zero_unvisited_tail(output, seq_offsets)
     return output[: q.shape[0]].reshape(q.shape[0], num_heads, dv)
 
@@ -918,6 +1462,79 @@ def _tanh_silu_grad_x2(h: jax.Array, t: jax.Array) -> jax.Array:
     return 1.0 + t + h * (1.0 - t * t)
 
 
+def _bf16_elementwise_enabled() -> bool:
+    """``RECIR_HSTU_BF16_ELEMENTWISE=1``: the tanh-SiLU per-score chain in bf16.
+
+    With ``RECIR_HSTU_TANH_SILU=1`` the scores are scaled in f32 and rounded to
+    bf16 once; tanh, the weights, SiLU's gradient and dS = dP * gradient are
+    then bf16, the precision the weights and dS take anyway for the matmuls
+    that use them. On v7x bf16 vregs hold twice the values, so the chain, the
+    kernels' VPU work, costs about half (6144 rows/host, a 3554-long layer:
+    backward 19.7 -> 18.6 ms, 17.6 ms with 256-row strips). It adds a few bf16
+    roundings per score (attention outputs and gradients: about 0.4% relative
+    RMS), so it is opt-in.
+    """
+    value = os.environ.get("RECIR_HSTU_BF16_ELEMENTWISE", "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"Invalid RECIR_HSTU_BF16_ELEMENTWISE: {value!r}")
+    return value == "1"
+
+
+def _tanh_silu_scores(
+    scores: jax.Array, scale: float
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``(h, t, h + h * t)`` for ``h = scores * scale`` and ``t = tanh(h)``: the
+    tanh-SiLU weights before the output scales, in bf16 under
+    ``RECIR_HSTU_BF16_ELEMENTWISE``."""
+    h = scores * scale if scale != 1.0 else scores
+    if _bf16_elementwise_enabled():
+        h = h.astype(jnp.bfloat16)
+    t = jnp.tanh(h)
+    return h, t, h + h * t
+
+
+def _tanh_silu_ds(dp: jax.Array, h: jax.Array, t: jax.Array) -> jax.Array:
+    """dS before the output scales, from dP and ``_tanh_silu_scores``' h and t
+    (in their dtype)."""
+    return dp.astype(h.dtype) * _tanh_silu_grad_x2(h, t)
+
+
+def _skip_past_end() -> str:
+    """``RECIR_HSTU_SKIP_PAST_END``: in the fused backward of layers longer than
+    a block, skip the diagonal tiles' query strips that start past their
+    sequence's end (``1``; they add exact zeros, so results are bit-identical),
+    and with ``split`` also run query tiles that end past it as
+    `_SKIP_SPLIT_ROWS`-row strips, skipping those past the end. A long layer's
+    sequences mostly end inside a tile (about 1/3 of RankFM's 768 per device are
+    shorter than one), so the backward computes up to 1.8x the causal scores:
+    at 6144 rows/host a 3554-long layer's backward takes 17.6 ms, 17.1 with
+    ``1`` and 15.8 with ``split``. Split tiles sum dK and dV over strips, so
+    ``split`` is not bit-identical (about 6e-6 relative RMS)."""
+    value = os.environ.get("RECIR_HSTU_SKIP_PAST_END", "0")
+    if value not in ("0", "1", "split"):
+        raise ValueError(f"Invalid RECIR_HSTU_SKIP_PAST_END: {value!r}")
+    return value
+
+
+_SKIP_SPLIT_ROWS = 256
+# Row counts below a block to which the long-layer forward's whole tiles cut the
+# rows past their sequence's end, per block. Mosaic sums each row of a 640-key
+# tile over the keys in the same order for 384, 512 and 640 query rows (per MXU
+# halves of the keys, accumulated in its result buffer), but in 128-key pieces
+# for 256 rows or fewer, which rounds differently.
+# Row counts to which the long-layer forward's whole tiles cut the rows past
+# their sequence's end, per tile rows. Fewer than 384 rows change how Mosaic
+# sums a strip's weighted values (results differ in the last bits).
+_FWD_PAST_END_ROWS = {640: (384, 512)}
+
+
+def _fwd_past_end_rows(block_q: int) -> list[int]:
+    """The row counts (ascending, the last ``block_q``) to which the long-layer
+    forward's whole tiles cut the rows past their sequence's end."""
+    counts = set(_FWD_PAST_END_ROWS.get(block_q, ()))
+    return sorted(c for c in counts | {block_q} if 0 < c <= block_q)
+
+
 def _keys_precede_queries(kv_start, block_k: int, query_start, max_id) -> Any:
     """Whether the whole key tile is history strictly before the query tile.
 
@@ -1065,7 +1682,8 @@ def _jagged_bwd_dq_kernel(
                         preferred_element_type=jnp.float32,
                     )
                     if tanh_silu:
-                        ds = dp * _tanh_silu_grad_x2(scores, jnp.tanh(scores))
+                        h, t, _ = _tanh_silu_scores(scores, 1.0)
+                        ds = _tanh_silu_ds(dp, h, t)
                     else:
                         ds = dp * _silu_grad(scores)
                     if masked:
@@ -1284,13 +1902,7 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
                 if tanh_silu:
                     # Scales move to the output tiles: dV = inv_n * sum(w dO) and
                     # dK = alpha * inv_n / 2 * sum(ds q).
-                    h = scores * (0.5 * alpha)
-                    t = jnp.tanh(h)
-                    weights = h + h * t
-
-                    def _score_grad(dp: jax.Array) -> jax.Array:
-                        return dp * _tanh_silu_grad_x2(h, t)
-
+                    h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
                 else:
                     scaled_scores = scores * alpha
                     weights = jax.nn.silu(scaled_scores) * inv_n
@@ -1319,7 +1931,10 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
                     dimension_numbers=(((2,), (2,)), ((0,), (0,))),
                     preferred_element_type=jnp.float32,
                 )
-                ds = _score_grad(dp)
+                if tanh_silu:
+                    ds = _tanh_silu_ds(dp, h, t)  # pyrefly: ignore
+                else:
+                    ds = dp * _silu_grad(scaled_scores) * inv_n  # pyrefly: ignore
                 ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
                 dk_update = jax.lax.dot(
                     ds,
@@ -1453,6 +2068,7 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
     dk_carry_ref,
     dv_carry_ref,
     dq_carry_ref,
+    k_masked_ref,
     *,
     alpha: float,
     block_k: int,
@@ -1482,24 +2098,13 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
         stage row) of the pipeline's ``index``-th block."""
         sequence = block_sequence_ref[index]
         kv_block = block_index_ref[index]
-        stage_start, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
+        stage_start, length, prefix = _stage_bits(seq_offsets_ref, sequence)
         return sequence, kv_block, stage_start, length, prefix, kv_block * block_k
 
     def _last(sequence):
         return seq_offsets_ref[sequence + 1] == seq_offsets_ref[num_sequences]
 
-    def _out_rows(local_end, block: int, last):
-        """Rows a block's output window writes, ``local_end`` being the
-        sequence's end in the block's rows."""
-        return jnp.where(
-            local_end <= block,
-            jnp.where(
-                last,
-                local_end + (-local_end) % _ALIGNMENT_ROWS,
-                local_end - local_end % _ALIGNMENT_ROWS,
-            ),
-            block,
-        )
+    _out_rows = _out_rows_bits
 
     def _kv_window(index):
         _, _, stage_start, _, _, key_first = _block(index)
@@ -1523,41 +2128,85 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
         end = prefix + length
         first_target = end - num_targets_ref[sequence]
         last = _last(sequence)
-        dk_acc_ref[...] = jnp.zeros_like(dk_acc_ref)
-        dv_acc_ref[...] = jnp.zeros_like(dv_acc_ref)
-
-        @pl.when(kv_block == 0)
-        def _clear_dq() -> None:
-            dq_acc_ref[...] = jnp.zeros_like(dq_acc_ref)
+        # The accumulators need no zeroing: key block 0 starts each query's dQ
+        # sum, and the diagonal query block (the first) each key's dK and dV
+        # sums, as from zeroed accumulators (see ``_update``). Rows they never
+        # reach are past the sequence's end, and written nowhere.
+        if block_q != block_k:
+            dk_acc_ref[...] = jnp.zeros_like(dk_acc_ref)
+            dv_acc_ref[...] = jnp.zeros_like(dv_acc_ref)
 
         # Q, K and dO are zeroed outside the sequence, so the rows of the
         # neighbouring sequences, and the stale stage rows past the array's end,
-        # add nothing to dQ, dK and dV.
-        k_tile = _split_heads(
-            _sequence_rows(k_stage_ref, prefix - key_first, length), num_heads
-        )
-        v_tile = _split_heads(v_stage_ref[...], num_heads)
+        # add nothing to dQ, dK and dV. Q and dO are zeroed in place, and only
+        # in the stages that hold a sequence boundary; K goes to a scratch
+        # copy, since the pipeline reuses a K stage without refetching it when
+        # the next key block has the same rows (a sequence ending in the first
+        # rows of its last key block).
+        k_masked_ref[...] = _sequence_rows(k_stage_ref, prefix - key_first, length)
         first_query_block = key_first // block_q
 
         def _accumulate(q_stage_ref, do_stage_ref) -> None:
             query_block = first_query_block + pl.program_id(0)
             query_first = query_block * block_q
-            q_tile = _split_heads(
-                _sequence_rows(q_stage_ref, prefix - query_first, length), num_heads
-            )
-            do_tile = _split_heads(
-                _sequence_rows(do_stage_ref, prefix - query_first, length), num_heads
-            )
+            query_end = end - query_first
+            if (
+                _skip_past_end() == "split"
+                and _SKIP_SPLIT_ROWS % _strip_rows(False) == 0
+            ):
+                # Only the strips that start before the end are computed, and
+                # each of them lies in one ``_SKIP_SPLIT_ROWS``-row window: the
+                # rows past the end are zeroed in the end's window.
+                _zero_stage_outside(
+                    (q_stage_ref, do_stage_ref), (), prefix - query_first, query_end
+                )
+                for window in range(0, block_q, _SKIP_SPLIT_ROWS):
+                    window_rows = min(_SKIP_SPLIT_ROWS, block_q - window)
+                    in_window = (query_end > window) & (
+                        query_end < window + window_rows
+                    )
+
+                    @pl.when(in_window)
+                    def _zero_window(window=window, window_rows=window_rows) -> None:
+                        row = window + jax.lax.broadcasted_iota(
+                            jnp.int32, (window_rows, 1), 0
+                        )
+                        for ref in (q_stage_ref, do_stage_ref):
+                            ref[window : window + window_rows, :] = jnp.where(
+                                row < query_end,
+                                ref[window : window + window_rows, :],
+                                jnp.zeros((), ref.dtype),
+                            )
+
+            else:
+                _zero_stage_outside(
+                    (q_stage_ref, do_stage_ref),
+                    (q_stage_ref, do_stage_ref),
+                    prefix - query_first,
+                    query_end,
+                )
+            q_dtype, do_dtype = q_stage_ref.dtype, do_stage_ref.dtype
 
             def _update(
-                first: int, strip_rows: int, keys: int, masked: bool = True
+                first: int,
+                strip_rows: int,
+                keys: int,
+                masked: bool = True,
+                fresh_keys: int | None = None,
             ) -> None:
                 """Accumulate query rows [first, first + strip_rows) of the
                 block against keys [0, keys) of the KV tile; ``masked=False``
-                when every key is history before every query."""
-                q_rows = q_tile[:, first : first + strip_rows, :]
-                do_rows = do_tile[:, first : first + strip_rows, :]
-                k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
+                when every key is history before every query. On the diagonal,
+                ``fresh_keys`` is where the keys that no earlier strip of the
+                key block reached start."""
+                q_rows = _split_heads(
+                    q_stage_ref[first : first + strip_rows, :], num_heads
+                )
+                do_rows = _split_heads(
+                    do_stage_ref[first : first + strip_rows, :], num_heads
+                )
+                k_keys = _split_heads(k_masked_ref[:keys, :], num_heads)
+                v_keys = _split_heads(v_stage_ref[:keys, :], num_heads)
                 scores = jax.lax.dot(
                     q_rows,
                     k_keys,
@@ -1567,13 +2216,7 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 if tanh_silu:
                     # Scales move to the output tiles: dV = inv_n * sum(w dO) and
                     # dK = alpha * inv_n / 2 * sum(ds q).
-                    h = scores * (0.5 * alpha)
-                    t = jnp.tanh(h)
-                    weights = h + h * t
-
-                    def _score_grad(dp: jax.Array) -> jax.Array:
-                        return dp * _tanh_silu_grad_x2(h, t)
-
+                    h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
                 else:
                     scaled_scores = scores * alpha
                     weights = jax.nn.silu(scaled_scores) * inv_n
@@ -1591,7 +2234,7 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 if valid is not None:
                     weights = jnp.where(valid[None, :, :], weights, 0)
                 dv_update = jax.lax.dot(
-                    cast(Any, weights).astype(do_tile.dtype),
+                    cast(Any, weights).astype(do_dtype),
                     do_rows,
                     dimension_numbers=(((1,), (1,)), ((0,), (0,))),
                     preferred_element_type=jnp.float32,
@@ -1602,10 +2245,13 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                     dimension_numbers=(((2,), (2,)), ((0,), (0,))),
                     preferred_element_type=jnp.float32,
                 )
-                ds = _score_grad(dp)
+                if tanh_silu:
+                    ds = _tanh_silu_ds(dp, h, t)  # pyrefly: ignore
+                else:
+                    ds = dp * _silu_grad(scaled_scores) * inv_n  # pyrefly: ignore
                 if valid is not None:
                     ds = jnp.where(valid[None, :, :], ds, 0)
-                ds = cast(Any, ds).astype(q_tile.dtype)
+                ds = cast(Any, ds).astype(q_dtype)
                 dk_update = jax.lax.dot(
                     ds,
                     q_rows,
@@ -1621,10 +2267,21 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 if not tanh_silu:
                     dk_update = alpha * dk_update
                     dq_update = alpha * dq_update
-                dk_acc_ref[:, :keys, :] = dk_acc_ref[:, :keys, :] + dk_update
-                dv_acc_ref[:, :keys, :] = dv_acc_ref[:, :keys, :] + dv_update
+                dk_prev = dk_acc_ref[:, :keys, :]
+                dv_prev = dv_acc_ref[:, :keys, :]
+                if fresh_keys is not None:
+                    key = jax.lax.broadcasted_iota(jnp.int32, (1, keys, 1), 1)
+                    fresh = (key >= fresh_keys) & (query_block == kv_block)
+                    dk_prev = jnp.where(fresh, jnp.zeros((), dk_prev.dtype), dk_prev)
+                    dv_prev = jnp.where(fresh, jnp.zeros((), dv_prev.dtype), dv_prev)
+                dk_acc_ref[:, :keys, :] = dk_prev + dk_update
+                dv_acc_ref[:, :keys, :] = dv_prev + dv_update
                 dq_rows = pl.ds(pl.multiple_of(query_first + first, 8), strip_rows)
-                dq_acc_ref[:, dq_rows, :] = dq_acc_ref[:, dq_rows, :] + dq_update
+                dq_prev = dq_acc_ref[:, dq_rows, :]
+                dq_prev = jnp.where(
+                    kv_block == 0, jnp.zeros((), dq_prev.dtype), dq_prev
+                )
+                dq_acc_ref[:, dq_rows, :] = dq_prev + dq_update
 
             if block_q == block_k:
                 # On the diagonal, a query sees only keys at or before it. Below
@@ -1632,16 +2289,72 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 # every query sees.
                 diagonal = query_block == kv_block
                 history = key_first + block_k <= first_target
+                skip = _skip_past_end()
 
-                @pl.when(diagonal)
-                def _diagonal() -> None:
-                    for first, strip_rows, keys in _query_strips(block_q):
-                        _update(first, strip_rows, keys)
+                def _strips(strips, masked: bool = True) -> None:
+                    """``_update`` per strip; with skipping, strips that start
+                    past the sequence's end, whose rows are zero, are skipped."""
+                    for first, strip_rows, keys in strips:
+                        call = functools.partial(
+                            _update, first, strip_rows, keys, masked
+                        )
+                        if first and skip != "0":
+                            pl.when(query_first + first < end)(call)
+                        else:
+                            call()
 
-                pl.when(~diagonal & history)(
-                    lambda: _update(0, block_q, block_k, masked=False)
-                )
-                pl.when(~diagonal & ~history)(lambda: _update(0, block_q, block_k))
+                diagonal_strips = _query_strips(block_q)
+
+                def _leading_strips(count: int) -> None:
+                    fresh_keys = 0
+                    for first, strip_rows, keys in diagonal_strips[:count]:
+                        _update(first, strip_rows, keys, True, fresh_keys)
+                        fresh_keys = keys
+
+                if skip == "0":
+                    pl.when(diagonal)(
+                        functools.partial(_leading_strips, len(diagonal_strips))
+                    )
+                else:
+                    # The strips that start before the end, as one region per
+                    # count of strips, so that the scheduler overlaps one
+                    # strip's matmuls with the previous one's tail.
+
+                    for count in range(1, len(diagonal_strips) + 1):
+                        fits = query_first + diagonal_strips[count - 1][0] < end
+                        if count < len(diagonal_strips):
+                            fits = fits & (
+                                query_first + diagonal_strips[count][0] >= end
+                            )
+                        pl.when(diagonal & fits)(
+                            functools.partial(_leading_strips, count)
+                        )
+                if skip == "split":
+                    whole_tile = query_first + block_q <= end
+                    split = [
+                        (f, min(_SKIP_SPLIT_ROWS, block_q - f), block_k)
+                        for f in range(0, block_q, _SKIP_SPLIT_ROWS)
+                    ]
+                    for rows_end, strips in ((whole_tile, None), (~whole_tile, split)):
+                        for hist in (True, False):
+                            when = (
+                                ~diagonal & (history if hist else ~history) & rows_end
+                            )
+                            if strips is None:
+                                pl.when(when)(
+                                    functools.partial(
+                                        _update, 0, block_q, block_k, not hist
+                                    )
+                                )
+                            else:
+                                pl.when(when)(
+                                    functools.partial(_strips, strips, not hist)
+                                )
+                else:
+                    pl.when(~diagonal & history)(
+                        lambda: _update(0, block_q, block_k, masked=False)
+                    )
+                    pl.when(~diagonal & ~history)(lambda: _update(0, block_q, block_k))
             else:
                 _update(0, block_q, block_k)
 
@@ -1682,7 +2395,7 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 out_ref[:block_k, head * dim : (head + 1) * dim] = cast(
                     Any, grad[head]
                 ).astype(out_ref.dtype)
-            _carry_row_groups(
+            _carry_row_groups_bits(
                 out_ref,
                 carry_ref,
                 prefix,
@@ -1702,7 +2415,7 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                     Any, dq_acc_ref[head, query_rows, :] * dq_scale
                 ).astype(dq_ref.dtype)
             dq_end = end - query_block * block_q
-            _carry_row_groups(
+            _carry_row_groups_bits(
                 dq_ref,
                 dq_carry_ref,
                 prefix,
@@ -1759,19 +2472,623 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
     )(k_hbm_ref, v_hbm_ref, dk_hbm_ref, dv_hbm_ref)
 
 
-def _single_block_pipeline(
-    body, seq_offsets_ref, block: int, inputs, outputs, carries
-) -> None:
-    """Run ``body(*input_stages, *output_tiles)`` once per sequence, for sequences
-    that fit one ``block``, with ``pl.program_id(0)`` the sequence.
+# Per-sequence scalars of ``_single_block_pipeline``, in this order: stage
+# start, input rows, output rows, and start, end and first target as stage rows.
+_SCHEDULE_FIELDS = 6
+# Sequences per step of the single-block pipelines (forward, backward), see
+# ``_single_block_per_step``.
+_SINGLE_BLOCK_PER_STEP = (4, 2)
 
-    The sequences are one pipeline: while ``body`` computes one, the next one's
-    inputs are staged and the previous one's outputs written. Inputs and outputs
-    are 2-D ``[rows, heads * dim]``, the layout of the projections around the
-    kernel, so XLA has nothing to relayout; ``rows`` is a multiple of 8. Each
-    stage and output tile holds the rows from the 8-aligned row at or before the
-    sequence start (see ``_single_block_stage``), and ``body`` writes each output
-    in those rows.
+
+def _single_block_per_step(backward: bool, sequence_bytes: int) -> int:
+    """``RECIR_HSTU_SINGLE_BLOCK_PER_STEP``: sequences per step of the
+    single-block pipelines (default: 4 forward, 2 backward, fewer if their
+    buffers, ``sequence_bytes`` per sequence, would take more than 70% of
+    ``_FUSED_BACKWARD_VMEM_LIMIT``).
+
+    One step's sequences are one basic block, so the scheduler fills one
+    sequence's matmul-bound and element-wise-bound phases with the others'
+    work, and a step's DMA setup and pipeline ramp are shared. At 6144
+    rows/host on v7x (768 sequences of up to 532 rows, 4 x 128 heads), one per
+    step takes 1.24 ms forward and 2.83 ms backward, two 1.05 and 2.68, three
+    1.02 and 2.63, four 1.01 and 2.62: the kernels then issue a matmul nearly
+    every slot the MXUs allow. Each sequence takes its own VMEM buffers (about
+    5 MB forward, 12 MB backward) and adds to the compile time.
+
+    The results matched the one-sequence pipeline bit for bit for every
+    setting tried except three backward steps with ``RECIR_HSTU_TANH_SILU=1``
+    alone (f32 element-wise chain, 128-row strips), where a few dV values
+    (5 of 9.2M) came out one bf16 ulp off: the compiler schedules the bigger
+    block differently. Hence two backward."""
+    value = os.environ.get("RECIR_HSTU_SINGLE_BLOCK_PER_STEP", "")
+    if not value:
+        fit = int(0.7 * _FUSED_BACKWARD_VMEM_LIMIT) // sequence_bytes
+        return max(1, min(_SINGLE_BLOCK_PER_STEP[int(backward)], fit))
+    if not value.isdigit() or int(value) <= 0:
+        raise ValueError(f"Invalid RECIR_HSTU_SINGLE_BLOCK_PER_STEP: {value!r}")
+    return int(value)
+
+
+def _single_block_schedule(
+    seq_offsets: jax.Array, num_targets: jax.Array, per_step: int, block: int
+) -> jax.Array:
+    """The per-sequence scalars of ``_single_block_pipeline``, computed by XLA
+    so that the kernel only loads them: ``[_SCHEDULE_FIELDS * (S + per_step)]``
+    int32, field-major, ``S`` the sequence count rounded up to ``per_step`` with
+    zero-length sequences at the end, then ``per_step`` entries with empty
+    windows, which stand for the steps before the first and after the last.
+
+    A sequence's stage starts at the 8-aligned row at or before its start and
+    takes the rows up to the end of the row group it ends in: the stage rows
+    after it are stale, and the kernels zero K, V (and Q, dO in the backward)
+    outside the sequence.
+
+    Windows are capped at the stage and output buffers (``block`` and ``block +
+    8`` rows): a sequence longer than the block (lengths are traced, not checked
+    against ``max_seq_len``) then damages only its own rows, not the next
+    sequence's buffers."""
+    offsets = seq_offsets.astype(jnp.int32)
+    targets = num_targets.astype(jnp.int32)
+    pad = (-(offsets.shape[0] - 1)) % per_step
+    if pad:
+        offsets = jnp.concatenate((offsets, jnp.broadcast_to(offsets[-1:], (pad,))))
+        targets = jnp.concatenate((targets, jnp.zeros((pad,), jnp.int32)))
+    start, end = offsets[:-1], offsets[1:]
+    align = jnp.int32(-_ALIGNMENT_ROWS)
+    stage = start & align
+    end_row = end - stage
+    in_rows = (end_row + _SAFE_TAIL_ROWS) & align
+    # A sequence writes up to the row group it ends in, which the next one
+    # completes; the last one writes that group too.
+    last = jnp.arange(start.shape[0], dtype=jnp.int32) == start.shape[0] - 1
+    out_rows = jnp.minimum(
+        jnp.where(last, in_rows, end_row & align), block + _ALIGNMENT_ROWS
+    )
+    in_rows = jnp.minimum(in_rows, block)
+    fields = (stage, in_rows, out_rows, start - stage, end_row, end_row - targets)
+    empty = jnp.zeros((per_step,), jnp.int32)
+    return jnp.concatenate([part for field in fields for part in (field, empty)])
+
+
+def _jagged_bwd_fused_flat_kernel(  # noqa: C901
+    seq_offsets_ref,
+    aligned_offsets_ref,
+    num_targets_ref,
+    attn_scale_ref,
+    step_ref,
+    num_steps_ref,
+    kv_start_ref,
+    kv_rows_ref,
+    q_start_ref,
+    q_rows_ref,
+    out_rows_ref,
+    flags_ref,
+    q_hbm_ref,
+    k_hbm_ref,
+    v_hbm_ref,
+    do_hbm_ref,
+    dk_hbm_ref,
+    dv_hbm_ref,
+    dq_hbm_ref,
+    dk_acc_ref,
+    dv_acc_ref,
+    dq_acc_ref,
+    dk_carry_ref,
+    dv_carry_ref,
+    dq_carry_ref,
+    k_save_ref,
+    q_save_ref,
+    do_save_ref,
+    k_buffers,
+    v_buffers,
+    q_buffers,
+    do_buffers,
+    dk_buffers,
+    dv_buffers,
+    dq_buffers,
+    k_semaphores,
+    v_semaphores,
+    q_semaphores,
+    do_semaphores,
+    dk_semaphores,
+    dv_semaphores,
+    dq_semaphores,
+    *,
+    alpha: float,
+    block_k: int,
+    block_q: int,
+    num_heads: int,
+    tanh_silu: bool = False,
+) -> None:
+    """``_jagged_bwd_fused_kernel`` for ``block_q == block_k`` as one pipeline
+    over its (key block, query block) steps (see ``_bwd_steps``): while a step
+    computes, the queries and dO (and at key block boundaries the keys and
+    values) of the steps ahead are staged, and a key block's dK, dV and dQ tiles
+    are written once the next key block computes (see ``_window_pipeline``). A
+    query block's dQ is complete at its diagonal step, the first of the key
+    block with its rows, which writes it with the key block's dK and dV.
+    """
+    num_sequences = seq_offsets_ref.shape[0] - 1
+    inv_n = attn_scale_ref[0]
+    dim = dq_hbm_ref.shape[1] // num_heads
+
+    def _step(index):
+        """(sequence, key block, query block) of the pipeline's ``index``-th
+        step."""
+        code = step_ref[index]
+        mask = (1 << _BWD_STEP_BITS) - 1
+        return (
+            jnp.right_shift(code, 2 * _BWD_STEP_BITS),
+            jnp.bitwise_and(jnp.right_shift(code, _BWD_STEP_BITS), mask),
+            jnp.bitwise_and(code, mask),
+        )
+
+    def _block(index):
+        """(sequence, key block, stage start, length, prefix, the block's first
+        stage row) of the pipeline's ``index``-th step."""
+        sequence, kv_block, _ = _step(index)
+        stage_start, length, prefix = _stage_bits(seq_offsets_ref, sequence)
+        return sequence, kv_block, stage_start, length, prefix, kv_block * block_k
+
+    def _last(sequence):
+        return seq_offsets_ref[sequence + 1] == seq_offsets_ref[num_sequences]
+
+    # The DMA windows are precomputed per step (``_bwd_windows``).
+    def _kv_window(index):
+        return _window(kv_start_ref, kv_rows_ref, index), 0
+
+    def _dkv_window(index):
+        return _window(kv_start_ref, out_rows_ref, index), 0
+
+    def _query_window(index):
+        return _window(q_start_ref, q_rows_ref, index), 0
+
+    def _key_step(
+        step,
+        k_stage_ref,
+        v_stage_ref,
+        q_stage_ref,
+        do_stage_ref,
+        dk_ref,
+        dv_ref,
+        dq_ref,
+    ) -> None:
+        sequence, kv_block, stage_start, length, prefix, key_first = _block(step)
+        query_block = _step(step)[2]
+        end = prefix + length
+        first_target = end - num_targets_ref[sequence]
+        last = _last(sequence)
+        # The accumulators need no zeroing: key block 0 starts each query's dQ
+        # sum, and the diagonal query block (the first) each key's dK and dV
+        # sums, as from zeroed accumulators (see ``_update``). Rows they never
+        # reach are past the sequence's end, and written nowhere.
+
+        # Q, K and dO are zeroed outside the sequence, so the rows of the
+        # neighbouring sequences, and the stale stage rows past the array's end,
+        # add nothing to dQ, dK and dV. They are zeroed in place, and only in
+        # the stages that hold a sequence boundary: K at the key block's first
+        # step (its stage serves the key block's steps), Q and dO at each step.
+        # The pipeline reuses a stage without refetching it when the next step
+        # has the same rows (a sequence ending in the first rows of a block, the
+        # next starting there): the zeroed rows past the end, the next
+        # sequence's, are then restored after the step. (The rows zeroed before
+        # a sequence are kept: the next one starts later.) K's rows past the end
+        # are zeroed in the last key block, whose only step is its first.
+        local_end = end - key_first
+        following = jnp.minimum(step + 1, num_steps_ref[0] - 1)
+        k_restore = (
+            (query_block == kv_block)
+            & (local_end < block_k)
+            & (step + 1 < num_steps_ref[0])
+            & (kv_start_ref[following] == kv_start_ref[step])
+            & (kv_rows_ref[following] == kv_rows_ref[step])
+        )
+
+        @pl.when(k_restore)
+        def _save_k() -> None:
+            k_save_ref[...] = k_stage_ref[...]
+
+        @pl.when(query_block == kv_block)
+        def _mask_k() -> None:
+            _zero_stage_outside(
+                (k_stage_ref,), (k_stage_ref,), prefix - key_first, local_end
+            )
+
+        query_first = query_block * block_q
+        query_end = end - query_first
+        reuse = (
+            (step + 1 < num_steps_ref[0])
+            & (q_start_ref[following] == q_start_ref[step])
+            & (q_rows_ref[following] == q_rows_ref[step])
+        )
+        restore = reuse & ((query_end < block_q) | (query_first < prefix))
+
+        @pl.when(restore)
+        def _save_q() -> None:
+            q_save_ref[...] = q_stage_ref[...]
+            do_save_ref[...] = do_stage_ref[...]
+
+        if _skip_past_end() == "split" and _SKIP_SPLIT_ROWS % _strip_rows(False) == 0:
+            # Only the strips that start before the end are computed, and
+            # each of them lies in one ``_SKIP_SPLIT_ROWS``-row window: the
+            # rows past the end are zeroed in the end's window.
+            _zero_stage_outside(
+                (q_stage_ref, do_stage_ref), (), prefix - query_first, query_end
+            )
+            for window in range(0, block_q, _SKIP_SPLIT_ROWS):
+                window_rows = min(_SKIP_SPLIT_ROWS, block_q - window)
+                in_window = (query_end > window) & (query_end < window + window_rows)
+
+                @pl.when(in_window)
+                def _zero_window(window=window, window_rows=window_rows) -> None:
+                    row = window + jax.lax.broadcasted_iota(
+                        jnp.int32, (window_rows, 1), 0
+                    )
+                    for ref in (q_stage_ref, do_stage_ref):
+                        ref[window : window + window_rows, :] = jnp.where(
+                            row < query_end,
+                            ref[window : window + window_rows, :],
+                            jnp.zeros((), ref.dtype),
+                        )
+
+        else:
+            _zero_stage_outside(
+                (q_stage_ref, do_stage_ref),
+                (q_stage_ref, do_stage_ref),
+                prefix - query_first,
+                query_end,
+            )
+        q_dtype, do_dtype = q_stage_ref.dtype, do_stage_ref.dtype
+
+        dq_scale = 0.5 * alpha * inv_n if tanh_silu else 1.0
+
+        def _update(
+            first: int,
+            strip_rows: int,
+            keys: int,
+            masked: bool = True,
+            fresh_keys: int | None = None,
+            emit_dq: bool = False,
+        ) -> None:
+            """Accumulate query rows [first, first + strip_rows) of the
+            block against keys [0, keys) of the KV tile; ``masked=False``
+            when every key is history before every query. On the diagonal,
+            ``fresh_keys`` is where the keys that no earlier strip of the
+            key block reached start."""
+            q_rows = _split_heads(q_stage_ref[first : first + strip_rows, :], num_heads)
+            do_rows = _split_heads(
+                do_stage_ref[first : first + strip_rows, :], num_heads
+            )
+            k_keys = _split_heads(k_stage_ref[:keys, :], num_heads)
+            v_keys = _split_heads(v_stage_ref[:keys, :], num_heads)
+            scores = jax.lax.dot(
+                q_rows,
+                k_keys,
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            if tanh_silu:
+                # Scales move to the output tiles: dV = inv_n * sum(w dO) and
+                # dK = alpha * inv_n / 2 * sum(ds q).
+                h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
+            else:
+                scaled_scores = scores * alpha
+                weights = jax.nn.silu(scaled_scores) * inv_n
+            valid = (
+                _causal_stage_mask(
+                    query_first + first, strip_rows, keys, first_target, key_first
+                )
+                if masked
+                else None
+            )
+            if valid is not None:
+                weights = jnp.where(valid[None, :, :], weights, 0)
+            dv_update = jax.lax.dot(
+                cast(Any, weights).astype(do_dtype),
+                do_rows,
+                dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            dp = jax.lax.dot(
+                do_rows,
+                v_keys,
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            if tanh_silu:
+                ds = _tanh_silu_ds(dp, h, t)  # pyrefly: ignore
+            else:
+                ds = dp * _silu_grad(scaled_scores) * inv_n  # pyrefly: ignore
+            if valid is not None:
+                ds = jnp.where(valid[None, :, :], ds, 0)
+            ds = cast(Any, ds).astype(q_dtype)
+            dk_update = jax.lax.dot(
+                ds,
+                q_rows,
+                dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            dq_update = jax.lax.dot(
+                ds,
+                k_keys,
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            if not tanh_silu:
+                dk_update = alpha * dk_update
+                dq_update = alpha * dq_update
+            dk_prev = dk_acc_ref[:, :keys, :]
+            dv_prev = dv_acc_ref[:, :keys, :]
+            if fresh_keys is not None:
+                key = jax.lax.broadcasted_iota(jnp.int32, (1, keys, 1), 1)
+                fresh = (key >= fresh_keys) & (query_block == kv_block)
+                dk_prev = jnp.where(fresh, jnp.zeros((), dk_prev.dtype), dk_prev)
+                dv_prev = jnp.where(fresh, jnp.zeros((), dv_prev.dtype), dv_prev)
+            dk_acc_ref[:, :keys, :] = dk_prev + dk_update
+            dv_acc_ref[:, :keys, :] = dv_prev + dv_update
+            dq_rows = pl.ds(pl.multiple_of(query_first + first, 8), strip_rows)
+            dq_prev = dq_acc_ref[:, dq_rows, :]
+            dq_prev = jnp.where(kv_block == 0, jnp.zeros((), dq_prev.dtype), dq_prev)
+            if not emit_dq:
+                dq_acc_ref[:, dq_rows, :] = dq_prev + dq_update
+                return
+            # The diagonal is the rows' last key block: write their dQ.
+            dq = dq_prev + dq_update
+            for head in range(num_heads):
+                dq_ref[first : first + strip_rows, head * dim : (head + 1) * dim] = (
+                    cast(Any, dq[head] * dq_scale).astype(dq_ref.dtype)
+                )
+
+        if block_q == block_k:
+            # On the diagonal, a query sees only keys at or before it. Below
+            # it, a key tile that ends before the first target is history
+            # every query sees.
+            diagonal = query_block == kv_block
+            history = key_first + block_k <= first_target
+            skip = _skip_past_end()
+
+            def _strips(strips, masked: bool = True) -> None:
+                """``_update`` per strip; with skipping, strips that start
+                past the sequence's end, whose rows are zero, are skipped."""
+                for first, strip_rows, keys in strips:
+                    call = functools.partial(_update, first, strip_rows, keys, masked)
+                    if first and skip != "0":
+                        pl.when(query_first + first < end)(call)
+                    else:
+                        call()
+
+            diagonal_strips = _query_strips(block_q)
+
+            def _leading_strips(count: int) -> None:
+                fresh_keys = 0
+                for first, strip_rows, keys in diagonal_strips[:count]:
+                    _update(first, strip_rows, keys, True, fresh_keys, True)
+                    fresh_keys = keys
+
+            if skip == "0":
+                pl.when(diagonal)(
+                    functools.partial(_leading_strips, len(diagonal_strips))
+                )
+            else:
+                # The strips that start before the end, as one region per
+                # count of strips, so that the scheduler overlaps one
+                # strip's matmuls with the previous one's tail.
+
+                for count in range(1, len(diagonal_strips) + 1):
+                    fits = query_first + diagonal_strips[count - 1][0] < end
+                    if count < len(diagonal_strips):
+                        fits = fits & (query_first + diagonal_strips[count][0] >= end)
+                    pl.when(diagonal & fits)(functools.partial(_leading_strips, count))
+            if skip == "split":
+                whole_tile = query_first + block_q <= end
+                split = [
+                    (f, min(_SKIP_SPLIT_ROWS, block_q - f), block_k)
+                    for f in range(0, block_q, _SKIP_SPLIT_ROWS)
+                ]
+                for rows_end, strips in ((whole_tile, None), (~whole_tile, split)):
+                    for hist in (True, False):
+                        when = ~diagonal & (history if hist else ~history) & rows_end
+                        if strips is None:
+                            pl.when(when)(
+                                functools.partial(
+                                    _update, 0, block_q, block_k, not hist
+                                )
+                            )
+                        else:
+                            pl.when(when)(functools.partial(_strips, strips, not hist))
+            else:
+                pl.when(~diagonal & history)(
+                    lambda: _update(0, block_q, block_k, masked=False)
+                )
+                pl.when(~diagonal & ~history)(lambda: _update(0, block_q, block_k))
+        else:
+            _update(0, block_q, block_k)
+
+        @pl.when(restore)
+        def _restore_q() -> None:
+            q_stage_ref[...] = q_save_ref[...]
+            do_stage_ref[...] = do_save_ref[...]
+
+        @pl.when(k_restore)
+        def _restore_k() -> None:
+            k_stage_ref[...] = k_save_ref[...]
+
+        # The diagonal step is a query block's last: its strips wrote its dQ
+        # tile (rows of strips past the end are written nowhere).
+        @pl.when(query_block == kv_block)
+        def _write_dq() -> None:
+            _carry_row_groups_bits(
+                dq_ref,
+                dq_carry_ref,
+                prefix,
+                local_end,
+                starts=kv_block == 0,
+                ends=local_end <= block_q,
+                last=last,
+            )
+
+        # The key block's last step: the sequence's last query block.
+        def _write_dk_dv(rows: int) -> None:
+            # Per head, so that each accumulator tile is loaded, scaled and
+            # stored once (a whole scaled accumulator would be a VMEM temporary).
+            for out_ref, acc_ref, scale in (
+                (dk_ref, dk_acc_ref, 0.5 * alpha * inv_n),
+                (dv_ref, dv_acc_ref, inv_n),
+            ):
+                for head in range(num_heads):
+                    grad = acc_ref[head, :rows, :]
+                    if tanh_silu:
+                        grad = grad * scale
+                    out_ref[:rows, head * dim : (head + 1) * dim] = cast(
+                        Any, grad
+                    ).astype(out_ref.dtype)
+
+        @pl.when((query_block + 1) * block_q >= end)
+        def _write_dkv() -> None:
+            # The tile's rows up to the 8-row group the sequence ends in, in one
+            # of up to three row counts: the rows past it are written nowhere.
+            cuts = [rows for rows in (256, 512) if rows < block_k] + [block_k]
+            for index, rows in enumerate(cuts):
+                fits = local_end >= cuts[index - 1] if index else None
+                if rows < block_k:
+                    below = local_end < rows
+                    fits = below if fits is None else fits & below
+                _when_traced(fits, functools.partial(_write_dk_dv, rows))
+            for out_ref, carry_ref in ((dk_ref, dk_carry_ref), (dv_ref, dv_carry_ref)):
+                _carry_row_groups_bits(
+                    out_ref,
+                    carry_ref,
+                    prefix,
+                    local_end,
+                    starts=kv_block == 0,
+                    ends=local_end <= block_k,
+                    last=last,
+                )
+
+    # A step stages the queries and dO of the step two ahead, and two steps
+    # before a key block the key block's keys and values; a key block's dK, dV
+    # and dQ tiles are written once the next key block computes (see
+    # ``_window_pipeline``).
+    _window_pipeline(
+        lambda step, inputs, outputs: _key_step(step, *inputs[0], *inputs[1], *outputs),
+        num_steps_ref[0],
+        flags_ref,
+        (
+            (
+                kv_start_ref,
+                kv_rows_ref,
+                (
+                    (k_hbm_ref, k_buffers, k_semaphores),
+                    (v_hbm_ref, v_buffers, v_semaphores),
+                ),
+            ),
+            (
+                q_start_ref,
+                q_rows_ref,
+                (
+                    (q_hbm_ref, q_buffers, q_semaphores),
+                    (do_hbm_ref, do_buffers, do_semaphores),
+                ),
+            ),
+        ),
+        (kv_start_ref, out_rows_ref),
+        (
+            (dk_hbm_ref, dk_buffers, dk_semaphores),
+            (dv_hbm_ref, dv_buffers, dv_semaphores),
+            (dq_hbm_ref, dq_buffers, dq_semaphores),
+        ),
+        stages=_BWD_INPUT_STAGES,
+    )
+
+
+# Bits of each field of a backward step's code (``_bwd_steps``).
+_BWD_STEP_BITS = 4
+
+
+def _bwd_steps(seq_offsets, block_rows: int, max_steps: int):
+    """(sequence << 2 * _BWD_STEP_BITS | key block << _BWD_STEP_BITS | query
+    block) of each (key block, query block) step of the long-layer backward, in
+    order, padded to ``max_steps``, and their count: a key block sees the query
+    blocks from its own to its sequence's last."""
+    num_sequences = seq_offsets.shape[0] - 1
+    lengths = seq_offsets[1:] - seq_offsets[:-1]
+    ends = seq_offsets[:-1] % _ALIGNMENT_ROWS + lengths
+    blocks = jnp.where(lengths > 0, (ends + block_rows - 1) // block_rows, 0)
+    # Per sequence, (key block, query block) pairs with query >= key.
+    count = blocks * (blocks + 1) // 2
+    step_sequence = jnp.minimum(
+        jnp.repeat(
+            jnp.arange(num_sequences, dtype=jnp.int32),
+            count,
+            total_repeat_length=max_steps,
+        ),
+        num_sequences - 1,
+    )
+    first_step = jnp.cumsum(count) - count
+    local = jnp.arange(max_steps, dtype=jnp.int32) - first_step[step_sequence]
+    nb = blocks[step_sequence]
+    # Key block k < nb's steps start at k * nb - k * (k - 1) / 2; invert that.
+    key = jnp.zeros_like(local)
+    for k in range(1, 1 << _BWD_STEP_BITS):
+        key = key + ((k < nb) & (local >= k * nb - k * (k - 1) // 2)).astype(jnp.int32)
+    query = key + local - (key * nb - key * (key - 1) // 2)
+    code = (
+        jnp.left_shift(step_sequence, 2 * _BWD_STEP_BITS)
+        | jnp.left_shift(key, _BWD_STEP_BITS)
+        | query
+    )
+    return code.astype(jnp.int32), jnp.sum(count).astype(jnp.int32).reshape(1)
+
+
+def _bwd_windows(seq_offsets, steps, *, rows: int, block_k: int, block_q: int):
+    """The DMA windows of the long-layer backward's steps (``_bwd_steps``): the
+    key block's K and V (start, rows), the query block's Q and dO (start,
+    rows), and the rows of the key block's dK, dV and dQ outputs
+    (``_out_rows_bits``, from K's start)."""
+    code, count = steps
+    num_sequences = seq_offsets.shape[0] - 1
+    mask = (1 << _BWD_STEP_BITS) - 1
+    sequence = jnp.right_shift(code, 2 * _BWD_STEP_BITS)
+    key_first = jnp.bitwise_and(jnp.right_shift(code, _BWD_STEP_BITS), mask) * block_k
+    query_first = jnp.bitwise_and(code, mask) * block_q
+    starts = seq_offsets[sequence]
+    prefix = jnp.bitwise_and(starts, _ALIGNMENT_ROWS - 1)
+    stage_start = starts - prefix
+    local_end = prefix + seq_offsets[sequence + 1] - starts - key_first
+    last = seq_offsets[sequence + 1] == seq_offsets[num_sequences]
+    kv_start = stage_start + key_first
+    q_start = stage_start + query_first
+    # Padding steps are never staged.
+    valid = jnp.arange(code.shape[0]) < count[0]
+    return tuple(
+        jnp.where(valid, window, 0).astype(jnp.int32)
+        for window in (
+            kv_start,
+            jnp.minimum(block_k, rows - kv_start),
+            q_start,
+            jnp.minimum(block_q, rows - q_start),
+            _out_rows_bits(local_end, block_k, last),
+        )
+    )
+
+
+def _single_block_pipeline(
+    body, sched_ref, block: int, inputs, outputs, carries, *, per_step: int
+) -> None:
+    """Run ``body`` on every sequence, for sequences that fit one ``block``,
+    ``per_step`` sequences per call: ``body`` gets a list of ``(scalars,
+    input_stages, output_tiles)``, ``scalars`` a sequence's (start, end, first
+    target) as stage rows.
+
+    The steps are one pipeline of explicit DMAs, double-buffered: while
+    ``body`` computes one step, the next step's inputs are staged and the
+    previous step's outputs written. The DMA windows come from ``sched_ref``
+    (``_single_block_schedule``), so the loop does little scalar work and has
+    no branches. Inputs and outputs are 2-D ``[rows, heads * dim]``, the layout
+    of the projections around the kernel, so XLA has nothing to relayout;
+    ``rows`` is a multiple of 8. Each stage and output tile holds the rows from
+    the 8-aligned row at or before the sequence start, and ``body`` writes each
+    output in those rows.
 
     Rows are tiled in groups of 8, so a sequence writes the rows from its 8-aligned
     first row up to the 8-aligned row at or before its end. The rows before its
@@ -1780,58 +3097,153 @@ def _single_block_pipeline(
     ends in is carried on. The last sequence also writes the group it ends in,
     zeroed past its end; ``_zero_unvisited_tail`` zeroes the groups after it.
     """
-    in_rows = _tile_rows(inputs[0].shape[0])
-    last_sequence = seq_offsets_ref.shape[0] - 2
+    entries = sched_ref.shape[0] // _SCHEDULE_FIELDS
+    num_sequences = entries - per_step
+    steps = num_sequences // per_step
+    n_in, n_out = len(inputs), len(outputs)
 
-    def _in_window(sequence):
-        stage_start, _, _ = _single_block_stage(seq_offsets_ref, sequence)
-        return pl.ds(stage_start, jnp.minimum(block, in_rows - stage_start)), 0
+    def _field(field, sequence):
+        return sched_ref[field * entries + sequence]
 
-    def _out_window(sequence):
-        stage_start, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
-        end = prefix + length
-        rows = jnp.where(
-            sequence == last_sequence,
-            end + (-end) % _ALIGNMENT_ROWS,
-            end - end % _ALIGNMENT_ROWS,
-        )
-        return pl.ds(stage_start, rows), 0
+    def _window(sequence, rows_field):
+        stage = pl.multiple_of(_field(0, sequence), _ALIGNMENT_ROWS)
+        rows = pl.multiple_of(_field(rows_field, sequence), _ALIGNMENT_ROWS)
+        return stage, rows
 
-    def _sequence(*refs) -> None:
-        body(*refs)
-        sequence = pl.program_id(0)
-        _, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
-        for tile_ref, carry_ref in zip(refs[len(inputs) :], carries):
-            _carry_row_groups(
-                tile_ref,
-                carry_ref,
-                prefix,
-                prefix + length,
-                last=sequence == last_sequence,
+    def _pipeline(in_bufs, out_bufs, in_sems, out_sems) -> None:
+        def _in_copy(k, j, slot, window):
+            stage, rows = window
+            return pltpu.make_async_copy(
+                inputs[j].at[pl.ds(stage, rows)],
+                in_bufs[k * n_in + j].at[slot, pl.ds(0, rows)],
+                in_sems.at[(k * n_in + j) * 2 + slot],
             )
 
-    pltpu.emit_pipeline(
-        _sequence,
-        grid=(last_sequence + 1,),
-        in_specs=tuple(
-            pl.BlockSpec(
-                (pl.BoundedSlice(block), ref.shape[1]),
-                _in_window,
-                memory_space=pltpu.VMEM,
+        def _out_copy(k, j, slot, window):
+            stage, rows = window
+            return pltpu.make_async_copy(
+                out_bufs[k * n_out + j].at[slot, pl.ds(0, rows)],
+                outputs[j].at[pl.ds(stage, rows)],
+                out_sems.at[(k * n_out + j) * 2 + slot],
             )
+
+        for k in range(per_step):
+            window = _window(k, 1)
+            for j in range(n_in):
+                _in_copy(k, j, 0, window).start()
+
+        def _step(step, carry):
+            slot = step & 1
+            first = step * per_step
+            # The entries past the last sequence have empty windows: no DMA
+            # after the last step and no wait before the first.
+            prev_first = jnp.where(step > 0, first - per_step, num_sequences)
+            # All scalars are loaded before the DMAs, whose descriptors are
+            # SMEM stores that later loads would wait for.
+            next_in = [_window(first + per_step + k, 1) for k in range(per_step)]
+            cur_in = [_window(first + k, 1) for k in range(per_step)]
+            cur_out = [_window(first + k, 2) for k in range(per_step)]
+            prev_out = [_window(prev_first + k, 2) for k in range(per_step)]
+            scalars = [
+                tuple(_field(f, first + k) for f in (3, 4, 5)) for k in range(per_step)
+            ]
+            for k in range(per_step):
+                for j in range(n_in):
+                    _in_copy(k, j, 1 - slot, next_in[k]).start()
+            for k in range(per_step):
+                for j in range(n_in):
+                    _in_copy(k, j, slot, cur_in[k]).wait()
+            body(
+                [
+                    (
+                        scalars[k],
+                        [in_bufs[k * n_in + j].at[slot] for j in range(n_in)],
+                        [out_bufs[k * n_out + j].at[slot] for j in range(n_out)],
+                    )
+                    for k in range(per_step)
+                ]
+            )
+            for k in range(per_step):
+                start, end, _ = scalars[k]
+                for j, carry_ref in enumerate(carries):
+                    _single_block_carry(
+                        out_bufs[k * n_out + j].at[slot], carry_ref, start, end
+                    )
+            for k in range(per_step):
+                for j in range(n_out):
+                    _out_copy(k, j, slot, cur_out[k]).start()
+            for k in range(per_step):
+                for j in range(n_out):
+                    _out_copy(k, j, 1 - slot, prev_out[k]).wait()
+            return carry
+
+        jax.lax.fori_loop(0, steps, _step, 0)
+        for k in range(per_step):
+            window = _window((steps - 1) * per_step + k, 2)
+            for j in range(n_out):
+                _out_copy(k, j, (steps - 1) % 2, window).wait()
+
+    pl.run_scoped(
+        _pipeline,
+        [
+            pltpu.VMEM((2, block, ref.shape[1]), ref.dtype)
+            for _ in range(per_step)
             for ref in inputs
-        ),
-        # The group after the block: a sequence ending at the block's end carries
-        # it, and the last sequence can write it.
-        out_specs=tuple(
-            pl.BlockSpec(
-                (pl.BoundedSlice(block + _ALIGNMENT_ROWS), ref.shape[1]),
-                _out_window,
-                memory_space=pltpu.VMEM,
-            )
+        ],
+        [
+            # The group after the block: a sequence ending at the block's end
+            # carries it, and the last sequence can write it.
+            pltpu.VMEM((2, block + _ALIGNMENT_ROWS, ref.shape[1]), ref.dtype)
+            for _ in range(per_step)
             for ref in outputs
-        ),
-    )(*inputs, *outputs)
+        ],
+        pltpu.SemaphoreType.DMA((per_step * n_in * 2,)),
+        pltpu.SemaphoreType.DMA((per_step * n_out * 2,)),
+    )
+
+
+def _single_block_carry(tile_ref, carry_ref, start, end) -> None:
+    """``_carry_row_groups`` for ``_single_block_pipeline``, without branches:
+    the rows before ``start`` come from ``carry_ref``, the group holding ``end``
+    goes to ``carry_ref`` and is then zeroed past ``end`` in the tile, which
+    only the last sequence writes."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (_ALIGNMENT_ROWS, 1), 0)
+    tile_ref[:_ALIGNMENT_ROWS] = jnp.where(
+        row < start, carry_ref[...], tile_ref[:_ALIGNMENT_ROWS]
+    )
+    end_group = pl.multiple_of(end & -_ALIGNMENT_ROWS, _ALIGNMENT_ROWS)
+    group = tile_ref[pl.ds(end_group, _ALIGNMENT_ROWS)]
+    carry_ref[...] = group
+    tile_ref[pl.ds(end_group, _ALIGNMENT_ROWS)] = jnp.where(
+        row < end - end_group, group, jnp.zeros((), group.dtype)
+    )
+
+
+def _stage_rows(stage_ref, start, end) -> Any:
+    """A stage's values with the rows outside ``[start, end)``, which belong to
+    the neighbouring sequences or are stale, zeroed."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (stage_ref.shape[0], 1), 0)
+    inside = (row >= start) & (row < end)
+    return jnp.where(inside, stage_ref[...], jnp.zeros((), stage_ref.dtype))
+
+
+def _interleave(chains) -> None:
+    """Trace generators ``chains``, each yielding between its phases, starting
+    one chain per round and advancing the started ones, oldest first, so that
+    one chain's element-wise phase sits between other chains' matmuls."""
+    chains = list(chains)
+    active: list[Any] = []
+    while chains or active:
+        if chains:
+            active.append(chains.pop(0))
+        running = []
+        for chain in active:
+            try:
+                next(chain)
+                running.append(chain)
+            except StopIteration:
+                pass
+        active = running
 
 
 def _carry_row_groups(
@@ -1904,25 +3316,43 @@ def _causal_stage_mask(first, rows: int, keys: int, first_target, key_first=0):
     return (key_rows < jnp.minimum(query_rows, first_target)) | (key_rows == query_rows)
 
 
+def _strip_rows(single_block: bool) -> int:
+    """Query rows per causal strip: ``RECIR_HSTU_STRIP_ROWS`` for the diagonal
+    tiles of layers longer than a block, ``RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS``
+    (default: the former) for single-block layers, else 128. Larger strips cost
+    more masked scores and fewer, larger matmuls; with
+    ``RECIR_HSTU_BF16_ELEMENTWISE`` the best at 6144 rows/host on v7x were 256
+    (3554-long layer: fwd + bwd 28.1 -> 25.5 ms with bf16) and 384 (532-long:
+    5.42 -> 4.53 ms). dK and dV sum over strips in a different order, so results
+    are not bit-identical across settings."""
+    name = "RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS" if single_block else ""
+    value = os.environ.get(name, "") if name else ""
+    if not value:
+        name = "RECIR_HSTU_STRIP_ROWS"
+        value = os.environ.get(name, str(_QUERY_STRIP_ROWS))
+    if not value.isdigit() or int(value) <= 0 or int(value) % 8:
+        raise ValueError(f"Invalid {name}: {value!r}")
+    return int(value)
+
+
 def _query_strips(
-    block: int, query_rows: int | None = None
+    block: int, query_rows: int | None = None, *, single_block: bool = False
 ) -> list[tuple[int, int, int]]:
     """(first row, rows, keys) per query strip of a causal single-block tile's
     first ``query_rows`` rows (all by default): a query sees only keys at or
     before its own position, so a strip needs the keys up to its last row,
     rounded up to whole lanes."""
     query_rows = block if query_rows is None else query_rows
+    strip_rows = _strip_rows(single_block)
     strips = []
-    for first in range(0, query_rows, _QUERY_STRIP_ROWS):
-        rows = min(_QUERY_STRIP_ROWS, query_rows - first)
+    for first in range(0, query_rows, strip_rows):
+        rows = min(strip_rows, query_rows - first)
         strips.append((first, rows, min(block, -(-(first + rows) // 128) * 128)))
     return strips
 
 
 def _jagged_fwd_single_block_kernel(
-    seq_offsets_ref,
-    aligned_offsets_ref,
-    num_targets_ref,
+    sched_ref,
     attn_scale_ref,
     q_hbm_ref,
     k_hbm_ref,
@@ -1935,63 +3365,77 @@ def _jagged_fwd_single_block_kernel(
     seq_rows: int,
     num_heads: int,
     tanh_silu: bool = False,
+    per_step: int = 1,
 ) -> None:
     """``_jagged_fwd_kernel`` for sequences that fit one ``block``, as one
-    pipeline over the sequences. A sequence lies in its stage's first
-    ``seq_rows`` rows, so only those are computed."""
+    pipeline over the sequences, ``per_step`` at a time. A sequence lies in its
+    stage's first ``seq_rows`` rows, so only those are computed."""
     inv_n = attn_scale_ref[0]
     dim = out_hbm_ref.shape[1] // num_heads
 
-    def _sequence(q_stage_ref, k_stage_ref, v_stage_ref, out_ref) -> None:
-        sequence = pl.program_id(0)
-        _, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
-        # V is zeroed outside the sequence too: stage rows past the input's end
-        # hold stale data, which must not meet a zero weight.
-        q_tile = _split_heads(q_stage_ref[...], num_heads)
-        k_tile = _split_heads(_sequence_rows(k_stage_ref, prefix, length), num_heads)
-        v_tile = _split_heads(_sequence_rows(v_stage_ref, prefix, length), num_heads)
-        first_target = prefix + length - num_targets_ref[sequence]
-        for first, rows, keys in _query_strips(block, seq_rows):
-            scores = jax.lax.dot(
-                q_tile[:, first : first + rows, :],
-                k_tile[:, :keys, :],
-                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            if tanh_silu:
-                h = scores * (0.5 * alpha)
-                weights = h + h * jnp.tanh(h)
-            else:
-                weights = jax.nn.silu(scores * alpha) * inv_n
-            valid = _causal_stage_mask(first, rows, keys, first_target)
-            weights = jnp.where(valid[None, :, :], weights, 0)
-            output = jax.lax.dot(
-                cast(Any, weights).astype(v_tile.dtype),
-                v_tile[:, :keys, :],
-                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            if tanh_silu:
-                output = output * inv_n
-            for head in range(num_heads):
-                out_ref[first : first + rows, head * dim : (head + 1) * dim] = cast(
-                    Any, output[head]
-                ).astype(out_ref.dtype)
+    def _strip(tiles, first, rows, keys):
+        """One query strip of one sequence, in phases: scores, weights,
+        output."""
+        q_tile, k_tile, v_tile, first_target, out_ref = tiles
+        scores = jax.lax.dot(
+            q_tile[:, first : first + rows, :],
+            k_tile[:, :keys, :],
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        yield
+        if tanh_silu:
+            _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
+        else:
+            weights = jax.nn.silu(scores * alpha) * inv_n
+        valid = _causal_stage_mask(first, rows, keys, first_target)
+        weights = cast(Any, jnp.where(valid[None, :, :], weights, 0)).astype(
+            v_tile.dtype
+        )
+        yield
+        output = jax.lax.dot(
+            weights,
+            v_tile[:, :keys, :],
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        if tanh_silu:
+            output = output * inv_n
+        for head in range(num_heads):
+            out_ref[first : first + rows, head * dim : (head + 1) * dim] = cast(
+                Any, output[head]
+            ).astype(out_ref.dtype)
+
+    def _sequences(sequences) -> None:
+        tiles = []
+        for (start, end, first_target), stages, (out_ref,) in sequences:
+            q_stage_ref, k_stage_ref, v_stage_ref = stages
+            # V is zeroed outside the sequence too: stage rows past its end
+            # hold stale data, which must not meet a zero weight.
+            q_tile = _split_heads(q_stage_ref[...], num_heads)
+            k_tile = _split_heads(_stage_rows(k_stage_ref, start, end), num_heads)
+            v_tile = _split_heads(_stage_rows(v_stage_ref, start, end), num_heads)
+            tiles.append((q_tile, k_tile, v_tile, first_target, out_ref))
+        # A strip's weights are computed between other strips' matmuls.
+        _interleave(
+            _strip(sequence_tiles, *strip)
+            for strip in _query_strips(block, seq_rows, single_block=True)
+            for sequence_tiles in tiles
+        )
 
     _single_block_pipeline(
-        _sequence,
-        seq_offsets_ref,
+        _sequences,
+        sched_ref,
         block,
         (q_hbm_ref, k_hbm_ref, v_hbm_ref),
         (out_hbm_ref,),
         (out_carry_ref,),
+        per_step=per_step,
     )
 
 
 def _jagged_bwd_single_block_kernel(  # noqa: C901
-    seq_offsets_ref,
-    aligned_offsets_ref,
-    num_targets_ref,
+    sched_ref,
     attn_scale_ref,
     q_hbm_ref,
     k_hbm_ref,
@@ -2011,108 +3455,113 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
     seq_rows: int,
     num_heads: int,
     tanh_silu: bool = False,
+    per_step: int = 1,
 ) -> None:
     """``_jagged_bwd_fused_kernel`` for sequences that fit one ``block``, as one
-    pipeline over the sequences. A sequence lies in its stage's first
+    pipeline over the sequences, ``per_step`` at a time, with one dK and one
+    dV accumulator per sequence of a step. A sequence lies in its stage's first
     ``seq_rows`` rows, so only those are computed."""
     inv_n = attn_scale_ref[0]
     dim = dq_hbm_ref.shape[1] // num_heads
 
-    def _sequence(
-        q_stage_ref, k_stage_ref, v_stage_ref, do_stage_ref, dk_ref, dv_ref, dq_ref
-    ) -> None:
-        sequence = pl.program_id(0)
-        _, length, prefix = _single_block_stage(seq_offsets_ref, sequence)
-        # Q and dO are zeroed outside the sequence too, so the rows of the
-        # neighbouring sequences, and the stale stage rows past the input's end,
-        # add nothing to dK and dV.
-        q_tile = _split_heads(_sequence_rows(q_stage_ref, prefix, length), num_heads)
-        k_tile = _split_heads(_sequence_rows(k_stage_ref, prefix, length), num_heads)
-        v_tile = _split_heads(v_stage_ref[...], num_heads)
-        do_tile = _split_heads(_sequence_rows(do_stage_ref, prefix, length), num_heads)
-        first_target = prefix + length - num_targets_ref[sequence]
-        dk_acc_ref[...] = jnp.zeros_like(dk_acc_ref)
-        dv_acc_ref[...] = jnp.zeros_like(dv_acc_ref)
-        for first, rows, keys in _query_strips(block, seq_rows):
-            q_strip = q_tile[:, first : first + rows, :]
-            do_strip = do_tile[:, first : first + rows, :]
-            k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
-            valid = _causal_stage_mask(first, rows, keys, first_target)
-            scores = jax.lax.dot(
-                q_strip,
-                k_keys,
-                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            if tanh_silu:
-                h = scores * (0.5 * alpha)
-                t = jnp.tanh(h)
-                weights = h + h * t
-
-                def _score_grad(dp: jax.Array, h=h, t=t) -> jax.Array:
-                    return dp * _tanh_silu_grad_x2(h, t)
-
-            else:
-                scaled_scores = scores * alpha
-                weights = jax.nn.silu(scaled_scores) * inv_n
-
-                def _score_grad(
-                    dp: jax.Array, scaled_scores=scaled_scores
-                ) -> jax.Array:
-                    return dp * _silu_grad(scaled_scores) * inv_n
-
-            weights = jnp.where(valid[None, :, :], weights, 0)
-            dv_acc_ref[:, :keys, :] += jax.lax.dot(
-                cast(Any, weights).astype(do_tile.dtype),
-                do_strip,
-                dimension_numbers=(((1,), (1,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            dp = jax.lax.dot(
-                do_strip,
-                v_keys,
-                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            ds = _score_grad(dp)
-            ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
-            dk_acc_ref[:, :keys, :] += jax.lax.dot(
-                ds,
-                q_strip,
-                dimension_numbers=(((1,), (1,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            dq = jax.lax.dot(
-                ds,
-                k_keys,
-                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            dq = dq * (0.5 * alpha * inv_n) if tanh_silu else alpha * dq
-            for head in range(num_heads):
-                dq_ref[first : first + rows, head * dim : (head + 1) * dim] = cast(
-                    Any, dq[head]
-                ).astype(dq_ref.dtype)
-
+    def _strip(tiles, first, rows, keys):
+        """One query strip of one sequence."""
+        q_tile, k_tile, v_tile, do_tile, first_target, dk_acc, dv_acc, grads = tiles
+        dq_ref = grads[2]
+        q_strip = q_tile[:, first : first + rows, :]
+        do_strip = do_tile[:, first : first + rows, :]
+        k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
+        valid = _causal_stage_mask(first, rows, keys, first_target)
+        scores = jax.lax.dot(
+            q_strip,
+            k_keys,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
         if tanh_silu:
-            dk = dk_acc_ref[...] * (0.5 * alpha * inv_n)
-            dv = dv_acc_ref[...] * inv_n
+            h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
         else:
-            dk = alpha * dk_acc_ref[...]
-            dv = dv_acc_ref[...]
-        for out_ref, grad in ((dk_ref, dk), (dv_ref, dv)):
-            for head in range(num_heads):
-                out_ref[:seq_rows, head * dim : (head + 1) * dim] = cast(
-                    Any, grad[head, :seq_rows]
-                ).astype(out_ref.dtype)
+            scaled_scores = scores * alpha
+            weights = jax.nn.silu(scaled_scores) * inv_n
+        weights = jnp.where(valid[None, :, :], weights, 0)
+        dv_acc[:, :keys, :] += jax.lax.dot(
+            cast(Any, weights).astype(do_tile.dtype),
+            do_strip,
+            dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        dp = jax.lax.dot(
+            do_strip,
+            v_keys,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        if tanh_silu:
+            ds = _tanh_silu_ds(dp, h, t)
+        else:
+            ds = dp * _silu_grad(scaled_scores) * inv_n
+        ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
+        dk_acc[:, :keys, :] += jax.lax.dot(
+            ds,
+            q_strip,
+            dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        dq = jax.lax.dot(
+            ds,
+            k_keys,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        dq = dq * (0.5 * alpha * inv_n) if tanh_silu else alpha * dq
+        for head in range(num_heads):
+            dq_ref[first : first + rows, head * dim : (head + 1) * dim] = cast(
+                Any, dq[head]
+            ).astype(dq_ref.dtype)
+
+    def _sequences(sequences) -> None:
+        tiles = []
+        for index, ((start, end, first_target), stages, grads) in enumerate(sequences):
+            q_stage_ref, k_stage_ref, v_stage_ref, do_stage_ref = stages
+            # Q and dO are zeroed outside the sequence too, so the rows of the
+            # neighbouring sequences, and the stale stage rows past its end,
+            # add nothing to dK and dV.
+            q_tile = _split_heads(_stage_rows(q_stage_ref, start, end), num_heads)
+            k_tile = _split_heads(_stage_rows(k_stage_ref, start, end), num_heads)
+            v_tile = _split_heads(v_stage_ref[...], num_heads)
+            do_tile = _split_heads(_stage_rows(do_stage_ref, start, end), num_heads)
+            dk_acc, dv_acc = dk_acc_ref.at[index], dv_acc_ref.at[index]
+            dk_acc[...] = jnp.zeros(dk_acc.shape, dk_acc.dtype)
+            dv_acc[...] = jnp.zeros(dv_acc.shape, dv_acc.dtype)
+            tiles.append(
+                (q_tile, k_tile, v_tile, do_tile, first_target, dk_acc, dv_acc, grads)
+            )
+        # Strip by strip (``_interleave`` was slower here); a sequence's strips
+        # add to its dK and dV in strip order.
+        for strip in _query_strips(block, seq_rows, single_block=True):
+            for sequence_tiles in tiles:
+                _strip(sequence_tiles, *strip)
+        for _, _, _, _, _, dk_acc, dv_acc, (dk_ref, dv_ref, _) in tiles:
+            if tanh_silu:
+                dk = dk_acc[...] * (0.5 * alpha * inv_n)
+                dv = dv_acc[...] * inv_n
+            else:
+                dk = alpha * dk_acc[...]
+                dv = dv_acc[...]
+            for out_ref, grad in ((dk_ref, dk), (dv_ref, dv)):
+                for head in range(num_heads):
+                    out_ref[:seq_rows, head * dim : (head + 1) * dim] = cast(
+                        Any, grad[head, :seq_rows]
+                    ).astype(out_ref.dtype)
 
     _single_block_pipeline(
-        _sequence,
-        seq_offsets_ref,
+        _sequences,
+        sched_ref,
         block,
         (q_hbm_ref, k_hbm_ref, v_hbm_ref, do_hbm_ref),
         (dk_hbm_ref, dv_hbm_ref, dq_hbm_ref),
         (dk_carry_ref, dv_carry_ref, dq_carry_ref),
+        per_step=per_step,
     )
 
 
@@ -2216,6 +3665,17 @@ def _native_jagged_hstu_attention_backward(
             pltpu.VMEM((num_heads, block_k, dv_dim), jnp.float32),
         )
         if single_block:
+            # Per sequence: double-buffered Q, K, V, dO stages and dK, dV, dQ
+            # tiles, and the f32 dK and dV accumulators.
+            per_step = _single_block_per_step(
+                backward=True,
+                sequence_bytes=(
+                    2 * (7 * block_k + 3 * _ALIGNMENT_ROWS) * q.dtype.itemsize
+                    + 2 * block_k * 4
+                )
+                * num_heads
+                * max(dqk, dv_dim),
+            )
             kernel = functools.partial(
                 _jagged_bwd_single_block_kernel,
                 alpha=alpha,
@@ -2223,27 +3683,101 @@ def _native_jagged_hstu_attention_backward(
                 seq_rows=_single_block_seq_rows(max_seq_len),
                 num_heads=num_heads,
                 tanh_silu=_tanh_silu_enabled(),
+                per_step=per_step,
+            )
+            # The pipeline's per-sequence scalars replace the offsets, aligned
+            # offsets and targets.
+            scalar_args = (
+                _single_block_schedule(seq_offsets, num_targets, per_step, block_k),
+                scalar_args[-1],
             )
             blocks = ()
-            scratch = (*carries, *dkv_acc)
+            scratch = (
+                *carries,
+                pltpu.VMEM((per_step, num_heads, block_k, dqk), jnp.float32),
+                pltpu.VMEM((per_step, num_heads, block_k, dv_dim), jnp.float32),
+            )
         else:
             seq_rows = _single_block_seq_rows(max_seq_len)
-            kernel = functools.partial(
-                _jagged_bwd_fused_kernel,
-                alpha=alpha,
-                block_k=block_k,
-                block_q=block_q,
-                num_heads=num_heads,
-                tanh_silu=_tanh_silu_enabled(),
-            )
-            blocks = _sequence_blocks(
-                scalar_args[0], block_k, num_sequences * pl.cdiv(seq_rows, block_k)
-            )
             # The sequence's dQ accumulator comes on top of the dK/dV tiles.
             dq_acc = pltpu.VMEM(
                 (num_heads, pl.cdiv(seq_rows, block_q) * block_q, dqk), jnp.float32
             )
-            scratch = (*dkv_acc, dq_acc, *carries)
+            # K's masked copy (``_jagged_bwd_fused_kernel``), or the flat
+            # kernel's saved K stage.
+            k_masked = pltpu.VMEM((block_k, num_heads * dqk), k.dtype)
+            num_blocks = pl.cdiv(seq_rows, block_k)
+            num_steps = num_sequences * num_blocks * (num_blocks + 1) // 2
+            if (
+                block_q == block_k
+                and num_blocks < 1 << _BWD_STEP_BITS
+                and num_steps * _STEP_TABLE_WORDS * 4 <= _STEP_TABLE_BYTES
+            ):
+                kernel = functools.partial(
+                    _jagged_bwd_fused_flat_kernel,
+                    alpha=alpha,
+                    block_k=block_k,
+                    block_q=block_q,
+                    num_heads=num_heads,
+                    tanh_silu=_tanh_silu_enabled(),
+                )
+                blocks = _bwd_steps(scalar_args[0], block_k, num_steps)
+                windows = _bwd_windows(
+                    scalar_args[0],
+                    blocks,
+                    rows=_tile_rows(rows),
+                    block_k=block_k,
+                    block_q=block_q,
+                )
+                kv_start, kv_rows, q_start, q_rows, out_rows = windows
+                flags = _pipeline_flags(
+                    ((kv_start, kv_rows), (q_start, q_rows)),
+                    (kv_start, out_rows),
+                    blocks[1],
+                    _BWD_INPUT_STAGES,
+                )
+                blocks = (*blocks, *windows, flags)
+                scratch = (
+                    *dkv_acc,
+                    dq_acc,
+                    *carries,
+                    k_masked,
+                    pltpu.VMEM((block_q, num_heads * dqk), q.dtype),
+                    pltpu.VMEM((block_q, num_heads * dv_dim), grad_out.dtype),
+                    # The pipeline's stages.
+                    pltpu.VMEM((_BWD_INPUT_STAGES, block_k, num_heads * dqk), k.dtype),
+                    pltpu.VMEM(
+                        (_BWD_INPUT_STAGES, block_k, num_heads * dv_dim), v.dtype
+                    ),
+                    pltpu.VMEM((_BWD_INPUT_STAGES, block_q, num_heads * dqk), q.dtype),
+                    pltpu.VMEM(
+                        (_BWD_INPUT_STAGES, block_q, num_heads * dv_dim), grad_out.dtype
+                    ),
+                    pltpu.VMEM(
+                        (2, block_k + _ALIGNMENT_ROWS, num_heads * dqk), k.dtype
+                    ),
+                    pltpu.VMEM(
+                        (2, block_k + _ALIGNMENT_ROWS, num_heads * dv_dim), v.dtype
+                    ),
+                    pltpu.VMEM(
+                        (2, block_k + _ALIGNMENT_ROWS, num_heads * dqk), q.dtype
+                    ),
+                    *(pltpu.SemaphoreType.DMA((_BWD_INPUT_STAGES,)),) * 4,
+                    *(pltpu.SemaphoreType.DMA((2,)),) * 3,
+                )
+            else:
+                kernel = functools.partial(
+                    _jagged_bwd_fused_kernel,
+                    alpha=alpha,
+                    block_k=block_k,
+                    block_q=block_q,
+                    num_heads=num_heads,
+                    tanh_silu=_tanh_silu_enabled(),
+                )
+                blocks = _sequence_blocks(
+                    scalar_args[0], block_k, num_sequences * num_blocks
+                )
+                scratch = (*dkv_acc, dq_acc, *carries, k_masked)
         dk, dv, dq = pl.pallas_call(
             kernel,
             out_shape=(
@@ -2252,7 +3786,7 @@ def _native_jagged_hstu_attention_backward(
                 jax.ShapeDtypeStruct((rows, num_heads * dqk), q.dtype),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4 + len(blocks),
+                num_scalar_prefetch=len(scalar_args) + len(blocks),
                 in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 4,
                 out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
                 grid=(1,),
