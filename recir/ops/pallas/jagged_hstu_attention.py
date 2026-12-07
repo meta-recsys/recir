@@ -1549,9 +1549,12 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 _sequence_rows(do_stage_ref, prefix - query_first, length), num_heads
             )
 
-            def _update(first: int, strip_rows: int, keys: int) -> None:
+            def _update(
+                first: int, strip_rows: int, keys: int, masked: bool = True
+            ) -> None:
                 """Accumulate query rows [first, first + strip_rows) of the
-                block against keys [0, keys) of the KV tile."""
+                block against keys [0, keys) of the KV tile; ``masked=False``
+                when every key is history before every query."""
                 q_rows = q_tile[:, first : first + strip_rows, :]
                 do_rows = do_tile[:, first : first + strip_rows, :]
                 k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
@@ -1578,10 +1581,15 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                     def _score_grad(dp: jax.Array) -> jax.Array:
                         return dp * _silu_grad(scaled_scores) * inv_n
 
-                valid = _causal_stage_mask(
-                    query_first + first, strip_rows, keys, first_target, key_first
+                valid = (
+                    _causal_stage_mask(
+                        query_first + first, strip_rows, keys, first_target, key_first
+                    )
+                    if masked
+                    else None
                 )
-                weights = jnp.where(valid[None, :, :], weights, 0)
+                if valid is not None:
+                    weights = jnp.where(valid[None, :, :], weights, 0)
                 dv_update = jax.lax.dot(
                     cast(Any, weights).astype(do_tile.dtype),
                     do_rows,
@@ -1595,7 +1603,9 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                     preferred_element_type=jnp.float32,
                 )
                 ds = _score_grad(dp)
-                ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
+                if valid is not None:
+                    ds = jnp.where(valid[None, :, :], ds, 0)
+                ds = cast(Any, ds).astype(q_tile.dtype)
                 dk_update = jax.lax.dot(
                     ds,
                     q_rows,
@@ -1617,15 +1627,21 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
                 dq_acc_ref[:, dq_rows, :] = dq_acc_ref[:, dq_rows, :] + dq_update
 
             if block_q == block_k:
-                # On the diagonal, a query sees only keys at or before it.
+                # On the diagonal, a query sees only keys at or before it. Below
+                # it, a key tile that ends before the first target is history
+                # every query sees.
                 diagonal = query_block == kv_block
+                history = key_first + block_k <= first_target
 
                 @pl.when(diagonal)
                 def _diagonal() -> None:
                     for first, strip_rows, keys in _query_strips(block_q):
                         _update(first, strip_rows, keys)
 
-                pl.when(~diagonal)(lambda: _update(0, block_q, block_k))
+                pl.when(~diagonal & history)(
+                    lambda: _update(0, block_q, block_k, masked=False)
+                )
+                pl.when(~diagonal & ~history)(lambda: _update(0, block_q, block_k))
             else:
                 _update(0, block_q, block_k)
 
