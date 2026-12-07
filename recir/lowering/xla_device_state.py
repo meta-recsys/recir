@@ -424,23 +424,54 @@ class XLADeviceStateManager(DeviceStateManager):
             flat_state, device_state, skip_fqns, log_summary=skip_fqns is None
         )
 
+    def _named_entries(self, fqn_substrings: Sequence[str]) -> Dict[int, Any]:
+        device_state = self.device_state
+        fqns = self.state_fqns
+        if device_state is None or fqns is None:
+            return {}
+        return {
+            i: device_state[i]
+            for i in range(min(len(device_state), len(fqns)))
+            if any(pat in fqns[i] for pat in fqn_substrings)
+        }
+
     def copy_named_state_to_host(
         self,
         flat_state: List[torch.Tensor],
         fqn_substrings: Sequence[str],
     ) -> None:
         """Copy back a named handful of entries, bypassing the bulk loop."""
-        device_state = self.device_state
-        fqns = self.state_fqns
-        if device_state is None or fqns is None:
-            return
+        self.copy_snapshot_to_host(flat_state, self._named_entries(fqn_substrings))
+
+    def snapshot_named_state(self, fqn_substrings: Sequence[str]) -> Dict[int, Any]:
+        """Copies of the named entries, still on device, for
+        ``copy_snapshot_to_host`` to bring back later.
+
+        Reading the entries themselves waits for the step that writes them, and
+        the next step may donate them; a copy queued now does neither.
+        """
+        import jax  # @manual
+        import jax.numpy as jnp  # @manual
+
+        snapshot: Dict[int, Any] = {}
+        for i, entry in self._named_entries(fqn_substrings).items():
+            if isinstance(entry, jax.Array):
+                snapshot[i] = jnp.copy(entry)
+            elif isinstance(entry, torch.Tensor):
+                snapshot[i] = entry.clone()
+            else:
+                snapshot[i] = entry
+        return snapshot
+
+    def copy_snapshot_to_host(
+        self, flat_state: List[torch.Tensor], snapshot: Dict[int, Any]
+    ) -> None:
+        """Write the entries of a ``snapshot_named_state`` into their host tensors."""
         with torch.no_grad():
-            for i, state_tensor in enumerate(flat_state):
-                if i >= len(device_state) or i >= len(fqns):
-                    break
-                if not any(pat in fqns[i] for pat in fqn_substrings):
+            for i, updated in snapshot.items():
+                if i >= len(flat_state):
                     continue
-                updated = device_state[i]
+                state_tensor = flat_state[i]
                 if isinstance(updated, torch.Tensor):
                     if updated.data_ptr() != state_tensor.data_ptr():
                         state_tensor.copy_(updated)
