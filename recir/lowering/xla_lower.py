@@ -194,6 +194,29 @@ def _find_shared_state_input(
     return shared_entry
 
 
+class _PassedAsIs:
+    """Per input of a compiled step: the sharding of the device array that last
+    went through conversion unchanged, so that an array of the same sharding
+    object passes again without its target sharding being rebuilt and compared."""
+
+    def __init__(self) -> None:
+        self._mesh: Any = None
+        self._shardings: dict[int, Any] = {}
+
+    def start_call(self, mesh: Any) -> None:
+        """Forget every sharding when the call's mesh differs from the last."""
+        if mesh != self._mesh:
+            self._shardings.clear()
+            self._mesh = mesh
+
+    def passes(self, index: int, arg: Any) -> bool:
+        return isinstance(arg, jax.Array) and self._shardings.get(index) is arg.sharding
+
+    def record(self, index: int, arg: Any, converted: Any) -> None:
+        if converted is arg and isinstance(arg, jax.Array):
+            self._shardings[index] = arg.sharding
+
+
 def _reuse_unchanged_state_input(
     cache: _StateInputCache,
     index: Any,
@@ -1502,6 +1525,7 @@ class _XLAModule(LazilyBuiltModule):
         )
 
         _hlo_captured: List[bool] = [False]
+        passed_as_is = _PassedAsIs()
 
         def run(*run_args: torch.Tensor) -> List[torch.Tensor]:
             # AOT prebuild mode: lower+compile against the closure-
@@ -1541,16 +1565,22 @@ class _XLAModule(LazilyBuiltModule):
                 tuple(runtime_mesh.devices.flat),
                 runtime_fsdp_host_shard_count,
             )
+            passed_as_is.start_call(runtime_cache_mesh)
 
             def _convert_run_arg(j: int, a: Any) -> Any:
+                index = (self._state_input_cache_namespace, j)
+                if passed_as_is.passes(j, a):
+                    # What `_reuse_unchanged_state_input` does with a device array.
+                    self._state_input_cache.pop(index, None)
+                    return a
                 cache_layout = (
                     runtime_cache_mesh,
                     is_fsdp_sharded[j],
                     per_input_fsdp_dim[j],
                 )
-                return _reuse_unchanged_state_input(
+                converted = _reuse_unchanged_state_input(
                     self._state_input_cache,
-                    (self._state_input_cache_namespace, j),
+                    index,
                     a,
                     is_batch[j],
                     is_frozen_parameter[j],
@@ -1568,6 +1598,8 @@ class _XLAModule(LazilyBuiltModule):
                     ),
                     cache_layout,
                 )
+                passed_as_is.record(j, a, converted)
+                return converted
 
             jax_args = tuple(_convert_run_arg(j, a) for j, a in enumerate(run_args))
             # First call materializes and stashes the compiled
