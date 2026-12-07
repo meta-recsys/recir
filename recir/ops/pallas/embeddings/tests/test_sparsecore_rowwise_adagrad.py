@@ -3,8 +3,9 @@
 # This source code is licensed under the BSD-3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The SparseCore row-wise Adagrad kernel's FP16 stochastic writeback, on CPU: the
-rounding and the random bits it draws (the kernel itself needs a SparseCore)."""
+"""The SparseCore row-wise Adagrad kernel's FP16 stochastic writeback and the runs
+of equal rows it updates, on CPU: the rounding, the random bits it draws and the
+run layout (the kernel itself needs a SparseCore)."""
 
 import unittest
 
@@ -13,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from recir.ops.pallas.embeddings.sparsecore_rowwise_adagrad import (
     _hash32,
+    _row_runs,
     _stochastic_round_fp16,
     fp16_rounding_key,
 )
@@ -95,3 +97,29 @@ class Fp16RoundingKeyTest(unittest.TestCase):
         }
 
         self.assertEqual(64 * 4 * 16, len(keys))
+
+
+class RowRunsTest(unittest.TestCase):
+    def test_runs_of_equal_rows(self) -> None:
+        rng = np.random.default_rng(0)
+        for rows in (
+            rng.integers(-1, 6, 64),
+            np.full(16, -1),
+            np.arange(16)[::-1],
+            np.zeros(16),
+        ):
+            rows = rows.astype(np.int32)
+            unique_rows, positions, slots, run_offsets = (
+                np.asarray(a) for a in _row_runs(jnp.asarray(rows))
+            )
+            valid = np.sort(rows[rows >= 0])
+            runs, counts = np.unique(valid, return_counts=True)
+            bounds = np.concatenate(([0], np.cumsum(counts)))
+            np.testing.assert_array_equal(unique_rows[: len(runs)], runs)
+            np.testing.assert_array_equal(unique_rows[len(runs) :], -1)
+            np.testing.assert_array_equal(run_offsets[: len(bounds)], bounds)
+            np.testing.assert_array_equal(run_offsets[len(bounds) :], len(valid))
+            np.testing.assert_array_equal(rows[positions[: len(valid)]], valid)
+            np.testing.assert_array_equal(
+                slots[: len(valid)], np.repeat(np.arange(len(runs)), counts) % 16
+            )
