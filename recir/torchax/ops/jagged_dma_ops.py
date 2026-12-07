@@ -265,8 +265,20 @@ def _copy_jagged_output_tiles(  # noqa: C901
     interpret: bool = False,
 ) -> Any:
     dtype = jnp.uint16 if left.dtype == jnp.bfloat16 else jnp.uint32
-    left_bits = jax.lax.bitcast_convert_type(left, dtype)
-    right_bits = jax.lax.bitcast_convert_type(right, dtype)
+    # On TPU, 16- and 32-bit values are read as they are and reinterpreted in
+    # the kernel: an XLA bitcast of bf16 to uint16 is a copy of its own. The
+    # interpreter's float copies would canonicalize NaN payloads.
+    typed_input = not interpret and left.dtype in (
+        jnp.bfloat16,
+        jnp.float32,
+        jnp.int32,
+        jnp.uint32,
+    )
+    if typed_input:
+        left_bits, right_bits = left, right
+    else:
+        left_bits = jax.lax.bitcast_convert_type(left, dtype)
+        right_bits = jax.lax.bitcast_convert_type(right, dtype)
     width = prod(left_bits.shape[1:])
     padded_width = (width + 127) // 128 * 128
     columns = padded_width if padded_width <= 1024 else 128
@@ -388,19 +400,27 @@ def _copy_jagged_output_tiles(  # noqa: C901
             _, destination_start, length = segment(group, side)
             destination = tile_start + block * 512
             rotation = jnp.where(shift == 0, 0, 520 - shift)
-            raw = pltpu.roll(tiles[slot].astype(jnp.uint32), rotation, axis=0)[:512]
-            position = destination + jax.lax.broadcasted_iota(
-                jnp.int32, (512, columns), 0
-            )
-            valid = (
-                (position >= destination_start)
-                & (position < destination_start + length)
-                & (position < tile_end)
-            )
+            block_bits = tiles[slot]
+            if typed_input:
+                block_bits = jax.lax.bitcast_convert_type(block_bits, dtype)
+            raw = pltpu.roll(block_bits.astype(jnp.uint32), rotation, axis=0)[:512]
+            end = jnp.minimum(destination_start + length, tile_end)
             window = out.at[pl.ds(block * 512, 512), pl.ds(0, columns)]
-            window[...] = jnp.where(valid, raw, window[...].astype(jnp.uint32)).astype(
-                dtype
-            )
+            covered = (destination_start <= destination) & (destination + 512 <= end)
+
+            @pl.when(covered)
+            def _whole() -> None:
+                window[...] = raw.astype(dtype)
+
+            @pl.when(jnp.logical_not(covered))
+            def _part() -> None:
+                position = destination + jax.lax.broadcasted_iota(
+                    jnp.int32, (512, 1), 0
+                )
+                valid = (position >= destination_start) & (position < end)
+                window[...] = jnp.where(
+                    valid, raw, window[...].astype(jnp.uint32)
+                ).astype(dtype)
 
         def searching(bounds: tuple[Any, Any]) -> Any:
             return bounds[0] < bounds[1]
@@ -487,7 +507,7 @@ def _copy_jagged_output_tiles(  # noqa: C901
                 memory_space=pltpu.VMEM,
             ),
             scratch_shapes=[
-                pltpu.VMEM((_COPY_SLOTS, 520, columns), dtype),
+                pltpu.VMEM((_COPY_SLOTS, 520, columns), left_bits.dtype),
                 pltpu.SemaphoreType.DMA((_COPY_SLOTS,)),
                 pltpu.SMEM((_COPY_SLOTS, 3), jnp.int32),
             ],
