@@ -1208,11 +1208,16 @@ def _local_supervision_gather(
         -1,
         0,
     )
-    source = jnp.clip(row_start + columns, 0, values.shape[0] - 1)
     valid = (
         (global_rows >= owner * batch_size)
         & (global_rows < (owner + 1) * batch_size)
         & (columns < row_length)
+    )
+    # The entries of other devices' rows read distinct rows: clipped, they would
+    # all read the same few rows, which serializes the gather on the SparseCore.
+    spread = jnp.arange(indices.shape[0], dtype=jnp.int32) % values.shape[0]
+    source = jnp.where(
+        valid, jnp.clip(row_start + columns, 0, values.shape[0] - 1), spread
     )
     return jnp.where(
         valid[:, None] if two_words else valid, values[source], jnp.uint32(0)
