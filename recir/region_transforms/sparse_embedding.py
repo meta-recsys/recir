@@ -24,7 +24,11 @@ import torch.distributed._functional_collectives as funcol
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_wise_local_rows,
+)
 from recir.region_transforms.base import RegionTransform
 from recir.region_transforms.sparse_collectives import (
     declare_split_invariants,
@@ -635,6 +639,15 @@ class SparseEmbeddingTransform(RegionTransform):
             if mod is not None
             else {}
         )
+        for fqn, rows in self._global_rows.items():
+            if (
+                embedding_plan is None or embedding_plan.is_row_wise(fqn)
+            ) and row_wise_local_rows(rows, self.world_size, self.world_size - 1) == 0:
+                raise NotImplementedError(
+                    "Native sparse lowering, which also lowers every forward-only "
+                    "graph, does not support an empty row-wise shard: "
+                    f"{fqn!r} has {rows} rows on {self.world_size} ranks."
+                )
 
     def finalize_compiled_graph(
         self,

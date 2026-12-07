@@ -31,7 +31,11 @@ import torch.library
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from recir.distributed.batch_dim_utils import BatchDimAnalyzer
-from recir.distributed.sharding_plan import EmbeddingShardingPlan
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_block,
+)
 
 # v1's ``_rewrite_row_wise_embeddings`` (used by ``partition_data_parallel``
 # in the bundle_runtime path) reuses the row-wise embedding decomposition
@@ -1412,24 +1416,37 @@ def _shard_parameter_aliases(
     )
 
 
-def _place_table_wise_parameter_aliases(
+def _place_row_block_parameter_aliases(
     model: nn.Module,
     params_buffers: Dict[str, torch.Tensor],
     aliases: Sequence[str],
     full_tensor: torch.Tensor,
     *,
-    owner_rank: int,
-    rank: int,
+    block: Tuple[int, int],
     location: str = "HBM",
 ) -> nn.Parameter:
-    owns_table = rank == owner_rank
-    if owns_table:
-        local_tensor = full_tensor.detach()
-    else:
-        local_tensor = full_tensor.new_empty((0, *full_tensor.shape[1:]))
+    """Keep the rows ``block`` (first row, row count) of a table; an empty block
+    keeps an empty placeholder.
+
+    A block of part of the table is a copy, and a placeholder a new tensor, so
+    the full table can be freed. The copy of a UVM table's block on CUDA is in
+    managed memory, as a block materialized from `meta` is.
+    """
+    first_row, rows = block
+    local_tensor = full_tensor.detach()
+    if rows == 0:
+        local_tensor = local_tensor.new_empty((0, *full_tensor.shape[1:]))
+    elif rows < full_tensor.shape[0]:
+        rows_view = local_tensor[first_row : first_row + rows]
+        if location in ("UVM", "UVM_CACHING") and rows_view.device.type == "cuda":
+            local_tensor = materialize_embedding_weight(
+                rows_view.shape, rows_view.dtype, rows_view.device, location=location
+            ).copy_(rows_view)
+        else:
+            local_tensor = rows_view.clone()
     if local_tensor.device.type == "meta":
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        if owns_table:
+        if rows > 0:
             local_tensor = _materialize_meta_shard(
                 local_tensor,
                 full_tensor,
@@ -1897,24 +1914,35 @@ def _migrate_opt_after_param_swap(
         _replace_optimizer_parameters(opt, id_to_new)
 
 
-def _migrate_table_wise_opt_after_param_swaps(
+def _migrate_row_block_opt_after_param_swaps(
     opts: Sequence[torch.optim.Optimizer],
-    old_to_new: Sequence[Tuple[torch.Tensor, torch.Tensor, bool]],
+    old_to_new: Sequence[Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[int, int]]]],
 ) -> None:
+    """Slice row-shaped optimizer state to the ``(first row, row count)`` block
+    each new parameter keeps; drop the state of ranks outside the placement
+    (block ``None``).
+
+    State is row-shaped when it is shaped like its parameter, as momentum is,
+    or holds one value per row, ``(rows,)`` or ``(rows, 1)``, as row-wise
+    Adagrad's sum does. Other state stays whole."""
     for opt in opts:
         replacements: Dict[int, torch.Tensor] = {}
-        for old_param, new_param, owns_table in old_to_new:
+        for old_param, new_param, block in old_to_new:
             state = opt.state.pop(old_param, None)
-            if owns_table and state is not None:
+            if block is not None and state is not None:
                 if isinstance(state, dict):
+                    first_row, rows = block
+                    table_rows = old_param.shape[0]
+                    row_shapes = (old_param.shape, (table_rows,), (table_rows, 1))
                     for key, value in state.items():
-                        if (
-                            isinstance(value, torch.Tensor)
-                            and value.device.type == "meta"
-                        ):
-                            state[key] = torch.zeros_like(
-                                value, device=new_param.device
-                            )
+                        if not isinstance(value, torch.Tensor):
+                            continue
+                        if value.shape in row_shapes and rows < table_rows:
+                            # A copy, so the full state can be freed.
+                            value = value[first_row : first_row + rows].clone()
+                        if value.device.type == "meta":
+                            value = torch.zeros_like(value, device=new_param.device)
+                        state[key] = value
                 opt.state[new_param] = state
             replacements[id(old_param)] = new_param
         _replace_optimizer_parameters(opt, replacements)
@@ -1923,7 +1951,10 @@ def _migrate_table_wise_opt_after_param_swaps(
 def _embedding_group_placement(
     aliases: Sequence[str],
     embedding_plan: EmbeddingShardingPlan,
-) -> Tuple[str, int | None] | None:
+) -> Tuple[str, str | None] | None:
+    """The storage location of one shared parameter, and the alias whose
+    ``row_ranks`` place its row blocks (None for row-wise, which DTensor
+    shards)."""
     planned_aliases = [
         alias for alias in aliases if embedding_plan.is_embedding_param(alias)
     ]
@@ -1949,27 +1980,22 @@ def _embedding_group_placement(
             f"fqns={aliases!r}, locations={sorted(resolved_locations)!r}"
         )
     location = next(iter(resolved_locations))
-    if not embedding_plan.is_table_wise(planned_aliases[0]):
+    if embedding_plan.is_row_wise(planned_aliases[0]):
         return location, None
-    owner_ranks = {embedding_plan.table_wise_owner(alias) for alias in planned_aliases}
-    if len(owner_ranks) != 1:
-        raise RuntimeError(
-            "Shared table-wise parameter aliases must have one owner rank: "
-            f"aliases={aliases!r}, owners={sorted(owner_ranks)!r}."
+    owners = {
+        (
+            embedding_plan.table_wise_rank_map.get(alias),
+            embedding_plan.table_row_wise_group_map.get(alias),
         )
-    return location, next(iter(owner_ranks))
-
-
-def _validate_table_wise_owners(
-    embedding_plan: EmbeddingShardingPlan,
-    world_size: int,
-) -> None:
-    for fqn, owner_rank in embedding_plan.table_wise_rank_map.items():
-        if owner_rank >= world_size:
-            raise ValueError(
-                f"Table-wise owner rank {owner_rank} for {fqn!r} is outside "
-                f"world size {world_size}."
-            )
+        for alias in planned_aliases
+    }
+    if len(owners) != 1:
+        raise RuntimeError(
+            "Shared table-wise and table-row-wise parameter aliases must have "
+            f"one owner rank or node: aliases={aliases!r}, "
+            f"owners={sorted(owners, key=str)!r}."
+        )
+    return location, planned_aliases[0]
 
 
 def _validate_embedding_plan(
@@ -1977,7 +2003,7 @@ def _validate_embedding_plan(
     params_buffers: Dict[str, torch.Tensor],
     mesh: DeviceMesh,
     embedding_plan: EmbeddingShardingPlan,
-) -> Tuple[int | None, Dict[int, Tuple[str, int | None]]]:
+) -> Tuple[int | None, Dict[int, Tuple[str, range | None]]]:
     embedding_fqns = embedding_plan.param_fqns
     model_parameter_fqns = {
         fqn for fqn, _ in model.named_parameters(remove_duplicate=False)
@@ -1994,20 +2020,32 @@ def _validate_embedding_plan(
             "Embedding plan contains parameters absent from the state snapshot: "
             f"{sorted(missing_fqns)!r}."
         )
-    group_placements: Dict[int, Tuple[str, int | None]] = {}
+    placements: Dict[int, Tuple[str, str | None]] = {}
     for parameter, aliases in _group_shared_parameters(params_buffers):
         placement = _embedding_group_placement(aliases, embedding_plan)
         if placement is not None:
-            group_placements[id(parameter)] = placement
+            placements[id(parameter)] = placement
 
     rank: int | None = None
-    if embedding_plan.table_wise_rank_map:
+    if any(
+        sharding_type != EmbeddingShardingType.ROW_WISE
+        for sharding_type in embedding_plan.sharding_map.values()
+    ):
         if mesh.ndim != 1:
             raise ValueError(
-                "Table-wise embedding sharding requires a one-dimensional device mesh; "
-                f"got shape {mesh.shape}."
+                "Table-wise and table-row-wise embedding sharding require a "
+                f"one-dimensional device mesh; got shape {mesh.shape}."
             )
-        _validate_table_wise_owners(embedding_plan, mesh.size(0))
+    group_placements: Dict[int, Tuple[str, range | None]] = {
+        parameter_id: (
+            location,
+            None
+            if placed_alias is None
+            else embedding_plan.row_ranks(placed_alias, mesh.size(0)),
+        )
+        for parameter_id, (location, placed_alias) in placements.items()
+    }
+    if any(ranks is not None for _, ranks in group_placements.values()):
         rank_coordinate = mesh.get_coordinate()
         if rank_coordinate is None:
             raise RuntimeError("Current rank is not part of the embedding device mesh.")
@@ -2029,8 +2067,9 @@ def shard_params_by_plan(
 
     Each parameter is sharded exactly once based on its role:
       - Row-wise embedding params: ``Shard(0)`` on the vocabulary dimension.
-      - Table-wise embedding params: the owner rank keeps the complete table;
-        non-owner ranks keep an empty local placeholder.
+      - Table-wise and table-row-wise embedding params: each rank of the
+        table's ``row_ranks`` keeps its ``row_block``, the owner's complete
+        table for table-wise; other ranks keep an empty local placeholder.
       - Dense params: ``Shard(0)`` in ``FULLY_SHARD`` mode when selected by
         ``dense_shard_param_fqns``; otherwise they remain replicated.
 
@@ -2054,7 +2093,9 @@ def shard_params_by_plan(
     sharded_keys: Set[str] = set()
     shard_spec = DTensorSpec(mesh=mesh, placements=(Shard(0),))
     old_to_new: List[Tuple[torch.Tensor, torch.Tensor, DTensorSpec]] = []
-    table_wise_old_to_new: List[Tuple[torch.Tensor, torch.Tensor, bool]] = []
+    row_block_old_to_new: List[
+        Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[int, int]]]
+    ] = []
 
     def should_shard(key: str, _tensor: torch.Tensor) -> bool:
         return key in embedding_fqns or (
@@ -2065,23 +2106,23 @@ def shard_params_by_plan(
     for old_param, aliases in _group_shared_parameters(params_buffers):
         if not _select_shared_parameter_group(old_param, aliases, should_shard):
             continue
-        location, owner_rank = group_placements.get(id(old_param), ("HBM", None))
+        location, ranks = group_placements.get(id(old_param), ("HBM", None))
         sharded_keys.update(aliases)
-        if owner_rank is not None:
-            if rank is None:
-                raise RuntimeError(
-                    "Table-wise placement requires the current mesh rank."
-                )
-            new_param = _place_table_wise_parameter_aliases(
+        if ranks is not None:
+            # `_validate_embedding_plan` sets the rank when a table has ranks.
+            assert rank is not None
+            block = row_block(old_param.shape[0], ranks, rank)
+            new_param = _place_row_block_parameter_aliases(
                 model,
                 params_buffers,
                 aliases,
                 old_param,
-                owner_rank=owner_rank,
-                rank=rank,
+                block=block,
                 location=location,
             )
-            table_wise_old_to_new.append((old_param, new_param, rank == owner_rank))
+            row_block_old_to_new.append(
+                (old_param, new_param, block if rank in ranks else None)
+            )
             continue
         new_param = _shard_parameter_aliases(
             model,
@@ -2093,7 +2134,7 @@ def shard_params_by_plan(
             location=location,
         )
         old_to_new.append((old_param, new_param, shard_spec))
-    _migrate_table_wise_opt_after_param_swaps(opts, table_wise_old_to_new)
+    _migrate_row_block_opt_after_param_swaps(opts, row_block_old_to_new)
     _migrate_opt_after_param_swap(opts, old_to_new)
 
     # DDP synchronizes replicated parameters and buffers from rank 0 during construction

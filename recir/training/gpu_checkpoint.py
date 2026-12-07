@@ -13,7 +13,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 import torch
 from recir.distributed.data_parallel import materialize_embedding_weight
-from recir.distributed.sharding_plan import EmbeddingShardingPlan
+from recir.distributed.sharding_plan import EmbeddingShardingPlan, row_block
 from recir.training.optim import WarmupController
 from recir.training.setup import RecOptimizerConfig
 from torch.distributed._shard.sharded_tensor import (
@@ -50,16 +50,10 @@ class RecirCheckpointAdapter:
             raise ValueError(f"world_size must be positive, got {world_size}")
         if not 0 <= rank < world_size:
             raise ValueError(f"rank {rank} is outside world size {world_size}")
-        invalid_owners = {
-            fqn: owner_rank
-            for fqn, owner_rank in embedding_plan.table_wise_rank_map.items()
-            if not 0 <= owner_rank < world_size
+        self._row_ranks: Dict[str, range] = {
+            fqn: embedding_plan.row_ranks(fqn, world_size)
+            for fqn in embedding_plan.param_fqns
         }
-        if invalid_owners:
-            raise ValueError(
-                "Table-wise checkpoint owners must be inside the world: "
-                f"{invalid_owners}"
-            )
         self._model = model
         self._embedding_plan = embedding_plan
         self._parameter_metadata: Dict[str, _ParameterMetadata] = {
@@ -70,7 +64,6 @@ class RecirCheckpointAdapter:
             for fqn in sorted(embedding_plan.param_fqns)
         }
         self._device = device
-        self._world_size = world_size
         self._rank = rank
         self._optimizer_config = optimizer_config
         self._dense_opt: Optional[torch.optim.Optimizer] = None
@@ -99,18 +92,6 @@ class RecirCheckpointAdapter:
 
         module.register_state_dict_post_hook(state_dict_hook)
         module.register_load_state_dict_pre_hook(load_state_dict_hook)
-
-    @staticmethod
-    def local_shard_shape_and_offset(
-        global_shape: Tuple[int, ...], world_size: int, rank: int
-    ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-        rows = global_shape[0]
-        chunk_rows = (rows + world_size - 1) // world_size
-        row_offset = min(chunk_rows * rank, rows)
-        local_rows = min(chunk_rows, rows - row_offset)
-        local_shape = (local_rows, *global_shape[1:])
-        offsets = (row_offset, *(0 for _ in global_shape[1:]))
-        return local_shape, offsets
 
     def _parameter(self, fqn: str) -> torch.nn.Parameter:
         value: Any = self._model
@@ -168,13 +149,20 @@ class RecirCheckpointAdapter:
         fqn: str,
         global_shape: Tuple[int, ...],
     ) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]]:
-        if self._embedding_plan.is_table_wise(fqn):
-            if self._rank != self._embedding_plan.table_wise_owner(fqn):
-                return None
-            return global_shape, tuple(0 for _ in global_shape)
-        return self.local_shard_shape_and_offset(
-            global_shape, self._world_size, self._rank
-        )
+        """This rank's shard of ``fqn``, or None when it holds no shard.
+
+        Like TorchRec's, every rank of the table's placement holds a shard,
+        empty for trailing ranks of a short table.
+        """
+        ranks = self._row_ranks[fqn]
+        if self._rank not in ranks:
+            return None
+        first_row, rows = row_block(global_shape[0], ranks, self._rank)
+        return (rows, *global_shape[1:]), (first_row, *(0 for _ in global_shape[1:]))
+
+    def _holds_rows(self, fqn: str) -> bool:
+        rows = self._parameter_metadata[fqn].global_shape[0]
+        return row_block(rows, self._row_ranks[fqn], self._rank)[1] > 0
 
     def _local_shard_tensor(
         self,
@@ -389,11 +377,7 @@ class RecirCheckpointAdapter:
                 local_sum = self._sharded_checkpoint_tensor(fqn, loaded)
                 target_state = sparse_opt.state.get(parameter)
                 if target_state is None:
-                    if (
-                        self._embedding_plan.is_table_wise(fqn)
-                        and self._rank != self._embedding_plan.table_wise_owner(fqn)
-                        and local_sum.numel() == 0
-                    ):
+                    if not self._holds_rows(fqn) and local_sum.numel() == 0:
                         continue
                     raise RuntimeError(
                         f"Sparse optimizer state for {fqn} is not initialized"
@@ -490,9 +474,7 @@ class RecirCheckpointAdapter:
                     else None
                 )
                 if not isinstance(sum_state, torch.Tensor):
-                    if self._embedding_plan.is_table_wise(
-                        fqn
-                    ) and self._rank != self._embedding_plan.table_wise_owner(fqn):
+                    if not self._holds_rows(fqn):
                         local = torch.empty(
                             0, dtype=torch.float32, device=parameter.device
                         )
