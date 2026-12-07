@@ -28,6 +28,8 @@ from recir.torchax.ops.jagged_ops import (
     _segment_id_by_cumsum,
 )
 from recir.torchax.ops.onehot_segment_sum import (
+    onehot_gather,
+    onehot_gather_enabled,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
 )
@@ -1174,6 +1176,16 @@ def _recir_packed_position_add_backward(
     )
 
 
+def _take_pairs(pairs: Any, rows: Any, bound: int) -> Any:
+    """``pairs[rows]`` for an int32 [batch, 2] table with entries in ``[0, bound]``.
+    With RECIR_ONEHOT_GATHER=1 and at most 512 rows, an exact one-hot matmul: the
+    TensorCore gather writes each two-word row padded to 128 lanes."""
+    if bound < 2**24 and onehot_gather_enabled(pairs.shape[0]):
+        flat = onehot_gather(pairs.astype(jnp.float32), rows.reshape(-1))
+        return flat.astype(jnp.int32).reshape(*rows.shape, 2)
+    return pairs[rows]
+
+
 def _local_supervision_gather(
     values: Any, lengths: Any, indices: Any, max_len: int, owner: Any, batch_size: int
 ) -> Any:
@@ -1188,7 +1200,13 @@ def _local_supervision_gather(
     starts = jnp.cumsum(lengths) - lengths
     # One gather of (start, length) pairs instead of two scalar gathers.
     row_start, row_length = jnp.moveaxis(
-        jnp.stack((starts, lengths), axis=-1)[rows], -1, 0
+        _take_pairs(
+            jnp.stack((starts, lengths), axis=-1),
+            rows,
+            max(values.shape[0], max_len),
+        ),
+        -1,
+        0,
     )
     source = jnp.clip(row_start + columns, 0, values.shape[0] - 1)
     valid = (
