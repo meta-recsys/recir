@@ -85,6 +85,20 @@ class NonFiniteTermsTest(unittest.TestCase):
         self.assertTrue(bool(np.isinf(got[1]).all()))
         self.assertEqual(int(np.isnan(got).any(axis=1).sum()), 127)
 
+    def test_non_finite_rows_in_both_decomposition_paths(self):
+        ids = jnp.array([0, 1, 2, 3], jnp.int32)
+        for finite_value in (1.0, 1.1):
+            for bits in (0x7F800000, 0xFF800000, 0x7F800001):
+                with self.subTest(finite_value=finite_value, bits=bits):
+                    bad = jax.lax.bitcast_convert_type(jnp.uint32(bits), jnp.float32)
+                    values = jnp.full((4, 8), finite_value, jnp.float32).at[1].set(bad)
+
+                    got = _run(values, ids, 128)
+
+                    expected = np.full((128, 8), np.nan, np.float32)
+                    expected[1] = np.asarray(bad)
+                    np.testing.assert_array_equal(got, expected)
+
 
 class NegativeIdTest(unittest.TestCase):
     def test_negative_ids_count_from_the_end(self):
