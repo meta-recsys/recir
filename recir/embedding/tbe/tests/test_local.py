@@ -6,10 +6,13 @@
 # pyre-strict
 
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 import torch
 from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable
+
+_INIT = partial(torch.nn.init.uniform_, a=-1.0, b=1.0)
 
 
 class LocalTBEGroupTest(unittest.TestCase):
@@ -261,3 +264,55 @@ class LocalTBEGroupTest(unittest.TestCase):
             dynamic_before[1][2] - dynamic_after[1][2],
             2 * (constant_before[1][2] - constant_after[1][2]),
         )
+
+
+def _remap_unused(
+    ids: torch.Tensor, identities: torch.Tensor, metadata: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raise AssertionError("The group's op traces without remapping.")
+
+
+def _mpzch_table(name: str, rows: int) -> LocalTBETable:
+    return LocalTBETable(name, rows, 4, init_fn=_INIT, remap=_remap_unused, buckets=2)
+
+
+def _mpzch_group(
+    tables: tuple[LocalTBETable, ...], feature_table_map: tuple[int, ...] = (0, 1)
+) -> LocalTBEGroup:
+    with patch(
+        "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
+    ):
+        return LocalTBEGroup(
+            tables=tables,
+            feature_table_map=feature_table_map,
+            device=torch.device("cpu"),
+            weight_dtype=torch.float32,
+            learning_rate=0.1,
+            eps=1.0e-8,
+            stochastic_rounding=False,
+            pooling_mode="sum",
+        )
+
+
+class MPZCHGroupTest(unittest.TestCase):
+    def test_mpzch_groups_need_one_mpzch_table_per_feature(self) -> None:
+        plain = LocalTBETable("plain", 8, 4)
+        for name, tables, feature_table_map in (
+            ("holds only MPZCH tables", (_mpzch_table("t0", 8), plain), (0, 1)),
+            (
+                "and a bucket count",
+                (
+                    _mpzch_table("t0", 8),
+                    LocalTBETable("t1", 8, 4, init_fn=_INIT, remap=_remap_unused),
+                ),
+                (0, 1),
+            ),
+            (
+                "one feature per table",
+                (_mpzch_table("t0", 8), _mpzch_table("t1", 8)),
+                (1, 0),
+            ),
+        ):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, name):
+                    _mpzch_group(tables, feature_table_map)

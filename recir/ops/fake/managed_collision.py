@@ -1,0 +1,320 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-3-Clause license found in the
+# LICENSE file in the root directory of this source tree.
+
+# pyre-strict
+
+"""Run TorchRec's MPZCH remap behind a custom op in RecIR traces.
+
+``HashZchManagedCollisionModule.remap`` maps raw IDs to table rows and updates
+the module's identity and TTL state in place. Traced as is, it would bake the
+trace's wall-clock hour into the graph and collect evictions in a Python list,
+and its kernels' meta functions alias their input instead of declaring the
+mutation. ``recir::mpzch_remap`` declares the mutation; its real kernel runs the
+module's own ``remap`` and ``evict`` on the state it is given, so the TTL clock,
+opt-in random numbers and reserved slots follow TorchRec at run time.
+
+``patch_mc_ebc_for_tracing`` makes MC-EBCs traceable as ``recir.ops.fake.kjt``
+makes EBCs traceable: it remaps every MPZCH table's IDs with the op, then looks
+them up as the EBC does. The TBE transform replaces those remaps with its
+groups' own, which run ``remap_rows`` on the modules that
+``localize_mpzch_table`` rebuilds for each rank's rows.
+"""
+
+from __future__ import annotations
+
+import itertools
+import weakref
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import partial
+from typing import cast
+
+import torch
+import torch.nn as nn
+from recir.ops.fake.kjt import (
+    _patch_collection_for_tracing,
+    _pool_bags,
+    _register_kjt_split_op,
+    _split_bags,
+)
+from torch.fx.experimental.proxy_tensor import _AttrProxy
+from torch.nn.utils import stateless
+from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.modules.hash_mc_evictions import HashZchEvictionPolicyName
+from torchrec.modules.hash_mc_modules import HashZchManagedCollisionModule
+from torchrec.modules.mc_embedding_modules import ManagedCollisionEmbeddingBagCollection
+from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor, KeyedTensor
+
+# The op finds its module by ID: a custom op takes tensors and scalars only.
+# Traced graphs carry the IDs, so an ID must match across processes for
+# Inductor's caches to serve a compile and must never pass to another module.
+# IDs therefore number modules in the order of their first remap, not at random
+# or by `id()`. A deep copy is another module, so it gets its own ID.
+_MODULES: weakref.WeakValueDictionary[str, HashZchManagedCollisionModule] = (
+    weakref.WeakValueDictionary()
+)
+_OP_IDS: weakref.WeakKeyDictionary[HashZchManagedCollisionModule, str] = (
+    weakref.WeakKeyDictionary()
+)
+_NEXT_OP_ID = itertools.count()
+
+
+def remap_rows(
+    module: HashZchManagedCollisionModule,
+    table: str,
+    values: torch.Tensor,
+    identities: torch.Tensor,
+    metadata: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Remap ``values``, IDs of ``table``, through ``module`` on the given
+    identity and TTL state, updating it in place, as TorchRec's training mode
+    does whatever mode the module is in.
+
+    Returns the rows of the module's local shard for ``values``, and the rows
+    whose IDs the remap evicted, each once. Both are local to the shard: in
+    ``[0, zch_size)``.
+    """
+    state = {
+        HashZchManagedCollisionModule.IDENTITY_BUFFER: identities,
+        HashZchManagedCollisionModule.METADATA_BUFFER: metadata,
+    }
+    # One bag: the remap reads only the IDs, and its lengths pass through.
+    lengths = torch.full((1,), values.shape[0], device=values.device)
+    was_training = module.training
+    module.training = True
+    try:
+        with stateless._reparametrize_module(module, state):
+            remapped = module.remap({table: JaggedTensor(values, lengths=lengths)})
+            evicted = module.evict()
+    finally:
+        module.training = was_training
+    # `remap` and `evict` return global rows: local slot plus the global row of
+    # the rank's first bucket.
+    offset = module._output_global_offset_tensor
+    start = 0 if offset is None else offset
+    rows = remapped[table].values() - start
+    if evicted is None:
+        return rows, torch.empty(0, dtype=torch.int64, device=values.device)
+    return rows, evicted - start
+
+
+@torch.library.custom_op("recir::mpzch_remap", mutates_args=("identities", "metadata"))
+def _mpzch_remap(
+    op_id: str,
+    table: str,
+    values: torch.Tensor,
+    identities: torch.Tensor,
+    metadata: torch.Tensor,
+) -> torch.Tensor:
+    # FBGEMM routes an ID to the owner of its unsigned bucket, and the module
+    # probes the rows of its signed one: for a negative ID, rows of another
+    # rank.
+    torch._assert_async((values >= 0).all(), "MPZCH IDs must be non-negative.")
+    rows, _ = remap_rows(_MODULES[op_id], table, values, identities, metadata)
+    return rows
+
+
+@_mpzch_remap.register_fake
+def _(
+    op_id: str,
+    table: str,
+    values: torch.Tensor,
+    identities: torch.Tensor,
+    metadata: torch.Tensor,
+) -> torch.Tensor:
+    return values.new_empty(values.shape, dtype=torch.int64)
+
+
+def mpzch_remap(
+    module: HashZchManagedCollisionModule,
+    table: str,
+    values: torch.Tensor,
+) -> torch.Tensor:
+    """Remap one feature's IDs through ``module``, which manages ``table``,
+    to rows of its local shard, as ``remap_rows`` does."""
+    # make_fx's module-stack tracer passes short-lived proxies of submodules
+    # when the traced root shares a module.
+    if isinstance(module, _AttrProxy):
+        # pyrefly: ignore[missing-attribute]: the tracer's proxy class defines it.
+        module = cast(HashZchManagedCollisionModule, module.get_base())
+    op_id = _OP_IDS.get(module)
+    if op_id is None:
+        op_id = _OP_IDS[module] = f"mpzch_{next(_NEXT_OP_ID)}"
+        _MODULES[op_id] = module
+    return torch.ops.recir.mpzch_remap(
+        op_id,
+        table,
+        values,
+        module._hash_zch_identities,
+        module._hash_zch_metadata,
+    )
+
+
+@dataclass(frozen=True)
+class LocalMPZCHTable:
+    """An MPZCH table whose module serves one rank's row block."""
+
+    # Remaps IDs to the block's rows on the given identities and TTL metadata,
+    # as `remap_rows` does.
+    remap: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    ]
+    # How TorchRec initializes the rows that MPZCH evicts.
+    init_fn: Callable[[torch.Tensor], torch.Tensor | None]
+    buckets: int
+
+
+def _mpzch_tables(
+    module: nn.Module,
+) -> Iterator[tuple[str, ManagedCollisionEmbeddingBagCollection, str]]:
+    """Each MPZCH table under ``module``: its weight's FQN, its MC-EBC and its
+    name."""
+    for prefix, mc_ebc in module.named_modules():
+        if not isinstance(mc_ebc, ManagedCollisionEmbeddingBagCollection):
+            continue
+        for table in mc_ebc._managed_collision_collection._managed_collision_modules:
+            fqn = f"{prefix}._embedding_module.embedding_bags.{table}.weight"
+            yield fqn.removeprefix("."), mc_ebc, table
+
+
+def mpzch_table_fqns(module: nn.Module) -> list[str]:
+    """The weight FQN of each MPZCH table of the MC-EBCs under ``module``."""
+    return [fqn for fqn, _, _ in _mpzch_tables(module)]
+
+
+@torch.no_grad()
+def localize_mpzch_table(
+    module: nn.Module, fqn: str, rows: range, device: torch.device, world_size: int
+) -> LocalMPZCHTable:
+    """Rebuild the MPZCH module of table ``fqn`` under ``module`` for ``rows``,
+    one rank's row block of the table on ``world_size`` ranks, as DMP's sharded
+    MC-EBC rebuilds it: the module offsets its rows by the block's first row,
+    lives on ``device`` and starts from the block's slice of this rank's
+    identities and TTL metadata or, when the old module holds them on `meta`,
+    from empty state.
+
+    Raises unless a raw ID's bucket ``ID % buckets`` picks the block that holds
+    it, which needs ``input_hash_size=0`` and a bucket count that the ranks
+    divide, and unless the table has an ``init_fn`` to reset evicted rows with.
+    """
+    ((mc_ebc, table),) = [(m, t) for f, m, t in _mpzch_tables(module) if f == fqn]
+    modules = mc_ebc._managed_collision_collection._managed_collision_modules
+    old = cast(HashZchManagedCollisionModule, modules[table])
+    # With an input hash size, TorchRec buckets IDs by blocks of that range.
+    if world_size > 1 and (old.input_size() != 0 or old.buckets() % world_size):
+        raise NotImplementedError(
+            f"MPZCH table {fqn!r} needs input_hash_size=0 and a bucket count "
+            f"that {world_size} ranks divide."
+        )
+    ebc = cast(EmbeddingBagCollection, mc_ebc._embedding_module)
+    (config,) = [c for c in ebc.embedding_bag_configs() if c.name == table]
+    if config.init_fn is None:
+        raise ValueError(
+            f"MPZCH table {fqn!r} needs an init_fn, which TorchRec resets the rows "
+            "MPZCH evicts with."
+        )
+    new = old.rebuild_with_output_id_range((rows.start, rows.stop), device=device)
+    # A rebuilt module starts in training mode.
+    new.train(old.training)
+    # TorchRec builds the input mapper's bucket sizes and offsets on the default
+    # device. Elsewhere, every remap would copy them to the IDs' device,
+    # blocking the host.
+    new.input_mapper.to(device)
+    identities = old._hash_zch_identities
+    if not identities.is_meta:
+        new._hash_zch_identities.copy_(identities[rows.start : rows.stop])
+        metadata = cast(torch.Tensor, old._hash_zch_metadata)
+        cast(torch.Tensor, new._hash_zch_metadata).copy_(
+            metadata[rows.start : rows.stop]
+        )
+    modules[table] = new
+    return LocalMPZCHTable(
+        partial(remap_rows, new, table), config.init_fn, old.buckets()
+    )
+
+
+def _validate_mc_ebc(fqn: str, mc_ebc: ManagedCollisionEmbeddingBagCollection) -> None:
+    """Reject managed-collision setups whose traced forward would silently
+    differ from TorchRec's."""
+    if mc_ebc._return_remapped_features:
+        raise NotImplementedError(f"{fqn}: RecIR does not return remapped features.")
+    if mc_ebc._embedding_module._is_weighted:
+        raise NotImplementedError(
+            f"{fqn}: RecIR does not trace weighted managed-collision lookups."
+        )
+    collection = mc_ebc._managed_collision_collection
+    for table, module in collection._managed_collision_modules.items():
+        if not isinstance(module, HashZchManagedCollisionModule):
+            raise NotImplementedError(
+                f"{fqn}: RecIR traces MPZCH tables only; {table!r} uses "
+                f"{type(module).__name__}."
+            )
+        # Their TTL scorer reads per-feature ID counts the op does not pass.
+        per_feature_ttls = (
+            module._eviction_policy_name
+            is HashZchEvictionPolicyName.PER_FEATURE_TTL_EVICTION
+        )
+        unsupported = {
+            # The op passes the metadata, which only an eviction policy keeps.
+            "no eviction policy": module._hash_zch_metadata is None,
+            # Misses would leave their bags.
+            "disable_fallback": module._disable_fallback,
+            "per-feature lookups": module._enable_per_feature_lookups,
+            "per-feature TTLs": per_feature_ttls,
+            # The kernel would update it without the op declaring it.
+            "runtime metadata": module._hash_zch_runtime_meta is not None,
+        }
+        if problems := [name for name, present in unsupported.items() if present]:
+            raise NotImplementedError(
+                f"{fqn}: RecIR does not trace MPZCH table {table!r} with "
+                f"{', '.join(problems)}."
+            )
+
+
+def _traceable_mc_ebc_forward(
+    self: ManagedCollisionEmbeddingBagCollection,
+    features: KeyedJaggedTensor,
+    mutate_miss_lengths: bool = True,
+) -> tuple[KeyedTensor, None]:
+    """Remap each MPZCH table's IDs to rows with ``recir::mpzch_remap``, then
+    look every table up as the traceable EBC forward does.
+
+    Without ``disable_fallback`` every ID gets a row, so no bag changes length
+    and ``mutate_miss_lengths`` has nothing to act on.
+    """
+    del mutate_miss_lengths
+    if not self.training:
+        raise NotImplementedError(
+            "RecIR traces MC-EBCs in training mode only: TorchRec's eval remap "
+            "is read-only."
+        )
+    bags = _split_bags(features, weighted=False)
+    collection = self._managed_collision_collection
+    for table, module in collection._managed_collision_modules.items():
+        (feature,) = collection._table_to_features[table]
+        indices, offsets, weights = bags[feature]
+        rows = mpzch_remap(cast(HashZchManagedCollisionModule, module), table, indices)
+        bags[feature] = (rows, offsets, weights)
+    ebc = cast(EmbeddingBagCollection, self._embedding_module)
+    return _pool_bags(ebc, bags), None
+
+
+def patch_mc_ebc_for_tracing(model: nn.Module) -> int:
+    """Replace TorchRec MC-EBC forwards with the traceable MPZCH variant.
+
+    Raises for setups whose traced forward would differ from TorchRec's. The
+    patched forward raises in eval mode. Returns the number of MC-EBC
+    instances patched.
+    """
+    _register_kjt_split_op()
+    for fqn, module in model.named_modules():
+        if isinstance(module, ManagedCollisionEmbeddingBagCollection):
+            _validate_mc_ebc(fqn, module)
+    return _patch_collection_for_tracing(
+        model,
+        ManagedCollisionEmbeddingBagCollection,
+        _traceable_mc_ebc_forward,
+    )
