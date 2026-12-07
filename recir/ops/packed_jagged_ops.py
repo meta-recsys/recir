@@ -444,3 +444,185 @@ def jagged_dense_bmm_add(
 
 def _matmul_input(values: torch.Tensor) -> torch.Tensor:
     return values if values.dtype == torch.bfloat16 else values.float()
+
+
+_LIB.define(
+    "normalized_linear_weights(Tensor input, Tensor weight, Tensor bias, Tensor norm_weight, Tensor norm_bias, float eps, int shards, ScalarType dtype) -> (Tensor, Tensor, Tensor, Tensor)"
+)
+_LIB.define(
+    "normalized_linear_weights_backward(Tensor grad, Tensor input, Tensor weight, Tensor pre_norm, Tensor mean, Tensor rstd, Tensor norm_weight, int shards) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
+)
+
+
+def _shard_padded_rows(rows: int, shards: int) -> int:
+    local = rows // shards
+    return shards * (local + -local % 8)
+
+
+def _pad_shards(values: torch.Tensor, shards: int) -> torch.Tensor:
+    parts = values.reshape(shards, -1, *values.shape[1:])
+    local = parts.shape[1]
+    padded = parts.new_zeros((shards, local + -local % 8, *values.shape[1:]))
+    padded[:, :local] = parts
+    return padded.reshape(-1, *values.shape[1:])
+
+
+def _unpad_shards(values: torch.Tensor, rows: int, shards: int) -> torch.Tensor:
+    parts = values.reshape(shards, -1, *values.shape[1:])
+    return parts[:, : rows // shards].reshape(rows, *values.shape[1:])
+
+
+def _normalized_linear_weights(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    shards: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    shape = list(norm_weight.shape)
+    padded = _pad_shards(input.float(), shards)
+    pre_norm = torch.nn.functional.linear(padded, weight.float(), bias.float())
+    pre_norm = pre_norm.reshape(-1, *shape)
+    out, mean, rstd = torch.ops.aten.native_layer_norm(
+        _unpad_shards(pre_norm, input.shape[0], shards),
+        shape,
+        norm_weight.float(),
+        norm_bias.float(),
+        eps,
+    )
+    return out.to(dtype), pre_norm, mean.flatten(), rstd.flatten()
+
+
+def _normalized_linear_weights_backward(
+    grad: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    pre_norm: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    norm_weight: torch.Tensor,
+    shards: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = input.shape[0]
+    shape = list(norm_weight.shape)
+    stat = (rows,) + (1,) * len(shape)
+    dx, d_norm_weight, _ = torch.ops.aten.native_layer_norm_backward(
+        grad.float(),
+        _unpad_shards(pre_norm, rows, shards),
+        shape,
+        mean.reshape(stat),
+        rstd.reshape(stat),
+        norm_weight.float(),
+        None,
+        [True, True, False],
+    )
+    dx = dx.reshape(rows, -1)
+    rounded = dx.to(grad.dtype).float()
+    return (
+        (rounded @ weight.float()).to(input.dtype),
+        (rounded.T @ input.float()).to(weight.dtype),
+        dx.sum(0).to(weight.dtype),
+        d_norm_weight,
+        grad.float().sum(0),
+    )
+
+
+_LIB.impl(
+    "normalized_linear_weights", _normalized_linear_weights, "CompositeExplicitAutograd"
+)
+_LIB.impl(
+    "normalized_linear_weights_backward",
+    _normalized_linear_weights_backward,
+    "CompositeExplicitAutograd",
+)
+
+
+@torch.library.register_fake("recir::normalized_linear_weights")
+def _normalized_linear_weights_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    shards: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, shape = input.shape[0], norm_weight.shape
+    padded = _shard_padded_rows(rows, shards)
+    stat = input.new_empty((rows,), dtype=torch.float32)
+    return (
+        input.new_empty((rows, *shape), dtype=dtype),
+        input.new_empty((padded, *shape), dtype=torch.float32),
+        stat,
+        torch.empty_like(stat),
+    )
+
+
+@torch.library.register_fake("recir::normalized_linear_weights_backward")
+def _normalized_linear_weights_backward_fake(
+    grad: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    pre_norm: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    norm_weight: torch.Tensor,
+    shards: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(input),
+        torch.empty_like(weight),
+        weight.new_empty(weight.shape[:1]),
+        torch.empty_like(norm_weight, dtype=torch.float32),
+        torch.empty_like(norm_weight, dtype=torch.float32),
+    )
+
+
+def _setup_normalized(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    input, weight, _, norm_weight, _, _, ctx.shards, _ = inputs
+    _, pre_norm, mean, rstd = output
+    ctx.save_for_backward(input, weight, pre_norm, mean, rstd, norm_weight)
+    ctx.set_materialize_grads(False)
+
+
+def _backward_normalized(ctx: Any, grad: Any, *unused: Any) -> tuple[Any, ...]:
+    if grad is None:
+        return (None,) * 8
+    grads = torch.ops.recir.normalized_linear_weights_backward(
+        grad, *ctx.saved_tensors, ctx.shards
+    )
+    return (*grads, None, None, None)
+
+
+torch.library.register_autograd(
+    "recir::normalized_linear_weights",
+    _backward_normalized,
+    setup_context=_setup_normalized,
+)
+
+
+def normalized_linear_weights(
+    input: torch.Tensor,
+    linear: torch.nn.Linear,
+    norm: torch.nn.LayerNorm,
+    shards: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """``norm(linear(input).reshape(-1, *norm.normalized_shape)).to(dtype)``:
+    one weight matrix per sample, normalized as a whole. The batch is split into
+    ``shards`` equal parts, each padded to a multiple of 8 samples in the
+    pre-norm activations kept for the backward."""
+    return torch.ops.recir.normalized_linear_weights(
+        input,
+        linear.weight,
+        linear.bias,
+        norm.weight,
+        norm.bias,
+        norm.eps,
+        shards,
+        dtype,
+    )[0]

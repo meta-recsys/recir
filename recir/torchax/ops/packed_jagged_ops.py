@@ -3,6 +3,7 @@
 
 """Shard-local grouped matmuls without a [batch, max_len, width] buffer."""
 
+import functools
 import os
 from typing import Any, Callable, cast
 
@@ -21,6 +22,7 @@ from jax.experimental.pallas.ops.tpu.megablox.gmm import (
     tgmm,
 )
 from jax.sharding import Mesh, PartitionSpec as P
+from recir.torchax.ops import mappings
 from recir.torchax.ops.decorators import op
 from recir.torchax.ops.jagged_ops import (
     _DP_AXIS,
@@ -33,6 +35,7 @@ from recir.torchax.ops.onehot_segment_sum import (
     onehot_segment_sum,
     onehot_segment_sum_enabled,
 )
+from recir.torchax.ops.weight_norm import weight_norm, weight_norm_backward
 
 # Query selections look up a few thousand positions in batch-size offset tables.
 # Up to this many (position, entry) pairs, comparing each position with every
@@ -1001,6 +1004,144 @@ def _recir_packed_bmm_add_backward(
         offsets,
         max_len,
         backward=True,
+    )
+
+
+def _normalized_local(
+    input: Any,
+    weight: Any,
+    bias: Any,
+    norm_weight: Any,
+    norm_bias: Any,
+    *,
+    eps: float,
+    dtype: Any,
+) -> tuple[Any, Any, Any, Any]:
+    rows = input.shape[0]
+    padded = jnp.pad(input, ((0, -rows % 8), (0, 0)))
+    pre_norm = (jnp.matmul(padded, weight.T) + bias).astype(jnp.float32)
+    pre_norm = pre_norm.reshape(padded.shape[0], *norm_weight.shape)
+    out, mean, rstd = weight_norm(
+        pre_norm,
+        norm_weight.astype(jnp.float32),
+        norm_bias.astype(jnp.float32),
+        rows,
+        eps,
+        dtype,
+    )
+    return out, pre_norm, mean, rstd
+
+
+def _pad_samples(values: Any, shards: int) -> Any:
+    parts = values.reshape(shards, -1, *values.shape[1:])
+    widths = [(0, 0)] * parts.ndim
+    widths[1] = (0, -parts.shape[1] % 8)
+    return jnp.pad(parts, widths).reshape(-1, *values.shape[1:])
+
+
+def _unpad_samples(values: Any, rows: int, shards: int) -> Any:
+    parts = values.reshape(shards, -1, *values.shape[1:])
+    return parts[:, : rows // shards].reshape(rows, *values.shape[1:])
+
+
+def _normalized_backward(
+    grad: Any,
+    input: Any,
+    weight: Any,
+    pre_norm: Any,
+    mean: Any,
+    rstd: Any,
+    norm_weight: Any,
+    shards: int,
+) -> tuple[Any, ...]:
+    def local(*args: Any) -> tuple[Any, ...]:
+        dx, *sums = weight_norm_backward(*args)
+        return dx, *(total[None] for total in sums)
+
+    dx, d_norm_weight, d_norm_bias, d_bias = _shard_samples(
+        local,
+        (grad, pre_norm, mean, rstd),
+        (norm_weight.astype(jnp.float32),),
+        (True, True, True, True),
+        shards,
+    )
+    # The matmuls and the sums over devices stay outside the per-device map,
+    # where the partitioner reduces the weight gradients as for any batch matmul.
+    dx = dx.reshape(dx.shape[0], -1)
+    d_input = _unpad_samples(jnp.matmul(dx, weight), input.shape[0], shards)
+    d_weight = jnp.matmul(
+        dx.T, _pad_samples(input, shards), preferred_element_type=jnp.float32
+    )
+    return (
+        d_input.astype(input.dtype),
+        d_weight.astype(weight.dtype),
+        d_bias.sum(0).reshape(-1).astype(weight.dtype),
+        d_norm_weight.sum(0),
+        d_norm_bias.sum(0),
+    )
+
+
+def _shard_samples(
+    fn: Callable[..., Any],
+    batched: tuple[Any, ...],
+    replicated: tuple[Any, ...],
+    split_outputs: tuple[bool, ...],
+    shards: int,
+) -> Any:
+    """``fn`` over each device's samples: ``batched`` inputs split on dim 0 into
+    ``shards`` parts, one per device, and ``replicated`` inputs whole; outputs
+    split on dim 0 where ``split_outputs`` says so, replicated otherwise."""
+    world_size = len(jax.devices())
+    if shards != world_size:
+        raise ValueError(f"{shards} sample shards on {world_size} devices")
+    if world_size == 1:
+        return fn(*batched, *replicated)
+    mapped = cast(
+        Callable[..., Any],
+        jax.shard_map(
+            fn,
+            mesh=Mesh(jax.devices(), (_DP_AXIS,)),
+            in_specs=(*[P(_DP_AXIS)] * len(batched), *[P()] * len(replicated)),
+            out_specs=tuple(P(_DP_AXIS) if split else P() for split in split_outputs),
+            check_vma=False,
+        ),
+    )
+    return mapped(*batched, *replicated)
+
+
+@op(torch.ops.recir.normalized_linear_weights.default)
+def _recir_normalized_linear_weights(
+    input: Any,
+    weight: Any,
+    bias: Any,
+    norm_weight: Any,
+    norm_bias: Any,
+    eps: float,
+    shards: int,
+    dtype: Any,
+) -> Any:
+    return _shard_samples(
+        functools.partial(_normalized_local, eps=eps, dtype=mappings.t2j_dtype(dtype)),
+        (input,),
+        (weight, bias, norm_weight, norm_bias),
+        (True, True, True, True),
+        shards,
+    )
+
+
+@op(torch.ops.recir.normalized_linear_weights_backward.default)
+def _recir_normalized_linear_weights_backward(
+    grad: Any,
+    input: Any,
+    weight: Any,
+    pre_norm: Any,
+    mean: Any,
+    rstd: Any,
+    norm_weight: Any,
+    shards: int,
+) -> Any:
+    return _normalized_backward(
+        grad, input, weight, pre_norm, mean, rstd, norm_weight, shards
     )
 
 
