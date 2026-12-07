@@ -13,7 +13,11 @@ import jax
 import jax.numpy as jnp
 import torch
 from recir.lowering.xla_device_state import XLADeviceStateManager
-from recir.lowering.xla_lower import _reuse_unchanged_state_input, _XLAModule
+from recir.lowering.xla_lower import (
+    _PassedAsIs,
+    _reuse_unchanged_state_input,
+    _XLAModule,
+)
 
 
 class _CountingConvert:
@@ -377,3 +381,42 @@ class StateInputReuseTest(unittest.TestCase):
         self.assertIs(manager.device_state, resident_state)
         self.assertIs(first, retry)
         self.assertEqual(1, convert.calls)
+
+
+class PassedAsIsTest(unittest.TestCase):
+    def test_an_array_with_the_sharding_that_passed_passes(self) -> None:
+        passed = _PassedAsIs()
+        passed.start_call("mesh")
+        first = jnp.ones(2)
+        passed.record(0, first, first)
+
+        self.assertTrue(passed.passes(0, jnp.zeros(2, device=first.sharding)))
+        self.assertFalse(passed.passes(1, first))
+
+    def test_an_array_that_was_converted_is_not_recorded(self) -> None:
+        passed = _PassedAsIs()
+        passed.start_call("mesh")
+        array = jnp.ones(2)
+        passed.record(0, array, jnp.ones(2))
+
+        self.assertFalse(passed.passes(0, array))
+
+    def test_host_tensors_never_pass(self) -> None:
+        passed = _PassedAsIs()
+        passed.start_call("mesh")
+        tensor = torch.ones(2)
+        passed.record(0, tensor, tensor)
+
+        self.assertFalse(passed.passes(0, tensor))
+
+    def test_another_mesh_forgets_every_sharding(self) -> None:
+        passed = _PassedAsIs()
+        passed.start_call("mesh")
+        array = jnp.ones(2)
+        passed.record(0, array, array)
+        passed.start_call("mesh")
+        self.assertTrue(passed.passes(0, array))
+
+        passed.start_call("other mesh")
+
+        self.assertFalse(passed.passes(0, array))
