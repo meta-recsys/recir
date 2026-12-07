@@ -24,7 +24,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 # A sample's statistic, broadcast over one f32 tile.
 _STAT = (8, 128)
-# Samples per backward grid step.
+# Samples per forward grid step: their passes interleave, and the step moves
+# enough data to keep the copies going (0.72 vs 1.22 ms for 769 x 896 x 512).
+_FORWARD_SAMPLES = 4
+# Samples per backward grid step. The norm weight and bias gradients sum the
+# samples in steps of this many, so it fixes their summation order.
 _BACKWARD_SAMPLES = 2
 
 
@@ -57,29 +61,35 @@ def _norm_kernel(
 ) -> None:
     rows, cols = weight_ref.shape
     count, at = _chunks(rows)
+    samples = range(x_ref.shape[0])
 
-    def total(term: Any) -> Any:
+    def totals(term: Any) -> list[Any]:
         partial = jax.lax.fori_loop(
             0,
             count,
-            lambda index, acc: acc + _fold(term(at(index))),
-            jnp.zeros((8, cols), jnp.float32),
+            lambda index, acc: tuple(
+                a + _fold(term(j, at(index))) for j, a in zip(samples, acc)
+            ),
+            tuple(jnp.zeros((8, cols), jnp.float32) for _ in samples),
+            unroll=True,
         )
-        return jnp.sum(partial)
+        return [jnp.sum(p) for p in partial]
 
-    mean = total(lambda r: x_ref[0, r, :]) / (rows * cols)
-    var = total(lambda r: jnp.square(x_ref[0, r, :] - mean)) / (rows * cols)
-    rstd = jax.lax.rsqrt(var + eps)
+    means = [t / (rows * cols) for t in totals(lambda j, r: x_ref[j, r, :])]
+    variances = totals(lambda j, r: jnp.square(x_ref[j, r, :] - means[j]))
+    rstds = [jax.lax.rsqrt(v / (rows * cols) + eps) for v in variances]
 
     def normalize(index: Any, carry: Any) -> Any:
         r = at(index)
-        out = (x_ref[0, r, :] - mean) * rstd * weight_ref[r, :] + bias_ref[r, :]
-        out_ref[0, r, :] = out.astype(out_ref.dtype)
+        for j in samples:
+            out = (x_ref[j, r, :] - means[j]) * rstds[j] * weight_ref[r, :]
+            out_ref[j, r, :] = (out + bias_ref[r, :]).astype(out_ref.dtype)
         return carry
 
-    jax.lax.fori_loop(0, count, normalize, 0)
-    mean_ref[...] = jnp.full(mean_ref.shape, mean, jnp.float32)
-    rstd_ref[...] = jnp.full(rstd_ref.shape, rstd, jnp.float32)
+    jax.lax.fori_loop(0, count, normalize, 0, unroll=True)
+    for j in samples:
+        mean_ref[j] = jnp.full(mean_ref.shape[1:], means[j], jnp.float32)
+        rstd_ref[j] = jnp.full(rstd_ref.shape[1:], rstds[j], jnp.float32)
 
 
 def weight_norm(
@@ -89,9 +99,9 @@ def weight_norm(
     with each sample's mean and reciprocal standard deviation. ``x`` is f32
     [padded, rows, cols], rows a multiple of 8 and cols of 128."""
     _, rows, cols = x.shape
-    sample = pl.BlockSpec((1, rows, cols), lambda i: (i, 0, 0))
+    sample = pl.BlockSpec((_FORWARD_SAMPLES, rows, cols), lambda i: (i, 0, 0))
     whole = pl.BlockSpec((rows, cols), lambda i: (0, 0))
-    stat = pl.BlockSpec((1, *_STAT), lambda i: (i, 0, 0))
+    stat = pl.BlockSpec((_FORWARD_SAMPLES, *_STAT), lambda i: (i, 0, 0))
     with jax.enable_x64(False):
         out, mean, rstd = pl.pallas_call(
             functools.partial(_norm_kernel, eps=eps),
@@ -101,7 +111,7 @@ def weight_norm(
                 jax.ShapeDtypeStruct((samples, *_STAT), jnp.float32),
                 jax.ShapeDtypeStruct((samples, *_STAT), jnp.float32),
             ),
-            grid=(samples,),
+            grid=(pl.cdiv(samples, _FORWARD_SAMPLES),),
             in_specs=[sample, whole, whole],
             out_specs=(sample, stat, stat),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
