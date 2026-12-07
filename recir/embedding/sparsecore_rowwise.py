@@ -1081,8 +1081,11 @@ class SparseCoreRowwiseTables:
             )
             self._logged_grad_type = True
         _, _, bwd, _ = self._program(sizes)
-        lr = jnp.float32(self._lr())
-        counter = jnp.int32(self._rounding_counter)
+        # Host scalars: made with jnp, each would be a program on the default
+        # device, queued behind the step, whose output the exchange on every other
+        # device would wait for.
+        lr = np.float32(self._lr())
+        counter = np.int32(self._rounding_counter)
         self._rounding_counter = (self._rounding_counter + 1) % (2**31)
         self.ev_w, self.momentum = bwd(
             grads,
