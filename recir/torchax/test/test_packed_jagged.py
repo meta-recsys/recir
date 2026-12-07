@@ -4,6 +4,7 @@
 """Packed projection values, VJPs, truncation and static-capacity padding."""
 
 import operator
+import os
 import unittest
 from functools import partial
 from itertools import product
@@ -837,24 +838,49 @@ class PackedJaggedTest(unittest.TestCase):
 
     def test_supervision_chip_padding(self) -> None:
         indices = jnp.asarray([0, 1, 2, 4, 5], jnp.int32)
-        words = jnp.zeros(indices.shape, jnp.uint32)
-        for owner, values, lengths in (
-            (0, [10, 11, 0, 0], [2]),
-            (1, [20, 0, 0, 0], [1]),
-        ):
-            words += _local_supervision_gather(
-                jax.lax.bitcast_convert_type(
-                    jnp.asarray(values, jnp.int32), jnp.uint32
-                ),
-                jnp.asarray(lengths, jnp.int32),
-                indices,
-                4,
-                owner,
-                1,
+
+        def onehot_gather_on_cpu(table: Any, ids: Any) -> Any:
+            """``onehot_gather`` is a TPU kernel; this is what it computes.
+
+            An id outside ``[-rows, rows)`` reads as a zero row, where
+            ``table[ids]`` would clamp it to the nearest one -- and the ids
+            this test passes are out of range.
+            """
+            rows = table.shape[0]
+            inside = (ids >= -rows) & (ids < rows)
+            return jnp.where(
+                inside.reshape(inside.shape + (1,) * (table.ndim - 1)),
+                table[ids % rows],
+                0,
             )
-        np.testing.assert_array_equal(
-            jax.lax.bitcast_convert_type(words, jnp.int32), [10, 11, 0, 20, 0]
-        )
+
+        for onehot in ("0", "1"):
+            words = jnp.zeros(indices.shape, jnp.uint32)
+            with (
+                patch.dict(os.environ, {"RECIR_ONEHOT_GATHER": onehot}),
+                patch(
+                    "recir.torchax.ops.packed_jagged_ops.onehot_gather",
+                    side_effect=onehot_gather_on_cpu,
+                ) as gather,
+            ):
+                for owner, values, lengths in (
+                    (0, [10, 11, 0, 0], [2]),
+                    (1, [20, 0, 0, 0], [1]),
+                ):
+                    words += _local_supervision_gather(
+                        jax.lax.bitcast_convert_type(
+                            jnp.asarray(values, jnp.int32), jnp.uint32
+                        ),
+                        jnp.asarray(lengths, jnp.int32),
+                        indices,
+                        4,
+                        owner,
+                        1,
+                    )
+            self.assertEqual(gather.called, onehot == "1")
+            np.testing.assert_array_equal(
+                jax.lax.bitcast_convert_type(words, jnp.int32), [10, 11, 0, 20, 0]
+            )
 
     def test_values_and_vjp(self) -> None:
         offsets = torch.tensor([0, 0, 3, 3, 12, 12], dtype=torch.int64)
