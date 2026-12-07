@@ -205,8 +205,13 @@ def _valid_rows(offsets: Any, capacity: int, max_len: int) -> tuple[Any, Any]:
 _GROUP_TILE_ROWS = 512
 
 
-def _pad_rows(x: Any) -> Any:
-    return jnp.pad(x, ((0, (-x.shape[0]) % _GROUP_TILE_ROWS), (0, 0)))
+def _valid_padded_rows(x: Any, offsets: Any, max_len: int) -> Any:
+    """``x`` with the rows outside every group's first ``max_len`` zeroed, padded
+    with zero rows to a multiple of the group tile. Masking the padded rows lets
+    XLA fuse the pad into the mask: one pass over ``x`` instead of two."""
+    rows = x.shape[0] + (-x.shape[0]) % _GROUP_TILE_ROWS
+    _, valid = _valid_rows(offsets, rows, max_len)
+    return jnp.where(valid[:, None], jnp.pad(x, ((0, rows - x.shape[0]), (0, 0))), 0)
 
 
 def _native_pair_forward_enabled() -> bool:
@@ -581,7 +586,7 @@ def _packed_bmm(
     if values.shape[0] == 0:
         return jnp.zeros((0, weights.shape[2]), jnp.float32)
     _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _pad_rows(jnp.where(valid[:, None], values, 0))
+    lhs = _valid_padded_rows(values, offsets, max_len)
     sizes = jnp.diff(offsets).astype(jnp.int32)
     with jax.enable_x64(False):
         out = gmm(
@@ -684,7 +689,7 @@ def _packed_bmm_add(
     if values.shape[0] == 0:
         return jnp.zeros((0, weights.shape[2]), jnp.float32)
     _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _pad_rows(jnp.where(valid[:, None], values, 0))
+    lhs = _valid_padded_rows(values, offsets, max_len)
     with jax.enable_x64(False):
         out = _gmm_with_bias(
             lhs, weights, bias, jnp.diff(offsets).astype(jnp.int32), interpret
@@ -705,7 +710,7 @@ def _packed_bmm_backward(
     if values.dtype == weights.dtype == jnp.bfloat16:
         grad = grad.astype(jnp.bfloat16)
     _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    grad = _pad_rows(jnp.where(valid[:, None], grad, 0))
+    grad = _valid_padded_rows(grad, offsets, max_len)
     sizes = jnp.diff(offsets).astype(jnp.int32)
     with jax.enable_x64(False):
         dv = gmm(
@@ -723,7 +728,7 @@ def _packed_bmm_backward(
         )[: values.shape[0]]
         dw = _packed_weight_grad(
             values,
-            grad[: values.shape[0]],
+            grad,
             offsets.astype(jnp.int32),
             max_len,
             weights.dtype,
@@ -740,21 +745,21 @@ def _packed_weight_grad(
     dtype: Any,
     interpret: bool,
 ) -> Any:
+    """``grad`` comes from ``_valid_padded_rows``: masked, with the padded rows."""
     if values.dtype == jnp.bfloat16:
         grad = grad.astype(jnp.bfloat16)
     reduction = os.environ.get("RECIR_PACKED_WEIGHT_GRAD_REDUCTION", "tgmm")
     if reduction == "aligned_full_k":
         return _packed_weight_grad_aligned(
-            values, grad, offsets, max_len, dtype, interpret
+            values, grad[: values.shape[0]], offsets, max_len, dtype, interpret
         )
     if reduction != "tgmm":
         raise ValueError(f"Invalid RECIR_PACKED_WEIGHT_GRAD_REDUCTION: {reduction!r}")
     groups = offsets.shape[0] - 1
     if max_len == 0 or groups == 0 or values.shape[0] == 0:
         return jnp.zeros((groups, values.shape[1], grad.shape[1]), dtype)
-    _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _pad_rows(jnp.where(valid[:, None], values, 0))
-    rhs = _pad_rows(jnp.where(valid[:, None], grad, 0))
+    lhs = _valid_padded_rows(values, offsets, max_len)
+    rhs = grad
     with jax.enable_x64(False):
         result = tgmm(
             lhs.T,
