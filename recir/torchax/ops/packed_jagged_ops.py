@@ -34,6 +34,29 @@ from recir.torchax.ops.onehot_segment_sum import (
     onehot_segment_sum_enabled,
 )
 
+# Query selections look up a few thousand positions in batch-size offset tables.
+# Up to this many (position, entry) pairs, comparing each position with every
+# entry beats a TPU gather of that many scalars (13 us for 2k), which a
+# scan_unrolled search runs once per halving step.
+_COMPARE_LOOKUP_PAIRS = 1 << 22
+
+
+def _count_at_most(offsets: Any, positions: Any) -> Any:
+    """``searchsorted(offsets, positions, side="right")`` for sorted offsets."""
+    if offsets.shape[0] * positions.shape[0] > _COMPARE_LOOKUP_PAIRS:
+        return jnp.searchsorted(
+            offsets, positions, side="right", method="scan_unrolled"
+        )
+    return jnp.sum(offsets <= positions[:, None], axis=1, dtype=jnp.int32)
+
+
+def _lookup(table: Any, index: Any) -> Any:
+    """``table[index]`` for indices into the table."""
+    if table.shape[0] * index.shape[0] > _COMPARE_LOOKUP_PAIRS:
+        return table[index]
+    hits = index[:, None] == jnp.arange(table.shape[0], dtype=index.dtype)
+    return jnp.sum(jnp.where(hits, table, 0), axis=1, dtype=table.dtype)
+
 
 def select_concat_split_right(
     left: Any,
@@ -57,40 +80,28 @@ def select_concat_split_right(
     if capacity == 0 or left_capacity + right.shape[0] == 0 or ca.shape[0] <= 1:
         return jnp.zeros(shape, jnp.result_type(left, right))
     positions = jnp.arange(query_capacity, dtype=jnp.int32)
-    group = jnp.clip(
-        jnp.searchsorted(sb, positions, side="right", method="scan_unrolled") - 1,
-        0,
-        sb.shape[0] - 2,
-    )
-    selected_row = jnp.clip(positions + sa[group + 1], 0, capacity - 1)
+    group = jnp.clip(_count_at_most(sb, positions) - 1, 0, sb.shape[0] - 2)
+    selected_row = jnp.clip(positions + _lookup(sa[1:], group), 0, capacity - 1)
     combined_offsets = ca + cb
     group = jnp.clip(
-        jnp.searchsorted(
-            combined_offsets, selected_row, side="right", method="scan_unrolled"
-        )
-        - 1,
-        0,
-        ca.shape[0] - 2,
+        _count_at_most(combined_offsets, selected_row) - 1, 0, ca.shape[0] - 2
     )
-    intra = selected_row - combined_offsets[group]
-    left_length = ca[group + 1] - ca[group]
+    intra = selected_row - _lookup(combined_offsets, group)
+    left_length = _lookup(jnp.diff(ca), group)
     source = jnp.where(
         intra < left_length,
-        ca[group] + intra,
-        left_capacity + cb[group] + intra - left_length,
+        _lookup(ca, group) + intra,
+        left_capacity + _lookup(cb, group) + intra - left_length,
     )
     source = jnp.clip(source, 0, left_capacity + right.shape[0] - 1)
     from_left = source < left_capacity
     left_position = jnp.clip(source, 0, max(0, left_capacity - 1))
     left_valid = jnp.ones_like(from_left)
     if left_prefix:
-        group = jnp.clip(
-            jnp.searchsorted(ca, left_position, side="right", method="scan_unrolled")
-            - 1,
-            0,
-            ca.shape[0] - 2,
+        group = jnp.clip(_count_at_most(ca, left_position) - 1, 0, ca.shape[0] - 2)
+        left_source = jnp.clip(
+            left_position + _lookup(cb, group), 0, max(0, left.shape[0] - 1)
         )
-        left_source = jnp.clip(left_position + cb[group], 0, max(0, left.shape[0] - 1))
         left_valid = left_position < ca[-1]
     else:
         left_source = jnp.clip(left_position, 0, max(0, left.shape[0] - 1))
