@@ -16,7 +16,7 @@ update to FBGEMM TBE.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -29,17 +29,37 @@ from fbgemm_gpu.tbe.config.embedding_config import (
     EmbeddingLocation,
     PoolingMode,
 )
-from recir.embedding.tbe.ops import register_tbe_group, TBEFunction
+from recir.embedding.tbe.ops import (
+    mpzch_prepare_lookup,
+    register_tbe_group,
+    TBEFunction,
+)
+
+# Maps a table's raw IDs to its local rows given its MPZCH identities and TTL
+# metadata, which it updates in place. Returns the rows and the local rows whose
+# IDs it evicted.
+MPZCHRemap = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+]
 
 
 @dataclass(frozen=True)
 class LocalTBETable:
-    """Static description of one rank-local table owned by a TBE group."""
+    """Static description of one rank-local table owned by a TBE group.
+
+    ``init_fn`` initializes rows in place, as TorchRec's
+    ``EmbeddingBagConfig.init_fn`` does, and may return them; only tables whose
+    rows get reset need it. An MPZCH table also has ``remap`` and its MPZCH
+    bucket count, ``buckets``.
+    """
 
     name: str
     local_rows: int
     embedding_dim: int
     location: str = "HBM"
+    init_fn: Callable[[torch.Tensor], torch.Tensor | None] | None = None
+    remap: MPZCHRemap | None = None
+    buckets: int | None = None
 
 
 def _length_tensor(indices: torch.Tensor) -> torch.Tensor:
@@ -134,6 +154,30 @@ def _validate_group(
     return next(iter(embedding_dims))
 
 
+def _mpzch_remaps(
+    tables: Sequence[LocalTBETable],
+    feature_table_map: Sequence[int],
+    pooling_mode: str,
+) -> tuple[MPZCHRemap, ...]:
+    """Each table's remap, if the group's tables are MPZCH tables; raises
+    unless they all are or none is."""
+    remaps = tuple(table.remap for table in tables if table.remap is not None)
+    if not remaps:
+        return ()
+    if len(remaps) != len(tables) or any(
+        table.init_fn is None or table.buckets is None for table in tables
+    ):
+        raise ValueError(
+            "A group of MPZCH tables holds only MPZCH tables, each with an init_fn "
+            "and a bucket count."
+        )
+    if pooling_mode == "none" or tuple(feature_table_map) != tuple(range(len(tables))):
+        raise ValueError(
+            "A group of MPZCH tables pools one feature per table, in table order."
+        )
+    return remaps
+
+
 def _validate_pooled_offset_spans(
     feature_indices: Sequence[torch.Tensor],
     feature_offsets: Sequence[torch.Tensor],
@@ -167,6 +211,9 @@ class LocalTBEGroup(torch.nn.Module):
     The module owns embedding weights and RowWiseAdagrad state. Its backward
     updates touched rows inside FBGEMM; callers must not put these weights in a
     separate ``torch.optim.Optimizer``.
+
+    A pooled group of MPZCH tables, each looked up by one feature in table
+    order, takes raw IDs and remaps them to rows before its lookup.
     """
 
     def __init__(
@@ -204,6 +251,43 @@ class LocalTBEGroup(torch.nn.Module):
         self.output_dtype: torch.dtype = resolved_output_dtype
         self.table_names: tuple[str, ...] = tuple(table.name for table in tables)
         self.feature_table_map: tuple[int, ...] = tuple(feature_table_map)
+        # For each table that resets rows: its init_fn, and
+        # `reset_embedding_weight_momentum`'s logical table, which FBGEMM
+        # counts by feature, and buffer IDs.
+        self._row_resets: dict[
+            int,
+            tuple[
+                Callable[[torch.Tensor], torch.Tensor | None],
+                torch.Tensor,
+                torch.Tensor,
+            ],
+        ] = {
+            index: (
+                table.init_fn,
+                torch.tensor(
+                    [self.feature_table_map.index(index)],
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                torch.tensor([0], dtype=torch.int32, device=device),
+            )
+            for index, table in enumerate(tables)
+            if table.init_fn is not None
+        }
+        self._mpzch_remaps: tuple[MPZCHRemap, ...] = _mpzch_remaps(
+            tables, self.feature_table_map, pooling_mode
+        )
+        # Each feature's MPZCH bucket count, by which routing sends its raw IDs
+        # to the owners of their rows.
+        self.mpzch_buckets: tuple[int, ...] | None = (
+            tuple(
+                buckets
+                for table in self.feature_table_map
+                if (buckets := tables[table].buckets) is not None
+            )
+            if self._mpzch_remaps
+            else None
+        )
         self.segments_per_feature: int = segments_per_feature
         self.pooling_mode: str = pooling_mode
         self.tbe: SplitTableBatchedEmbeddingBagsCodegen = (
@@ -261,12 +345,17 @@ class LocalTBEGroup(torch.nn.Module):
         self,
         feature_indices: Sequence[torch.Tensor],
         feature_offsets: Sequence[torch.Tensor] | None = None,
+        identities: Sequence[torch.Tensor] | None = None,
+        metadata: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Pack per-feature routed IDs into one grouped local lookup.
 
         Pooled callers provide canonical ``include_last_offset=True`` offsets
         spanning each corresponding ID tensor. RecIR's EBC tracing and routing
         paths construct that representation before calling this module.
+
+        A group of MPZCH tables takes raw IDs and each table's MPZCH
+        ``identities`` and TTL ``metadata``, which its remap updates.
         """
         if len(feature_indices) != len(self.feature_table_map):
             raise ValueError(
@@ -275,6 +364,11 @@ class LocalTBEGroup(torch.nn.Module):
             )
         if any(indices.dim() != 1 for indices in feature_indices):
             raise ValueError("Local TBE feature indices must be one-dimensional.")
+        if (identities is None or metadata is None) != (not self._mpzch_remaps):
+            raise ValueError(
+                "A group takes MPZCH identities and metadata if and only if its "
+                "tables are MPZCH tables."
+            )
 
         if self.pooling_mode in ("sum", "mean"):
             if feature_offsets is None:
@@ -299,6 +393,16 @@ class LocalTBEGroup(torch.nn.Module):
             packed_offsets = torch.cat(
                 (packed_lengths.new_zeros((1,)), packed_lengths)
             ).cumsum(dim=0)
+            if identities is not None and metadata is not None:
+                flat_indices = mpzch_prepare_lookup(
+                    self._recir_handle,
+                    flat_indices,
+                    [indices.shape[0] for indices in feature_indices],
+                    list(identities),
+                    list(metadata),
+                    self._recir_state_token,
+                    self._tbe_state(),
+                )
             flat_output = self.forward_flat(flat_indices, packed_offsets)
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
 
@@ -324,22 +428,73 @@ class LocalTBEGroup(torch.nn.Module):
             raise NotImplementedError(
                 "ReCIR TBE custom ops do not yet support per-sample weights."
             )
-        state: dict[str, torch.Tensor] = {}
-        for name, parameter in self.tbe.named_parameters():
-            state[name] = parameter
-        for name, buffer in self.tbe.named_buffers():
-            state[name] = buffer
-        tbe_state = [state[name] for name in self._recir_tbe_state_names]
         return TBEFunction.apply(
             self._recir_handle,
             self._recir_state_token,
             self.tbe.placeholder_autograd_tensor,
-            tbe_state,
+            self._tbe_state(),
             self.get_buffer("_recir_learning_rate"),
             indices,
             offsets,
             self.pooling_mode != "none",
         )
+
+    @torch.no_grad()
+    def _prepare_mpzch_lookup_impl(
+        self,
+        raw_indices: torch.Tensor,
+        feature_id_counts: Sequence[int],
+        identities: Sequence[torch.Tensor],
+        metadata: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """``recir::mpzch_prepare_lookup``'s kernel, as DMP's MC-EBC runs it:
+        remap every table's IDs, then reset every table's evicted rows."""
+        # FBGEMM routes an ID to the owner of its unsigned bucket, and MPZCH
+        # probes the rows of its signed one: for a negative ID, rows of another
+        # rank.
+        torch._assert_async((raw_indices >= 0).all(), "MPZCH IDs must be non-negative.")
+        rows, evicted = [], []
+        for remap, ids, table_identities, table_metadata in zip(
+            self._mpzch_remaps,
+            torch.split(raw_indices, list(feature_id_counts)),
+            identities,
+            metadata,
+            strict=True,
+        ):
+            table_rows, table_evicted = remap(ids, table_identities, table_metadata)
+            rows.append(table_rows)
+            evicted.append(table_evicted)
+        for table_index, table_evicted in enumerate(evicted):
+            self._reset_rows_impl(table_index, table_evicted)
+        return torch.cat(rows)
+
+    @torch.no_grad()
+    def _reset_rows_impl(self, table_index: int, rows: torch.Tensor) -> None:
+        """Reset local ``rows`` of table ``table_index`` as TorchRec resets the
+        rows MPZCH evicts: zero their weights and Adagrad state, then write
+        their table's ``init_fn`` values to the weights' storage."""
+        # TorchRec skips the reset when nothing was evicted.
+        if rows.numel() == 0:
+            return
+        init_fn, logical_table_ids, buffer_ids = self._row_resets[table_index]
+        self.tbe.reset_embedding_weight_momentum(
+            pruned_indices=rows,
+            pruned_indices_offsets=torch.tensor(
+                [0, rows.numel()], dtype=torch.int64, device=rows.device
+            ),
+            logical_table_ids=logical_table_ids,
+            buffer_ids=buffer_ids,
+        )
+        weight = self.tbe.split_embedding_weights()[table_index]
+        reset = weight[rows]
+        initialized = init_fn(reset)
+        weight[rows] = reset if initialized is None else initialized
+
+    def _tbe_state(self) -> list[torch.Tensor]:
+        """The TBE's parameters and buffers, in ``_recir_tbe_state_names``
+        order: the graph's ops take them as inputs."""
+        state = dict(self.tbe.named_parameters()) | dict(self.tbe.named_buffers())
+        return [state[name] for name in self._recir_tbe_state_names]
 
     def _forward_impl(
         self,

@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 import torch
-from recir.distributed.data_parallel import materialize_embedding_weight
+from recir.distributed.data_parallel import (
+    managed_collision_state_fqns,
+    materialize_embedding_weight,
+)
 from recir.distributed.sharding_plan import EmbeddingShardingPlan, row_block
 from recir.training.optim import WarmupController
 from recir.training.setup import RecOptimizerConfig
@@ -56,6 +59,9 @@ class RecirCheckpointAdapter:
         }
         self._model = model
         self._embedding_plan = embedding_plan
+        # Each rank holds its own MPZCH state, which a checkpoint would save as
+        # if replicated.
+        self._has_managed_collisions = bool(managed_collision_state_fqns(model))
         self._parameter_metadata: Dict[str, _ParameterMetadata] = {
             fqn: _ParameterMetadata(
                 global_shape=tuple(self._parameter(fqn).shape),
@@ -201,7 +207,14 @@ class RecirCheckpointAdapter:
             )
         return shard.tensor
 
+    def _reject_managed_collisions(self) -> None:
+        if self._has_managed_collisions:
+            raise NotImplementedError(
+                "RecIR does not checkpoint managed-collision (MPZCH) state yet."
+            )
+
     def _state_dict_post_hook(self, state_dict: Dict[str, Any], prefix: str) -> None:
+        self._reject_managed_collisions()
         for fqn in self._parameter_metadata:
             key = f"{prefix}_impl.{fqn}"
             parameter = self._parameter(fqn)
@@ -216,6 +229,7 @@ class RecirCheckpointAdapter:
     def _load_state_dict_pre_hook(
         self, state_dict: Dict[str, Any], prefix: str
     ) -> None:
+        self._reject_managed_collisions()
         for fqn, metadata in self._parameter_metadata.items():
             key = f"{prefix}_impl.{fqn}"
             value = state_dict.get(key)

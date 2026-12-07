@@ -9,6 +9,7 @@
 import operator
 import unittest
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -21,6 +22,7 @@ from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShar
 from recir.embedding.tbe.local import LocalTBEGroup
 from recir.lowering.partial_lower import _InductorModule, partial_lower
 from recir.ops.fake.kjt import patch_ebc_for_tracing
+from recir.ops.fake.managed_collision import patch_mc_ebc_for_tracing
 from recir.pipeline import build_pipeline, PipelinedGraphModule, SteadyStateGraphModule
 from recir.pipeline_strategies import (
     embedding_steady_state_pipeline_config,
@@ -42,6 +44,16 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.modules.hash_mc_evictions import (
+    HashZchEvictionConfig,
+    HashZchEvictionPolicyName,
+)
+from torchrec.modules.hash_mc_modules import HashZchManagedCollisionModule
+from torchrec.modules.mc_embedding_modules import ManagedCollisionEmbeddingBagCollection
+from torchrec.modules.mc_modules import (
+    ManagedCollisionCollection,
+    ManagedCollisionModule,
+)
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 
@@ -1447,4 +1459,337 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         self.assertEqual(
             sum("_c10d_functional.all_to_all_single" in target for target in targets),
             4,
+        )
+
+
+def _mpzch_ebc(
+    prefix: str, dims: Sequence[int], mpzch_device: str = "cpu"
+) -> ManagedCollisionEmbeddingBagCollection:
+    """An MC-EBC of MPZCH tables `{prefix}{index}` of 16 rows in four buckets
+    and dimension ``dims[index]``, each looked up by the feature of its name.
+    Its MPZCH modules are built on ``mpzch_device``."""
+    tables = [
+        EmbeddingBagConfig(
+            name=f"{prefix}{index}",
+            embedding_dim=dim,
+            num_embeddings=16,
+            feature_names=[f"{prefix}{index}"],
+        )
+        for index, dim in enumerate(dims)
+    ]
+    modules: dict[str, ManagedCollisionModule] = {
+        table.name: HashZchManagedCollisionModule(
+            zch_size=16,
+            device=torch.device(mpzch_device),
+            total_num_buckets=4,
+            eviction_policy_name=HashZchEvictionPolicyName.SINGLE_TTL_EVICTION,
+            eviction_config=HashZchEvictionConfig(
+                features=table.feature_names, single_ttl=1
+            ),
+        )
+        for table in tables
+    }
+    return ManagedCollisionEmbeddingBagCollection(
+        EmbeddingBagCollection(tables=tables, device=torch.device("cpu")),
+        ManagedCollisionCollection(modules, tables),
+    )
+
+
+def _mpzch_module(
+    mc_ebc: ManagedCollisionEmbeddingBagCollection, table: str
+) -> HashZchManagedCollisionModule:
+    modules = mc_ebc._managed_collision_collection._managed_collision_modules
+    return cast(HashZchManagedCollisionModule, modules[table])
+
+
+class _MCEBCModel(nn.Module):
+    """Calls MC-EBC ``calls[i]`` on the ``i``-th pair of values and lengths."""
+
+    def __init__(
+        self,
+        mc_ebcs: Sequence[ManagedCollisionEmbeddingBagCollection],
+        calls: Sequence[int],
+    ) -> None:
+        super().__init__()
+        self.mc_ebcs = nn.ModuleList(mc_ebcs)
+        self.calls: tuple[int, ...] = tuple(calls)
+
+    def _keys(self, call: int) -> list[str]:
+        mc_ebc = cast(ManagedCollisionEmbeddingBagCollection, self.mc_ebcs[call])
+        return mc_ebc._managed_collision_collection._feature_names
+
+    def example_inputs(self) -> tuple[torch.Tensor, ...]:
+        """Two rows per call, each with one ID per feature."""
+        inputs: list[torch.Tensor] = []
+        for call in self.calls:
+            count = 2 * len(self._keys(call))
+            inputs += [torch.arange(count), torch.ones(count, dtype=torch.int64)]
+        return tuple(inputs)
+
+    def forward(self, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            self.mc_ebcs[call](
+                KeyedJaggedTensor(keys=self._keys(call), values=values, lengths=lengths)
+            )[0].values()
+            for call, values, lengths in zip(
+                self.calls, tensors[::2], tensors[1::2], strict=True
+            )
+        )
+
+
+def _trace_mc_ebc_model(
+    model: _MCEBCModel,
+) -> tuple[fx.GraphModule, tuple[torch.Tensor, ...]]:
+    """Patch ``model``'s MC-EBCs and trace it with its state as graph inputs.
+    Returns the trace and the inputs it was traced on."""
+    patch_mc_ebc_for_tracing(model)
+    state = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+
+    def forward(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        values = dict(zip(state, tensors[: len(state)]))
+        return torch.func.functional_call(model, values, tensors[len(state) :])
+
+    inputs = (*state.values(), *model.example_inputs())
+    return make_fx(forward, tracing_mode="symbolic")(*inputs), inputs
+
+
+def _transform_mc_ebc_model(
+    model: _MCEBCModel,
+    world_size: int = 1,
+    embedding_plan: EmbeddingShardingPlan | None = None,
+) -> tuple[TBESparseEmbeddingTransform, fx.GraphModule, tuple[torch.Tensor, ...]]:
+    """Prepare the TBE transform for rank 0 of ``model``, then trace ``model``
+    and transform the trace, as compiling does. Returns the transform, the
+    trace and the inputs it was traced on."""
+    fqns = {fqn for fqn, _ in model.named_parameters() if fqn.endswith(".weight")}
+    for fqn in fqns:
+        bag = cast(nn.EmbeddingBag, model.get_submodule(fqn.removesuffix(".weight")))
+        bag.weight = nn.Parameter(bag.weight.detach()[: 16 // world_size])
+    transform = TBESparseEmbeddingTransform(
+        fqns,
+        _mock_mesh(world_size),
+        embedding_plan=embedding_plan,
+        num_embeddings_map=dict.fromkeys(fqns, 16),
+        stochastic_rounding=False,
+    )
+    transform.prepare_after_shard(model, ())
+    gm, inputs = _trace_mc_ebc_model(model)
+    called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+        OrderedDict({"": (model, model.example_inputs(), {})})
+    )
+    transform.select_forward_root_fqns(called)
+    with patch(
+        "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
+    ):
+        transform.transform_graph(gm, called)
+    return transform, gm, inputs
+
+
+def _routed_mc_ebc_step(model: _MCEBCModel, world_size: int) -> fx.GraphModule:
+    """A training step through ``model``'s transformed trace on rank 0 of
+    ``world_size``, routed by the TBE transform."""
+    transform, gm, inputs = _transform_mc_ebc_model(model, world_size)
+
+    def train_step(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        outputs = gm(*args)
+        torch.stack([output.sum() for output in outputs]).sum().backward()
+        return tuple(output.detach() for output in outputs)
+
+    with patch(
+        "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
+    ):
+        joint = make_fx(train_step, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            *inputs
+        )
+    transform.finalize_compiled_graph(joint)
+    return joint
+
+
+def _refused_mpzch_setups() -> list[tuple[str, type[Exception], Callable[[], object]]]:
+    """Setups the TBE transform refuses: the error each raises, and a call that
+    transforms one."""
+
+    def table_wise() -> object:
+        fqn = "mc_ebcs.0._embedding_module.embedding_bags.t0.weight"
+        plan = EmbeddingShardingPlan(
+            sharding_map={fqn: EmbeddingShardingType.TABLE_WISE},
+            table_wise_rank_map={fqn: 0},
+        )
+        return _transform_mc_ebc_model(
+            _MCEBCModel([_mpzch_ebc("t", (4,))], calls=(0,)), embedding_plan=plan
+        )
+
+    def without_init_fn() -> object:
+        mc_ebc = _mpzch_ebc("t", (4,))
+        ebc = cast(EmbeddingBagCollection, mc_ebc._embedding_module)
+        ebc.embedding_bag_configs()[0].init_fn = None
+        return _transform_mc_ebc_model(_MCEBCModel([mc_ebc], calls=(0,)))
+
+    def uvm_caching() -> object:
+        fqn = "mc_ebcs.0._embedding_module.embedding_bags.t0.weight"
+        plan = EmbeddingShardingPlan(
+            sharding_map={fqn: EmbeddingShardingType.ROW_WISE},
+            location_map={fqn: "UVM_CACHING"},
+        )
+        return _transform_mc_ebc_model(
+            _MCEBCModel([_mpzch_ebc("t", (4,))], calls=(0,)), embedding_plan=plan
+        )
+
+    def with_input_hash_size() -> object:
+        mc_ebc = _mpzch_ebc("t", (4,))
+        _mpzch_module(mc_ebc, "t0")._input_hash_size = 1 << 20
+        return _transform_mc_ebc_model(_MCEBCModel([mc_ebc], calls=(0,)), world_size=2)
+
+    return [
+        # Each call's group would train its own copy of the tables.
+        (
+            "need separate TBE groups",
+            NotImplementedError,
+            lambda: _transform_mc_ebc_model(
+                _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0, 0))
+            ),
+        ),
+        (
+            "must share one TBE group",
+            NotImplementedError,
+            lambda: _transform_mc_ebc_model(
+                _MCEBCModel([_mpzch_ebc("t", (4, 8))], calls=(0,))
+            ),
+        ),
+        (
+            "must be a TBE table row-wise over every rank",
+            NotImplementedError,
+            table_wise,
+        ),
+        ("needs an init_fn", ValueError, without_init_fn),
+        ("cannot be UVM_CACHING yet", NotImplementedError, uvm_caching),
+        # Eight ranks hold two rows each, but four buckets do not split over them.
+        (
+            "that 8 ranks divide",
+            NotImplementedError,
+            lambda: _transform_mc_ebc_model(
+                _MCEBCModel([_mpzch_ebc("t", (4,))], calls=(0,)), world_size=8
+            ),
+        ),
+        ("needs input_hash_size=0", NotImplementedError, with_input_hash_size),
+    ]
+
+
+class MPZCHTransformTest(unittest.TestCase):
+    def test_mpzch_and_plain_tables_of_one_mc_ebc_do_not_share_a_group(self) -> None:
+        # Two MPZCH tables with differing dims are refused, while one MPZCH
+        # table and one plain table in the same MC-EBC transform independently.
+        mc_ebc = _mpzch_ebc("t", (4, 8))
+        del mc_ebc._managed_collision_collection._managed_collision_modules["t1"]
+
+        joint = _routed_mc_ebc_step(_MCEBCModel([mc_ebc], calls=(0,)), world_size=2)
+
+        # Only the MPZCH table goes through `mpzch_prepare_lookup`; the plain
+        # table has its own lookup.
+        self.assertEqual(
+            len(
+                joint.graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.recir.mpzch_prepare_lookup.default,
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                joint.graph.find_nodes(
+                    op="call_function", target=torch.ops.recir.tbe_forward.default
+                )
+            ),
+            2,
+        )
+
+    def test_unsupported_mpzch_setups_are_refused(self) -> None:
+        for error, exception, transform in _refused_mpzch_setups():
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(exception, error):
+                    transform()
+
+    def test_prepare_starts_mpzch_modules_built_on_meta_empty(self) -> None:
+        mc_ebc = _mpzch_ebc("t", (4,), mpzch_device="meta")
+        fqn = "_embedding_module.embedding_bags.t0.weight"
+        bag = cast(nn.EmbeddingBag, mc_ebc.get_submodule(fqn.removesuffix(".weight")))
+        bag.weight = nn.Parameter(bag.weight.detach()[8:])
+        transform = TBESparseEmbeddingTransform(
+            {fqn}, _mock_mesh(2, rank=1), num_embeddings_map={fqn: 16}
+        )
+
+        transform.prepare_after_shard(mc_ebc, ())
+
+        # Rank 1's block, at its local size and empty, as in DMP.
+        local = _mpzch_module(mc_ebc, "t0")
+        for buffer in (
+            HashZchManagedCollisionModule.IDENTITY_BUFFER,
+            HashZchManagedCollisionModule.METADATA_BUFFER,
+        ):
+            state = getattr(local, buffer)
+            self.assertEqual((state.device.type, tuple(state.shape)), ("cpu", (8, 1)))
+            self.assertTrue(bool((state == -1).all()), buffer)
+
+    def test_pipelines_remap_after_the_previous_update(self) -> None:
+        joint = _routed_mc_ebc_step(
+            _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,)), world_size=2
+        )
+
+        # SDD keeps remap in the final stage with the update.
+        sdd = build_pipeline(joint, sdd_pipeline_config())
+        self.assertIsInstance(sdd, PipelinedGraphModule)
+        last_stage = cast(PipelinedGraphModule, sdd).stage_graph_modules()[-1]
+        self.assertTrue(
+            last_stage.graph.find_nodes(
+                op="call_function",
+                target=torch.ops.recir.mpzch_prepare_lookup.default,
+            )
+        )
+        self.assertTrue(
+            last_stage.graph.find_nodes(
+                op="call_function", target=torch.ops.recir.tbe_backward_update.default
+            )
+        )
+        # Pure-MPZCH graphs mark no read-only lookup stage for semi-sync.
+        with self.assertRaisesRegex(ValueError, "requires marked regions"):
+            build_pipeline(joint, semi_sync_pipeline_config(start_batch=0))
+
+        # Mixed models run plain lookups in semi-sync's lookup stage while
+        # keeping MPZCH remap and lookup in the final compute stage.
+        mixed = _mpzch_ebc("t", (4, 8))
+        del mixed._managed_collision_collection._managed_collision_modules["t1"]
+        mixed_joint = _routed_mc_ebc_step(
+            _MCEBCModel([mixed], calls=(0,)), world_size=2
+        )
+        semi_sync = build_pipeline(
+            mixed_joint, semi_sync_pipeline_config(start_batch=0)
+        )
+        self.assertIsInstance(semi_sync, PipelinedGraphModule)
+        stages = cast(PipelinedGraphModule, semi_sync).stage_graph_modules()
+        self.assertEqual(len(stages), 4)
+        self.assertFalse(
+            stages[2].graph.find_nodes(
+                op="call_function",
+                target=torch.ops.recir.mpzch_prepare_lookup.default,
+            )
+        )
+        self.assertEqual(
+            len(
+                stages[2].graph.find_nodes(
+                    op="call_function", target=torch.ops.recir.tbe_forward.default
+                )
+            ),
+            1,
+        )
+        self.assertTrue(
+            stages[3].graph.find_nodes(
+                op="call_function",
+                target=torch.ops.recir.mpzch_prepare_lookup.default,
+            )
+        )
+        self.assertTrue(
+            stages[3].graph.find_nodes(
+                op="call_function", target=torch.ops.recir.tbe_backward_update.default
+            )
         )

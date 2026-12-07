@@ -59,6 +59,11 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torchrec.modules.hash_mc_evictions import (
+    HashZchEvictionConfig,
+    HashZchEvictionPolicyName,
+)
+from torchrec.modules.hash_mc_modules import HashZchManagedCollisionModule
 
 
 class SimpleMLP(nn.Module):
@@ -3452,6 +3457,73 @@ class TestShardParamsByPlanContract(unittest.TestCase):
                 DataParallelStyle.REPLICATE,
                 embedding_plan=plan,
             )
+
+
+def _mpzch_module(device: torch.device) -> HashZchManagedCollisionModule:
+    """An MPZCH module of 8 rows in 2 buckets, with TTL metadata."""
+    return HashZchManagedCollisionModule(
+        zch_size=8,
+        device=device,
+        total_num_buckets=2,
+        eviction_policy_name=HashZchEvictionPolicyName.SINGLE_TTL_EVICTION,
+        eviction_config=HashZchEvictionConfig(features=[], single_ttl=1),
+    )
+
+
+class _MPZCHStateModel(nn.Module):
+    """A fresh MPZCH module on `meta`, one that stored this rank's own IDs,
+    and a buffer that holds this rank's number."""
+
+    def __init__(self, rank: int) -> None:
+        super().__init__()
+        self.fresh = _mpzch_module(torch.device("meta"))
+        self.filled = _mpzch_module(torch.device("cpu"))
+        with torch.no_grad():
+            self.filled._hash_zch_identities.fill_(rank)
+            cast(torch.Tensor, self.filled._hash_zch_metadata).fill_(100 + rank)
+        self.register_buffer("replicated", torch.full((2,), float(rank)))
+
+
+class TestShardParamsByPlanManagedCollision(DTensorTestBase):
+    """Two ranks on gloo."""
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @property
+    def device_type(self) -> str:
+        return "cpu"
+
+    @with_comms
+    def test_managed_collision_state_stays_each_ranks_own(self) -> None:
+        model = _MPZCHStateModel(self.rank)
+        params_and_buffers = OrderedDict(
+            [*model.named_parameters(), *model.named_buffers()]
+        )
+
+        shard_params_by_plan(
+            model,
+            params_and_buffers,
+            None,
+            DeviceMesh("cpu", torch.arange(self.world_size)),
+            DataParallelStyle.REPLICATE,
+            embedding_plan=EmbeddingShardingPlan(),
+        )
+
+        # Broadcasting the `meta` state would raise.
+        self.assertTrue(model.fresh._hash_zch_identities.is_meta)
+        self.assertTrue(cast(torch.Tensor, model.fresh._hash_zch_metadata).is_meta)
+        torch.testing.assert_close(
+            model.filled._hash_zch_identities,
+            torch.full((8, 1), self.rank, dtype=torch.int64),
+        )
+        torch.testing.assert_close(
+            model.filled._hash_zch_metadata,
+            torch.full((8, 1), 100 + self.rank, dtype=torch.int32),
+        )
+        # Other replicated state still takes rank 0's values.
+        torch.testing.assert_close(model.replicated, torch.zeros(2))
 
 
 class TestTableWiseEmbeddingBagDeviceContract(unittest.TestCase):

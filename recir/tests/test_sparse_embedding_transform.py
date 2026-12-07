@@ -28,6 +28,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
+from recir.ops.fake import managed_collision  # noqa: F401 registers recir::mpzch_remap
 from recir.region_transforms.sparse_embedding import (
     decomposed_row_wise_embedding_bag,
     decomposed_row_wise_embedding_bag_backward,
@@ -459,6 +460,26 @@ class SparseEmbeddingBagGraphContractTest(unittest.TestCase):
 
                 with self.assertRaisesRegex(RuntimeError, "exactly one backward"):
                     self._transform(table_wise=table_wise).finalize_compiled_graph(gm)
+
+
+class SparseEmbeddingTransformMPZCHTest(unittest.TestCase):
+    def test_rejects_mpzch_remap(self) -> None:
+        graph = fx.Graph()
+        values, identities, metadata = (
+            graph.placeholder(name) for name in ("values", "identities", "metadata")
+        )
+        graph.output(
+            graph.call_function(
+                torch.ops.recir.mpzch_remap.default,
+                ("op_id", "table", values, identities, metadata),
+            )
+        )
+        transform = SparseEmbeddingTransform(
+            embedding_param_fqns=set(), mesh=_mock_mesh()
+        )
+
+        with self.assertRaisesRegex(NotImplementedError, "MPZCH"):
+            transform.finalize_compiled_graph(fx.GraphModule(nn.Module(), graph))
 
 
 class TestSparseEmbeddingTransformFqnLookup(unittest.TestCase):
