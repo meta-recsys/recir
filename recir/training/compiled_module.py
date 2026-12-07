@@ -34,8 +34,9 @@ import torch.utils._pytree as pytree
 from pyre_extensions import none_throws
 from recir.compiler.runtime import (
     COMPILED_OBJECT_KEY,
+    snapshot_named_state,
     sync_device_state_to_torch,
-    sync_named_state_to_torch,
+    sync_named_snapshot_to_torch,
 )
 from recir.pipeline import is_pipeline_pending, PipelineConfig
 from recir.training.compile import in_graph_metrics_enabled
@@ -224,11 +225,19 @@ class RecirGSPMDCompiledModuleBase(RecirCompiledModuleBase):
             skip_fqns = None if full else _EMB_SYNC_SKIP_FQNS
             sync_device_state_to_torch(compiled_step, skip_fqns=skip_fqns)
 
-    def sync_lr_to_host(self) -> None:
-        """Refresh only the LR buffers ``snapshot_metrics._lr_tensor`` reads."""
+    def snapshot_lr(self) -> Optional[Dict[int, Any]]:
+        """Device copies of the LR buffers ``snapshot_metrics._lr_tensor`` reads,
+        as the last dispatched step leaves them. Taking them does not wait for
+        that step; ``write_lr_snapshot`` brings them to the host buffers."""
+        compiled_step = self._compiled_step
+        if compiled_step is None:
+            return None
+        return snapshot_named_state(compiled_step, _LR_SYNC_ONLY_FQNS)
+
+    def write_lr_snapshot(self, snapshot: Dict[int, Any]) -> None:
         compiled_step = self._compiled_step
         if compiled_step is not None:
-            sync_named_state_to_torch(compiled_step, _LR_SYNC_ONLY_FQNS)
+            sync_named_snapshot_to_torch(compiled_step, snapshot)
 
     def enable_output_pipelining(self) -> bool:
         manager = self._state_manager()
