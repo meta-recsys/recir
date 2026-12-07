@@ -255,7 +255,7 @@ def _device_inputs(
 
 
 def _exchange_layout(
-    parts: Sequence[Tuple[np.ndarray, np.ndarray, int, _SubTable]],
+    parts: Sequence[Tuple[np.ndarray, np.ndarray, _SubTable]],
     layout: Tuple[int, int, int],
     world: int,
     num_sc: int,
@@ -266,14 +266,14 @@ def _exchange_layout(
     -1 padding; the fullest owner's fill of its cap).
 
     ``parts``: per feature of the stack, in stack order, (sorted unique ids, each
-    position's index into them, positions padded to JTE's per-device size, the
-    stack's sub-table). Positions of one row, across features too, share a slot.
-    Raises before building anything if a buffer would overflow.
+    position's index into them, the stack's sub-table). Positions of one row,
+    across features too, share a slot. Raises before building anything if a
+    buffer would overflow.
     """
     shard_size, rotation, offset = layout
     shards, per_device = world * num_sc, shard_size * num_sc
     insides, cands = [], []
-    for sorted_uniq, _, _, sub in parts:
+    for sorted_uniq, _, sub in parts:
         inside = (sorted_uniq >= sub.start) & (sorted_uniq < sub.start + sub.rows)
         insides.append(inside)
         cands.append(sorted_uniq[inside] - sub.start)
@@ -292,15 +292,15 @@ def _exchange_layout(
     send_rows = np.full((world, cap), -1, np.int32)
     send_rows[owner, j] = rows % per_device
     slot_of_row = owner * cap + j
-    dest = np.full(sum(p[2] for p in parts), world * cap, np.int32)
+    dest = np.empty(sum(p[1].size for p in parts), np.int32)
     pos, cand = 0, 0
-    for (sorted_uniq, inv, padded, _), inside, c in zip(parts, insides, cands):
+    for (sorted_uniq, inv, _), inside, c in zip(parts, insides, cands):
         # Each unique id's slot, then one gather per position: cheaper than
         # composing the maps per position.
         slot_of_id = np.full(sorted_uniq.size, world * cap, np.int32)
         slot_of_id[inside] = slot_of_row[row_of[cand : cand + c.size]]
         dest[pos : pos + inv.size] = slot_of_id[inv]
-        pos, cand = pos + padded, cand + c.size
+        pos, cand = pos + inv.size, cand + c.size
     return dest, send_rows, fill
 
 
@@ -747,17 +747,11 @@ class SparseCoreRowwiseTables:
             sorted_grads, sorted_dest = {}, {}
             for stack in stacks:
                 g = jnp.concatenate(
-                    [
-                        jnp.pad(
-                            grads[f].astype(jnp.float32),
-                            ((0, sizes[f][1] - sizes[f][0]), (0, 0)),
-                        )
-                        for f in stack_features[stack]
-                    ]
+                    [grads[f].astype(jnp.float32) for f in stack_features[stack]]
                 )
                 order = jnp.argsort(dest[stack], stable=True).astype(jnp.int32)
                 sorted_grads[stack] = _take_rows(g, order)
-                sorted_dest[stack] = dest[stack][order]
+                sorted_dest[stack] = _take_rows(dest[stack], order)
             return sorted_grads, sorted_dest
 
         def exchange_local(
@@ -963,7 +957,7 @@ class SparseCoreRowwiseTables:
             jobs += [
                 (
                     [
-                        (per_device[f][d][1], per_device[f][d][2], sizes[f][1], sub[f])
+                        (per_device[f][d][1], per_device[f][d][2], sub[f])
                         for f in features
                     ],
                     layout[stack],
