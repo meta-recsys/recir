@@ -1320,6 +1320,7 @@ class SparseCoreEmbeddingStateTest(unittest.TestCase):
 
     def test_save_numbers_every_table_as_without_sparsecore(self) -> None:
         ckpt = self._checkpointable(with_live_table=True)
+        ckpt._embedding_optimizer.param_groups[0].pop("rounding_seed", None)
 
         entry = ckpt.state_dict()[EMBEDDING_OPTIMIZER_STATE_KEY]
 
@@ -1327,13 +1328,19 @@ class SparseCoreEmbeddingStateTest(unittest.TestCase):
         self.assertEqual({0, 1, 2}, set(entry["state"]))
         torch.testing.assert_close(entry["state"][0]["sum"], torch.full((4, 1), 1.0))
         self.assertEqual(7, int(entry["state"][0]["rounding_counter"]))
-        self.assertEqual(
-            int(entry["param_groups"][0]["rounding_seed"]),
-            int(entry["state"][0]["rounding_seed"]),
-        )
+        self.assertNotIn("rounding_seed", entry["state"][0])
         torch.testing.assert_close(entry["state"][1]["sum"], torch.full((4, 1), 3.0))
         torch.testing.assert_close(entry["state"][2]["sum"], torch.full((4, 1), 2.0))
         self.assertNotIn("rounding_counter", entry["state"][2])
+
+    def test_save_seeds_fp16_tables_as_an_optimizer_with_a_seed_does(self) -> None:
+        ckpt = self._checkpointable(with_live_table=True)
+        ckpt._embedding_optimizer.param_groups[0]["rounding_seed"] = 2**32 - 1
+
+        entry = ckpt.state_dict()[EMBEDDING_OPTIMIZER_STATE_KEY]
+
+        self.assertEqual(2**32 - 1, int(entry["state"][0]["rounding_seed"]))
+        self.assertNotIn("rounding_seed", entry["state"][2])
 
     def test_load_splits_sparsecore_and_live_state(self) -> None:
         ckpt = self._checkpointable(with_live_table=True)

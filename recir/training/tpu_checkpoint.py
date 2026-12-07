@@ -856,10 +856,11 @@ class RecirCheckpointable(Stateful):
                 "sum": torch.from_numpy(sparsecore.export_table(table, "momentum"))
             }
             if table in fp16 and group.get("stochastic_rounding", True):
-                # As a build without SparseCore tables seeds the table's stream.
-                state[i]["rounding_seed"] = torch.tensor(
-                    (int(group["rounding_seed"]) + i) % (2**32), dtype=torch.int64
-                )
+                if "rounding_seed" in group:
+                    # As a build without SparseCore tables seeds the table's stream.
+                    state[i]["rounding_seed"] = torch.tensor(
+                        (int(group["rounding_seed"]) + i) % (2**32), dtype=torch.int64
+                    )
                 state[i]["rounding_counter"] = torch.tensor(
                     sparsecore.rounding_counter, dtype=torch.int64
                 )
