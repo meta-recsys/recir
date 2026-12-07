@@ -11,13 +11,15 @@ from enum import Enum
 from typing import Any, cast, Optional
 
 import torch
-from recir.distributed.sharding_plan import EmbeddingShardingType
+from recir.distributed.sharding_plan import EmbeddingShardingType, row_wise_local_rows
 from recir.training.embedding_plan import (
     build_embedding_plan,
     DEFAULT_ROW_WISE_MIN_ROWS,
     should_row_wise_shard,
 )
 from torch import nn
+from torch.distributed.tensor import Shard
+from torchrec.distributed.sharding_plan import calculate_shard_sizes_and_offsets
 from torchrec.distributed.types import ShardingType
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
@@ -108,9 +110,9 @@ class ShouldRowWiseShardTest(unittest.TestCase):
     def test_row_wise_large_shards(self) -> None:
         self.assertTrue(should_row_wise_shard(2_000_000, 8, ShardingType.ROW_WISE))
 
-    def test_row_wise_too_small_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            should_row_wise_shard(4, 8, ShardingType.ROW_WISE)
+    def test_row_wise_allows_empty_trailing_shards(self) -> None:
+        # TorchRec places 4 rows on 8 ranks as 1,1,1,1,0,0,0,0.
+        self.assertTrue(should_row_wise_shard(4, 8, ShardingType.ROW_WISE))
 
     def test_row_wise_single_host_small_ok(self) -> None:
         # world_size <= 1 is always safe -> no raise.
@@ -346,3 +348,130 @@ class BuildMixedPlanTest(unittest.TestCase):
                 world_size=2,
                 embedding_tables=cast(Any, tables_cfg),
             )
+
+
+class TableRowWisePlanTest(unittest.TestCase):
+    def _plan(
+        self,
+        world_size: int,
+        local_world_size: Optional[int],
+    ) -> Any:
+        tables_cfg = {
+            "large": _table(1_000, ShardingType.TABLE_ROW_WISE),
+            "tiny": _table(7, ShardingType.TABLE_ROW_WISE),
+            "replicated": _table(100, ShardingType.DATA_PARALLEL),
+        }
+        return build_embedding_plan(
+            _Model({name: table.num_embeddings for name, table in tables_cfg.items()}),
+            set(tables_cfg),
+            world_size=world_size,
+            embedding_tables=cast(Any, tables_cfg),
+            local_world_size=local_world_size,
+        )
+
+    def test_node_size_resolves_each_table_to_a_placement(self) -> None:
+        large, tiny = "ec.large.weight", "ec.tiny.weight"
+        # (world size, node size): the sharding type of both tables, their
+        # owner ranks, their nodes and the plan's node size.
+        cases = {
+            (8, 8): (EmbeddingShardingType.ROW_WISE, {}, {}, None),
+            (16, 8): (
+                EmbeddingShardingType.TABLE_ROW_WISE,
+                {},
+                {large: 0, tiny: 1},
+                8,
+            ),
+            (2, 1): (EmbeddingShardingType.TABLE_WISE, {large: 0, tiny: 1}, {}, None),
+        }
+        for (world_size, local_world_size), expected in cases.items():
+            with self.subTest(world_size=world_size, local_world_size=local_world_size):
+                plan = self._plan(world_size, local_world_size)
+
+                sharding_type, owners, nodes, node_size = expected
+                self.assertEqual(
+                    plan.sharding_map, {large: sharding_type, tiny: sharding_type}
+                )
+                self.assertEqual(plan.table_wise_rank_map, owners)
+                self.assertEqual(plan.table_row_wise_group_map, nodes)
+                self.assertEqual(plan.table_row_wise_group_size, node_size)
+
+    def test_balances_node_bytes_greedily_and_deterministically(self) -> None:
+        tables_cfg = {
+            name: _table(rows, ShardingType.TABLE_ROW_WISE)
+            for name, rows in (
+                ("large", 300),
+                ("medium", 200),
+                ("zebra", 100),
+                ("alpha", 100),
+            )
+        }
+        plans = [
+            build_embedding_plan(
+                _Model({name: tables_cfg[name].num_embeddings for name in order}),
+                set(tables_cfg),
+                world_size=4,
+                embedding_tables=cast(Any, tables_cfg),
+                local_world_size=2,
+            )
+            for order in (list(tables_cfg), list(reversed(tables_cfg)))
+        ]
+
+        # 300 | 200, then the 100-row tables in name order: alpha onto the
+        # lighter node 1, zebra onto the then lighter node 0.
+        expected = {
+            "ec.large.weight": 0,
+            "ec.medium.weight": 1,
+            "ec.alpha.weight": 1,
+            "ec.zebra.weight": 0,
+        }
+        for plan in plans:
+            self.assertEqual(plan.table_row_wise_group_map, expected)
+
+    def test_rejects_local_world_size_that_does_not_divide_the_world(self) -> None:
+        with self.assertRaisesRegex(ValueError, "does not divide"):
+            self._plan(world_size=16, local_world_size=6)
+
+    def test_requires_local_world_size(self) -> None:
+        with self.assertRaisesRegex(ValueError, "local_world_size"):
+            self._plan(world_size=8, local_world_size=None)
+
+    def test_row_wise_layout_matches_single_node_torchrec_table_row_wise(
+        self,
+    ) -> None:
+        # Recir shards row-wise parameters with DTensor Shard(0) and routes IDs
+        # with row_wise_local_rows; on one node both must equal TorchRec's
+        # TABLE_ROW_WISE placement, empty shards included.
+        for num_rows, world_size in (
+            (7, 8),
+            (13, 8),
+            (32, 8),
+            (100, 8),
+            (3, 4),
+            (5, 4),
+            (1, 2),
+            (16, 2),
+        ):
+            with self.subTest(num_rows=num_rows, world_size=world_size):
+                table = torch.empty(num_rows, 4)
+                torchrec_rows = [
+                    size[0]
+                    for size in calculate_shard_sizes_and_offsets(
+                        table,
+                        world_size,
+                        world_size,
+                        ShardingType.TABLE_ROW_WISE.value,
+                    )[0]
+                ]
+                recir_shards, _ = Shard(0)._split_tensor(
+                    table, world_size, with_padding=False
+                )
+                self.assertEqual(
+                    [shard.shape[0] for shard in recir_shards], torchrec_rows
+                )
+                self.assertEqual(
+                    [
+                        row_wise_local_rows(num_rows, world_size, rank)
+                        for rank in range(world_size)
+                    ],
+                    torchrec_rows,
+                )
