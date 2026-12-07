@@ -263,7 +263,8 @@ class PrefetchTest(unittest.TestCase):
     """``prefetch`` builds a lookup's host inputs on a worker; the lookup of the
     same id arrays takes them, any other lookup builds its own."""
 
-    _SIZES = {"f": (4, 4)}
+    # 4 positions per device, padded to whole 8-row tiles per SparseCore.
+    _SIZES = {"f": (4, 8 * _NUM_SC)}
 
     def setUp(self) -> None:
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
