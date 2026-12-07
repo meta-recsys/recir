@@ -109,14 +109,11 @@ class TakeRowsTest(unittest.TestCase):
 class ExchangeLayoutTest(unittest.TestCase):
     def _parts(
         self, sub: _SubTable
-    ) -> Tuple[List[Tuple[np.ndarray, np.ndarray, int, _SubTable]], List[np.ndarray]]:
+    ) -> Tuple[List[Tuple[np.ndarray, np.ndarray, _SubTable]], List[np.ndarray]]:
         # Two features of one stack; id 7 appears in both, 999 is outside the sub-table.
         a = np.array([7, 3, 7, 650, 12])
         b = np.array([999, 7, 640])
-        parts = [
-            (*np.unique(a, return_inverse=True), padded, sub)
-            for a, padded in ((a, 6), (b, 4))
-        ]
+        parts = [(*np.unique(ids, return_inverse=True), sub) for ids in (a, b)]
         return parts, [a, b]
 
     def test_positions_map_to_their_rows(self) -> None:
@@ -128,19 +125,17 @@ class ExchangeLayoutTest(unittest.TestCase):
 
         per_device = _LAYOUT[0] * _NUM_SC
         flat_rows = send_rows.reshape(-1)
+        self.assertEqual(dest.size, sum(len(ids) for ids in features))
         pos, seen = 0, {}
-        for ids, (_, _, padded, _) in zip(features, parts):
+        for ids in features:
             inside = (ids >= sub.start) & (ids < sub.start + sub.rows)
-            d = dest[pos : pos + padded]
-            self.assertTrue(np.all(d[len(ids) :] == _WORLD * cap))
-            self.assertTrue(np.all(d[: len(ids)][~inside] == _WORLD * cap))
-            got = (d[: len(ids)][inside] // cap) * per_device + flat_rows[
-                d[: len(ids)][inside]
-            ]
+            d = dest[pos : pos + len(ids)]
+            self.assertTrue(np.all(d[~inside] == _WORLD * cap))
+            got = (d[inside] // cap) * per_device + flat_rows[d[inside]]
             self.assertTrue(np.array_equal(got, _phys(ids[inside] - sub.start)))
-            for i, slot in zip(ids[inside], d[: len(ids)][inside]):
+            for i, slot in zip(ids[inside], d[inside]):
                 self.assertEqual(seen.setdefault(int(i), int(slot)), int(slot))
-            pos += padded
+            pos += len(ids)
         self.assertEqual(len(seen), int((send_rows >= 0).sum()))
         self.assertAlmostEqual(
             np.bincount(_phys(np.array(sorted(seen)) - sub.start) // per_device).max()
@@ -151,7 +146,7 @@ class ExchangeLayoutTest(unittest.TestCase):
     def test_overflow_is_refused(self) -> None:
         sub = _SubTable("t@0", "t", 0, 1000)
         ids = np.arange(0, 640, 16)  # every id lands on one owner under _LAYOUT
-        parts = [(*np.unique(ids, return_inverse=True), ids.size, sub)]
+        parts = [(*np.unique(ids, return_inverse=True), sub)]
 
         with self.assertRaisesRegex(RuntimeError, "more than the exchange buffer"):
             _exchange_layout(parts, _LAYOUT, _WORLD, _NUM_SC, cap=ids.size - 1)
