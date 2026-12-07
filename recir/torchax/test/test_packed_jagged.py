@@ -298,6 +298,67 @@ class PackedJaggedTest(unittest.TestCase):
         self.assertEqual(actual.dtype, reference.dtype)
         np.testing.assert_array_equal(np.asarray(actual), np.asarray(reference))
 
+    def test_sparsecore_gather_matches_gather(self) -> None:
+        jax.config.update("jax_enable_x64", True)
+        cases = [
+            ([0, 1, 7, 129, 0], [0, 7, 0, 3, 0]),
+            ([7, 7, 7], [1, 3, 7]),
+            ([0, 0], [0, 0]),
+            ([3, 0], [0, 0]),
+        ]
+        for dtype, width in ((jnp.float32, 128), (jnp.bfloat16, 224), (jnp.int64, 1)):
+            for lengths_left, lengths_right in cases:
+                offsets_left = jnp.asarray(
+                    np.concatenate(([0], np.cumsum(lengths_left))), jnp.int32
+                )
+                offsets_right = jnp.asarray(
+                    np.concatenate(([0], np.cumsum(lengths_right))), jnp.int32
+                )
+                left, right = _segment_values(
+                    dtype, width, sum(lengths_left), sum(lengths_right)
+                )
+                total = left.shape[0] + right.shape[0]
+                for capacity in (0, max(0, total - 1), total + 5):
+                    results = []
+                    for implementation in ("gather", "sparsecore_gather"):
+                        with patch.dict(
+                            "os.environ",
+                            {"RECIR_JAGGED_CONCAT_SPLIT_IMPL": implementation},
+                        ):
+                            values = _jax_concat_2d_jagged_gather(
+                                left, offsets_left, right, offsets_right, capacity
+                            )
+                            results.append(
+                                (
+                                    values,
+                                    *_jax_split_2d_jagged_gather(
+                                        values,
+                                        offsets_left,
+                                        offsets_right,
+                                        left.shape[0],
+                                        right.shape[0],
+                                    ),
+                                )
+                            )
+                    for expected, actual in zip(*results):
+                        self.assertEqual(actual.dtype, expected.dtype)
+                        np.testing.assert_array_equal(
+                            np.asarray(actual).view(np.uint8),
+                            np.asarray(expected).view(np.uint8),
+                        )
+        offsets = jnp.asarray([0, 1, 3], jnp.int32)
+        left = jnp.asarray([[1.0], [2.0], [3.0]], jnp.bfloat16)
+        right = jnp.asarray([[0.001], [0.003], [0.005]], jnp.float32)
+        reference = _jax_concat_2d_jagged_gather(left, offsets, right, offsets, 6)
+        with patch.dict(
+            "os.environ", {"RECIR_JAGGED_CONCAT_SPLIT_IMPL": "sparsecore_gather"}
+        ):
+            actual = jax.jit(_jax_concat_2d_jagged, static_argnums=(4,))(
+                left, offsets, right, offsets, 6
+            )
+        self.assertEqual(actual.dtype, reference.dtype)
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(reference))
+
     def test_segment_dma_bits_and_adjoint(self) -> None:
         self._check_segment_dma_bits_and_adjoint(concat_jagged_dma, split_jagged_dma)
 
