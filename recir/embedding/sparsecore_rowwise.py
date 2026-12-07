@@ -552,13 +552,23 @@ class SparseCoreRowwiseTables:
                 sharding_axis=self._axis,
                 num_sparsecore_per_device=self._num_sc,
             )
+        # XLA drops an f32 -> f16 -> f32 round trip (excess precision), so without
+        # the barrier the initial weights keep their f32 values;
+        # RECIR_SPARSECORE_FP16_INIT_EXACT=1 rounds them to FP16 as intended.
+        barrier = (
+            jax.lax.optimization_barrier
+            if os.environ.get("RECIR_SPARSECORE_FP16_INIT_EXACT", "0") == "1"
+            else (lambda x: x)
+        )
         for subs in self._subs.values():
             for sub in subs:
                 if self._tables[sub.table].fp16:
                     ev = self.ev_w[sub.stack]
                     self.ev_w[sub.stack] = jax.jit(
                         lambda v: v._replace(
-                            table=v.table.astype(jnp.float16).astype(jnp.float32)
+                            table=barrier(v.table.astype(jnp.float16)).astype(
+                                jnp.float32
+                            )
                         ),
                         donate_argnums=0,
                         out_shardings=_keep_formats(ev),
