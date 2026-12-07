@@ -140,9 +140,17 @@ def _row_runs(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Arr
         (jnp.ones((1,), jnp.bool_), sorted_rows[1:] != sorted_rows[:-1])
     )
     run = jnp.cumsum(starts, dtype=jnp.int32) - 1
-    run_offsets = jnp.nonzero(starts, size=n, fill_value=n)[0].astype(jnp.int32)
-    unique_rows = jnp.where(
-        run_offsets < n, sorted_rows[jnp.minimum(run_offsets, n - 1)], -1
+    # Added once from each run's first entry onto the fill values: libtpu offloads
+    # scatter-adds, not scatters, to SparseCore, and a gather by run would read
+    # entry n - 1 for every run past the last, which SparseCore serializes.
+    first = jnp.where(starts, run, n)
+    run_offsets = (
+        jnp.full((n,), n, jnp.int32)
+        .at[first]
+        .add(jnp.arange(n, dtype=jnp.int32) - n, mode="drop")
+    )
+    unique_rows = (
+        jnp.full((n,), -1, jnp.int32).at[first].add(sorted_rows + 1, mode="drop")
     )
     run_offsets = jnp.minimum(
         jnp.concatenate((run_offsets, jnp.array([n], jnp.int32))), num_valid
