@@ -12,7 +12,9 @@ conflicting rows: RankFM's 325k-row embedding and position gradients take
 1.8-4.7 ms each that way. Multiplying a one-hot [segments, rows] tile into the
 rows does the same reduction on the MXU. Each f32 row is split into three bf16
 terms (8 + 8 + 8 mantissa bits), so every product is exact and the result
-differs from a scatter-add only in the f32 summation order.
+differs from a scatter-add only in the f32 summation order. Gradients of bf16
+activations are bf16 values in f32: in blocks of rows whose two low terms are
+zero, only the first is multiplied.
 
 The forward lookups into the same tables are TensorCore gathers at ~3.7 ns per
 row whatever the row width (1.2 ms for 325k rows), and libtpu does not offload
@@ -21,6 +23,7 @@ tables of a few hundred rows, the one-hot product of the table's terms is
 cheaper, and each output row is exactly one table row.
 """
 
+import functools
 import os
 from typing import Any
 
@@ -31,6 +34,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 _BLOCK_ROWS = 2048
 _BLOCK_SEGMENTS = 512
+# The f32 output rows that stay in VMEM while the kernel walks the rows once.
+_GROUP_BYTES = 4 << 20
 # Above this the one-hot work (segments x rows) outgrows the scatter.
 _MAX_SEGMENTS = 4096
 # Above this it outgrows the gather (2002 rows: 1.21 vs 1.22 ms per 325k rows).
@@ -76,6 +81,75 @@ def _bf16_terms(x: Any) -> tuple[Any, ...]:
     return tuple(t.astype(jnp.bfloat16) for t in (high, middle, low))
 
 
+def _accumulate_block(
+    ids_ref: Any, out_ref: Any, part: Any, first: Any, high: Any, rest: Any, exact: Any
+) -> None:
+    segment = jax.lax.broadcasted_iota(jnp.int32, (part.size, _BLOCK_ROWS), 0)
+    onehot = (segment + first == ids_ref[...]).astype(jnp.bfloat16)
+
+    def add(*terms: Any) -> None:
+        total = out_ref[part, :]
+        for term in terms:
+            total += jnp.dot(onehot, term, preferred_element_type=jnp.float32)
+        out_ref[part, :] = total
+
+    if rest is None:
+        add(high)
+        return
+    pl.when(exact)(lambda: add(high))
+
+    @pl.when(jnp.logical_not(exact))
+    def _three_terms() -> None:
+        middle = _truncate_to_bf16(rest)
+        add(high, middle.astype(jnp.bfloat16), (rest - middle).astype(jnp.bfloat16))
+
+
+def _segment_sum_kernel(
+    ids_ref: Any,
+    values_ref: Any,
+    out_ref: Any,
+    *,
+    num_rows: int,
+    num_segments: int,
+    block_segments: int,
+    per_group: int,
+) -> None:
+    group, step = pl.program_id(0), pl.program_id(1)
+
+    @pl.when(step == 0)
+    def _init() -> None:
+        out_ref[...] = jnp.zeros_like(out_ref)
+
+    # Rows past the end of the values are unspecified; zero them, since a zero
+    # one-hot weight does not cancel a NaN.
+    row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
+    x = jnp.where(row < num_rows - step * _BLOCK_ROWS, values_ref[...], 0)
+    high, rest, exact = x, None, None
+    if x.dtype != jnp.bfloat16:
+        finite = jnp.isfinite(x)
+        high = jnp.where(finite, _truncate_to_bf16(x), x)
+        rest = jnp.where(finite, x - high, 0.0)
+        exact = jnp.max(jnp.abs(rest)) == 0
+        high = high.astype(jnp.bfloat16)
+    tail = pl.cdiv(num_segments, block_segments) % per_group
+    for block in range(per_group):
+        first = (group * per_group + block) * block_segments
+        accumulate = functools.partial(
+            _accumulate_block,
+            ids_ref,
+            out_ref,
+            pl.ds(block * block_segments, block_segments),
+            first,
+            high,
+            rest,
+            exact,
+        )
+        if tail and block >= tail:
+            pl.when(first < num_segments)(accumulate)
+        else:
+            accumulate()
+
+
 def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
     """``zeros([num_segments, D]).at[segment_ids].add(values)`` in f32.
 
@@ -87,42 +161,41 @@ def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
     n, d = values.shape
     rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
     block_segments = min(_BLOCK_SEGMENTS, pl.cdiv(num_segments, 128) * 128)
-    segments = pl.cdiv(num_segments, block_segments) * block_segments
-    width = pl.cdiv(d, 128) * 128
+    blocks = pl.cdiv(num_segments, block_segments)
+    row_bytes = pl.cdiv(d, 128) * 128 * 4
+    per_group = max(1, min(blocks, _GROUP_BYTES // (block_segments * row_bytes)))
+    groups = pl.cdiv(blocks, per_group)
+    per_group = pl.cdiv(blocks, groups)
     ids = segment_ids.astype(jnp.int32)
     ids = jnp.where(ids < 0, ids + num_segments, ids)
     ids = jnp.pad(ids, (0, rows - n), constant_values=-1).reshape(1, rows)
-    terms = _bf16_terms(jnp.pad(values, ((0, rows - n), (0, width - d))))
-
-    def kernel(ids_ref: Any, *refs: Any) -> None:
-        *term_refs, out_ref = refs
-
-        @pl.when(pl.program_id(1) == 0)
-        def _init() -> None:
-            out_ref[...] = jnp.zeros_like(out_ref)
-
-        first = pl.program_id(0) * block_segments
-        segment = jax.lax.broadcasted_iota(jnp.int32, (block_segments, _BLOCK_ROWS), 0)
-        onehot = (segment + first == ids_ref[...]).astype(jnp.bfloat16)
-        total = out_ref[...]
-        for term_ref in term_refs:
-            total += jnp.dot(onehot, term_ref[...], preferred_element_type=jnp.float32)
-        out_ref[...] = total
-
+    if values.dtype != jnp.bfloat16:
+        values = values.astype(jnp.float32)
+    if n < _BLOCK_ROWS:
+        values = jnp.pad(values, ((0, _BLOCK_ROWS - n), (0, 0)))
+    group_segments = per_group * block_segments
     with jax.enable_x64(False):
         out = pl.pallas_call(
-            kernel,
+            functools.partial(
+                _segment_sum_kernel,
+                num_rows=n,
+                num_segments=num_segments,
+                block_segments=block_segments,
+                per_group=per_group,
+            ),
             name="onehot_segment_sum",
-            out_shape=jax.ShapeDtypeStruct((segments, width), jnp.float32),
-            grid=(segments // block_segments, rows // _BLOCK_ROWS),
-            in_specs=[pl.BlockSpec((1, _BLOCK_ROWS), lambda s, r: (0, r))]
-            + [pl.BlockSpec((_BLOCK_ROWS, width), lambda s, r: (r, 0))] * len(terms),
-            out_specs=pl.BlockSpec((block_segments, width), lambda s, r: (s, 0)),
+            out_shape=jax.ShapeDtypeStruct((groups * group_segments, d), jnp.float32),
+            grid=(groups, rows // _BLOCK_ROWS),
+            in_specs=[
+                pl.BlockSpec((1, _BLOCK_ROWS), lambda g, r: (0, r)),
+                pl.BlockSpec((_BLOCK_ROWS, d), lambda g, r: (r, 0)),
+            ],
+            out_specs=pl.BlockSpec((group_segments, d), lambda g, r: (g, 0)),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "arbitrary")
             ),
-        )(ids, *terms)
-    return out[:num_segments, :d]
+        )(ids, values)
+    return out[:num_segments]
 
 
 def onehot_gather(table: Any, ids: Any) -> Any:
