@@ -309,28 +309,23 @@ def _traceable_ec_forward(
     return out
 
 
-def _traceable_ebc_forward(
-    self: EmbeddingBagCollection,
-    features: KeyedJaggedTensor,
-) -> KeyedTensor:
-    """Mirror native EBC forward with only KJT decomposition replaced."""
+# Per key: its IDs, its bag offsets and, for a weighted collection, its weights.
+_Bags = Dict[str, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]
+
+
+def _split_bags(features: KeyedJaggedTensor, weighted: bool) -> _Bags:
+    """Split a fixed-stride KJT without inverse indices into each key's bags."""
     features = maybe_td_to_kjt(features, None)
     if features.variable_stride_per_key():
         raise NotImplementedError(
             "RecIR EBC tracing requires a fixed-stride KeyedJaggedTensor."
         )
-    input_inverse_indices = features.inverse_indices_or_none()
-    if input_inverse_indices is not None:
+    if features.inverse_indices_or_none() is not None:
         raise NotImplementedError(
             "RecIR EBC tracing does not support inverse-index reconstruction."
         )
-    flat_feature_names = [name for names in self._feature_names for name in names]
-    inverse_indices = reorder_inverse_indices(
-        inverse_indices=input_inverse_indices,
-        feature_names=flat_feature_names,
-    )
     keys: List[str] = features.keys()
-    weights = features.weights() if self._is_weighted else None
+    weights = features.weights() if weighted else None
     split_outputs: List[torch.Tensor] = (
         torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets(
             features.values(),
@@ -342,30 +337,53 @@ def _traceable_ebc_forward(
     per_key_indices = split_outputs[: len(keys)]
     per_key_offsets = split_outputs[len(keys) : 2 * len(keys)]
     per_key_weights = split_outputs[2 * len(keys) :]
-    key_to_idx: Dict[str, int] = {key: index for index, key in enumerate(keys)}
+    return {
+        key: (
+            per_key_indices[index],
+            per_key_offsets[index],
+            per_key_weights[index] if weighted else None,
+        )
+        for index, key in enumerate(keys)
+    }
 
+
+def _pool_bags(ebc: EmbeddingBagCollection, bags: _Bags) -> KeyedTensor:
+    """Look up and pool the bags of each of ``ebc``'s features, as its forward
+    does."""
+    flat_feature_names = [name for names in ebc._feature_names for name in names]
+    # `_split_bags` rejects KJTs with inverse indices.
+    inverse_indices = reorder_inverse_indices(
+        inverse_indices=None,
+        feature_names=flat_feature_names,
+    )
     pooled_embeddings: List[torch.Tensor] = []
-    for table_index, embedding_bag in enumerate(self.embedding_bags.values()):
-        for feature_name in self._feature_names[table_index]:
-            feature_index = key_to_idx[feature_name]
+    for table_index, embedding_bag in enumerate(ebc.embedding_bags.values()):
+        for feature_name in ebc._feature_names[table_index]:
+            indices, offsets, weights = bags[feature_name]
             pooled_embeddings.append(
                 embedding_bag(
-                    input=per_key_indices[feature_index],
-                    offsets=per_key_offsets[feature_index],
-                    per_sample_weights=(
-                        per_key_weights[feature_index] if self._is_weighted else None
-                    ),
+                    input=indices,
+                    offsets=offsets,
+                    per_sample_weights=weights,
                 ).float()
             )
 
     return KeyedTensor(
-        keys=self._embedding_names,
+        keys=ebc._embedding_names,
         values=process_pooled_embeddings(
             pooled_embeddings=pooled_embeddings,
             inverse_indices=inverse_indices,
         ),
-        length_per_key=self._lengths_per_embedding,
+        length_per_key=ebc._lengths_per_embedding,
     )
+
+
+def _traceable_ebc_forward(
+    self: EmbeddingBagCollection,
+    features: KeyedJaggedTensor,
+) -> KeyedTensor:
+    """Mirror native EBC forward with only KJT decomposition replaced."""
+    return _pool_bags(self, _split_bags(features, self._is_weighted))
 
 
 def _patch_collection_for_tracing(

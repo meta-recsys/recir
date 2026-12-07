@@ -507,6 +507,30 @@ _EMBEDDING_BAG_OPS: Tuple[torch._ops.OpOverload, ...] = (
 )
 
 
+def _is_mpzch_remap(node: fx.Node) -> bool:
+    """Whether ``node`` calls ``recir::mpzch_remap``, matched by name so the
+    native transform does not depend on the op's TorchRec library."""
+    target = node.target
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and target.name() == "recir::mpzch_remap"
+    )
+
+
+def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
+    # This transform does not rebuild MPZCH modules for each rank's rows, and
+    # on several ranks each rank would remap its own IDs on its own state.
+    if any(
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.name().startswith("recir::mpzch_")
+        for node in gm.graph.nodes
+    ):
+        raise NotImplementedError(
+            "SparseEmbeddingTransform, which also lowers every forward-only "
+            "graph, does not support MPZCH tables (recir::mpzch_* ops)."
+        )
+
+
 def _embedding_bag_mode(node: fx.Node) -> int:
     """Validate the shared native/TBE pooling contract and return its mode."""
     unsupported = (
@@ -665,6 +689,7 @@ class SparseEmbeddingTransform(RegionTransform):
             gm: the final outer GraphModule returned by the compile
                 pipeline (after ``_finalize_graph``).
         """
+        _raise_on_mpzch_remaps(gm)
         if not self.embedding_param_fqns:
             return
 
