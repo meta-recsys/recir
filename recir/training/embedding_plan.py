@@ -12,7 +12,8 @@ config-declared ``EmbeddingTable`` entries. The per-table
 ``EmbeddingTable.sharding`` field is authoritative. Row-wise tables are split
 across every rank, table-row-wise tables across the ranks of one node,
 table-wise tables are assigned whole to one rank, and data-parallel tables are
-replicated (excluded from the plan).
+replicated (excluded from the plan). A TorchRec ``ShardingPlan``, when given,
+places every table instead.
 
 The plan's FQN set is what downstream optimizer setup reads to split params into
 sparse vs dense (see ``setup._partition_params``).
@@ -26,8 +27,18 @@ import logging
 from typing import Any, Dict, Iterable, Mapping, Optional, Protocol, Set
 
 import torch
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
-from torchrec.distributed.types import ShardingType
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_block,
+)
+from torch.distributed._shard.sharding_spec import EnumerableShardingSpec
+from torchrec.distributed.types import (
+    EmbeddingModuleShardingPlan,
+    ParameterSharding,
+    ShardingPlan,
+    ShardingType,
+)
 
 
 class EmbeddingTable(Protocol):
@@ -106,13 +117,45 @@ def should_row_wise_shard(
     )
 
 
+def _planned_placement(
+    fqn: str,
+    name: str,
+    planned: Mapping[str, ParameterSharding],
+    declared: ShardingType | None,
+) -> tuple[ShardingType, int]:
+    """The sharding type and node size TorchRec ``planned`` for table
+    ``name``, which must agree with its ``declared`` sharding. A table-row-wise
+    table's ranks are its node."""
+    parameter_sharding = planned.get(name)
+    if parameter_sharding is None:
+        raise ValueError(f"The sharding plan does not place table {name!r}.")
+    planned_type = ShardingType(parameter_sharding.sharding_type)
+    if declared is not None and declared != planned_type:
+        raise ValueError(
+            f"Embedding parameter {fqn!r} declares {declared.value} sharding, "
+            f"but the sharding plan places it {planned_type.value}."
+        )
+    if (parameter_sharding.num_twrw_groups or 1) > 1:
+        raise NotImplementedError(
+            f"The sharding plan places table-row-wise {fqn!r} on "
+            f"{parameter_sharding.num_twrw_groups} nodes; RecIR places it on one."
+        )
+    if not parameter_sharding.ranks:
+        raise ValueError(f"The sharding plan gives {fqn!r} no ranks.")
+    return planned_type, len(parameter_sharding.ranks)
+
+
 def _resolve_sharding(
     fqn: str,
+    name: str,
     param: torch.nn.Parameter,
     table: EmbeddingTable | None,
     world_size: int,
     local_world_size: int | None,
+    planned: Mapping[str, ParameterSharding] | None,
 ) -> EmbeddingShardingType | None:
+    """Resolve the sharding table ``name`` declares, or the one TorchRec
+    ``planned`` for it."""
     if table is not None:
         expected_shape = (table.num_embeddings, table.embedding_dim)
         if tuple(param.shape) != expected_shape:
@@ -121,13 +164,15 @@ def _resolve_sharding(
                 f"expected unsharded table shape {expected_shape}."
             )
     declared = table.sharding if table is not None else None
+    if planned is not None:
+        declared, local_world_size = _planned_placement(fqn, name, planned, declared)
     if declared == ShardingType.TABLE_WISE:
         return EmbeddingShardingType.TABLE_WISE
     if declared == ShardingType.TABLE_ROW_WISE:
         if local_world_size is None:
             raise ValueError(
                 f"Embedding parameter {fqn!r} is TABLE_ROW_WISE; pass "
-                "local_world_size to resolve its node placement."
+                "local_world_size or sharding_plan to resolve its node placement."
             )
         # A node of every rank places rows as ROW_WISE does, and a node of one
         # rank as TABLE_WISE does.
@@ -162,6 +207,87 @@ def _assign_by_bytes(
         assignment.update({fqn: target for fqn in aliases})
         bin_bytes[target] += table_bytes
     return assignment
+
+
+def _planned_shardings(sharding_plan: ShardingPlan) -> Dict[str, ParameterSharding]:
+    """TorchRec's placements by table name."""
+    shardings: Dict[str, ParameterSharding] = {}
+    for module_plan in sharding_plan.plan.values():
+        if not isinstance(module_plan, EmbeddingModuleShardingPlan):
+            continue
+        for name, parameter_sharding in module_plan.items():
+            if name in shardings:
+                raise ValueError(
+                    f"The sharding plan places table {name!r} in more than one "
+                    "module; tables are matched by name."
+                )
+            shardings[name] = parameter_sharding
+    return shardings
+
+
+def _imported_plan(
+    sharding_map: Dict[str, EmbeddingShardingType],
+    location_map: Dict[str, str],
+    planned: Mapping[str, ParameterSharding],
+    matched_tables: Mapping[str, tuple[str, torch.Size]],
+    world_size: int,
+) -> EmbeddingShardingPlan:
+    """The plan with the owner ranks and nodes TorchRec ``planned``. Raises
+    unless table-row-wise nodes share one size and TorchRec's shards of each
+    table are RecIR's row blocks of its ranks."""
+    owners: Dict[str, int] = {}
+    nodes: Dict[str, int] = {}
+    node_sizes: Set[int] = set()
+    for fqn, sharding in sharding_map.items():
+        ranks = planned[matched_tables[fqn][0]].ranks or []
+        if sharding == EmbeddingShardingType.TABLE_WISE:
+            owners[fqn] = ranks[0]
+        elif sharding == EmbeddingShardingType.TABLE_ROW_WISE:
+            node_sizes.add(len(ranks))
+            nodes[fqn] = ranks[0] // len(ranks)
+    if len(node_sizes) > 1:
+        raise ValueError(
+            "Table-row-wise tables must share one node size; the sharding plan "
+            f"uses {sorted(node_sizes)}."
+        )
+    plan = EmbeddingShardingPlan(
+        sharding_map=sharding_map,
+        location_map=location_map,
+        table_wise_rank_map=owners,
+        table_row_wise_group_map=nodes,
+        table_row_wise_group_size=next(iter(node_sizes), None),
+    )
+    for fqn in sharding_map:
+        name, shape = matched_tables[fqn]
+        _check_row_blocks(fqn, planned[name], plan.row_ranks(fqn, world_size), shape)
+    return plan
+
+
+def _check_row_blocks(
+    fqn: str, planned: ParameterSharding, ranks: range, shape: torch.Size
+) -> None:
+    """Raise unless TorchRec's shards of ``fqn`` are its ``row_block``s over
+    ``ranks``. RecIR always splits rows into ceil-sized blocks; TorchRec need
+    not, e.g. for ZCH tables' bucket-aligned splits."""
+    spec = planned.sharding_spec
+    if not isinstance(spec, EnumerableShardingSpec):
+        raise ValueError(f"The sharding plan gives {fqn!r} no shard layout.")
+    shards = {
+        None if shard.placement is None else shard.placement.rank(): (
+            shard.shard_offsets,
+            shard.shard_sizes,
+        )
+        for shard in spec.shards
+    }
+    expected = {}
+    for rank in ranks:
+        first_row, rows = row_block(shape[0], ranks, rank)
+        expected[rank] = ([first_row, 0], [rows, shape[1]])
+    if shards != expected:
+        raise ValueError(
+            f"The sharding plan splits {fqn!r} into (offsets, sizes) by rank "
+            f"{shards}, not RecIR's row blocks {expected}."
+        )
 
 
 def _validate_shared_aliases(
@@ -199,20 +325,29 @@ def build_embedding_plan(
     world_size: int = 1,
     embedding_tables: Optional[Mapping[str, EmbeddingTable]] = None,
     local_world_size: Optional[int] = None,
+    sharding_plan: Optional[ShardingPlan] = None,
 ) -> EmbeddingShardingPlan:
     """Resolve row-wise, table-wise, table-row-wise and replicated placements.
 
     Walks ``model.named_parameters()`` and matches FQNs ending in
-    ``.{table_name}.weight`` against ``table_names``. Explicit table-wise tables
-    are assigned whole to balance table-wise-owned parameter bytes across ranks,
-    and table-row-wise tables to balance their bytes across nodes; ties are
-    broken by rank or node. Replicated and row-wise memory is outside this
-    placement heuristic.
+    ``.{table_name}.weight`` against ``table_names``. Without
+    ``sharding_plan``, explicit table-wise tables are assigned whole to balance
+    table-wise-owned parameter bytes across ranks, and table-row-wise tables to
+    balance their bytes across nodes; ties are broken by rank or node.
+    Replicated and row-wise memory is outside this placement heuristic.
 
     ``local_world_size`` is the number of ranks per node and must divide
     ``world_size``. It is required when a table declares TABLE_ROW_WISE, which
     resolves to ROW_WISE on a single node and to TABLE_WISE on nodes of one
     rank.
+
+    ``sharding_plan`` is TorchRec's plan of the same tables, e.g. that of the
+    DMP reference a parity test compares against. Each matched table, found by
+    name, takes its sharding type and ranks from the plan, which must agree
+    with the table's declared sharding and split its rows into RecIR's row
+    blocks of those ranks. Table-row-wise tables must each span one node, all
+    nodes of one size. The plan thus fixes the node size, so
+    ``local_world_size`` must be left unset.
 
     When ``embedding_tables`` is provided, the ``location`` field of each
     sharded table is stored in the plan's ``location_map`` so the compile path
@@ -221,6 +356,11 @@ def build_embedding_plan(
     """
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}.")
+    if sharding_plan is not None and local_world_size is not None:
+        raise ValueError(
+            "The sharding plan fixes each table's ranks; do not also pass "
+            "local_world_size."
+        )
     if local_world_size is not None and (
         local_world_size <= 0 or world_size % local_world_size != 0
     ):
@@ -228,6 +368,9 @@ def build_embedding_plan(
             f"local_world_size {local_world_size} does not divide world size "
             f"{world_size}."
         )
+    planned = None if sharding_plan is None else _planned_shardings(sharding_plan)
+    # Table name and unsharded shape by matched FQN.
+    matched_tables: Dict[str, tuple[str, torch.Size]] = {}
     sharding_map: Dict[str, EmbeddingShardingType] = {}
     location_map: Dict[str, str] = {}
     resolved_sharding: Dict[str, EmbeddingShardingType | None] = {}
@@ -242,9 +385,10 @@ def build_embedding_plan(
         for name in table_names:
             if fqn.endswith(f".{name}.weight"):
                 matched += 1
+                matched_tables[fqn] = (name, param.shape)
                 table = embedding_tables.get(name) if embedding_tables else None
                 sharding = _resolve_sharding(
-                    fqn, param, table, world_size, local_world_size
+                    fqn, name, param, table, world_size, local_world_size, planned
                 )
                 resolved_sharding[fqn] = sharding
                 if table is not None:
@@ -274,6 +418,10 @@ def build_embedding_plan(
         "No embedding params matched the configured table names. The FQN "
         "format produced by ECSparseArch may have changed."
     )
+    if planned is not None:
+        return _imported_plan(
+            sharding_map, location_map, planned, matched_tables, world_size
+        )
     node_count = world_size // (local_world_size or world_size)
     return EmbeddingShardingPlan(
         sharding_map=sharding_map,
