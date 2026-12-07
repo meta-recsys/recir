@@ -27,6 +27,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
 
 _LANES = 16
+# Bits of a packed position (`position_slots`); its slot goes above them.
+_SLOT_SHIFT = 27
 
 
 def _rsqrt(a: jax.Array) -> jax.Array:
@@ -204,6 +206,9 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     L = _LANES
     emb_dim = emb_tables.shape[1]
     assert emb_dim % L == 0
+    # A position and its slot share one int32 (`position_slots`): positions index
+    # ``grad_out``'s rows and slots are below L.
+    assert grad_out.shape[0] < 1 << _SLOT_SHIFT and L <= 1 << (31 - _SLOT_SHIFT)
     sc = pltpu.get_tpu_info().sparse_core  # pyrefly: ignore [missing-attribute]
     mesh = plsc.VectorSubcoreMesh(
         core_axis_name="c",
@@ -229,6 +234,21 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     )
     positions = jnp.pad(positions, (0, 2 * L))
     slots = jnp.pad(slots, (0, 2 * L))
+    # One copy per block for its run offsets, rows and table rows, and one per
+    # chunk for its positions and slots: the kernel is bound by copy latency.
+    blocks = launched // L
+    r0s = jnp.arange(blocks, dtype=jnp.int32)[:, None] * L
+    block_meta = jnp.concatenate(
+        (
+            run_offsets[r0s + jnp.arange(2 * L, dtype=jnp.int32)],
+            unique_rows.reshape(blocks, L),
+            unique_table_rows.reshape(blocks, L),
+        ),
+        axis=1,
+    ).reshape(-1)
+    # Elementwise, so XLA fuses it into the producers: an interleave of two
+    # arrays would be relaid out.
+    position_slots = positions | (slots << _SLOT_SHIFT)
     lr_lanes = jnp.full((L,), lr, jnp.float32)
     key_lanes = jnp.full((L,), rounding_key, jnp.int32)
 
@@ -242,9 +262,12 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         scratch_types=[
             pltpu.VMEM((L,), jnp.float32),  # learning rate
             pltpu.VMEM((L,), jnp.int32),  # rounding key
-            pltpu.VMEM((2 * L,), jnp.int32),  # run offsets of the block
+            pltpu.VMEM(
+                (4 * L,), jnp.int32
+            ),  # run offsets, rows, table rows of the block
             pltpu.VMEM((L,), jnp.int32),  # table rows of the block
             pltpu.VMEM((L,), jnp.int32),  # where the block's weights are in the table
+            pltpu.VMEM((L,), jnp.int32),  # positions and slots of a chunk
             pltpu.VMEM((L,), jnp.int32),  # positions of a chunk
             pltpu.VMEM((L,), jnp.int32),  # slots of a chunk
             pltpu.VMEM((L, emb_dim), grad_out.dtype),  # gradients of a chunk
@@ -256,11 +279,8 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         mesh=mesh,
     )
     def kernel(
-        rows_hbm,
-        table_rows_hbm,
-        positions_hbm,
-        slots_hbm,
-        run_offsets_hbm,
+        block_meta_hbm,
+        position_slots_hbm,
         lr_hbm,
         key_hbm,
         grad_out_hbm,
@@ -271,6 +291,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         offsets_vmem,
         rows_vmem,
         table_rows_vmem,
+        position_slots_vmem,
         positions_vmem,
         slots_vmem,
         grad_vmem,
@@ -278,6 +299,9 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         emb_vmem,
         momentum_vmem,
     ):
+        pltpu.sync_copy(lr_hbm, lr_vmem)
+        pltpu.sync_copy(key_hbm, key_vmem)
+
         @functools.partial(
             pltpu.emit_pipeline,
             grid=grid,
@@ -286,19 +310,18 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         )
         def _inner():
             lanes = jnp.arange(L, dtype=jnp.int32)
-            r0 = pl.multiple_of(
-                (pl.program_id(0) * num_subcores + pl.program_id(1)) * L, L
+            block = pl.program_id(0) * num_subcores + pl.program_id(1)
+            pltpu.sync_copy(
+                block_meta_hbm.at[pl.ds(pl.multiple_of(block * 4 * L, 4 * L), 4 * L)],
+                offsets_vmem,
             )
-            pltpu.sync_copy(run_offsets_hbm.at[pl.ds(r0, 2 * L)], offsets_vmem)
             start = plsc.load_gather(offsets_vmem, (jnp.zeros((L,), jnp.int32),))[0]
             end = plsc.load_gather(offsets_vmem, (jnp.full((L,), L, jnp.int32),))[0]
 
             @pl.when(start < end)
             def _block():
-                pltpu.sync_copy(lr_hbm, lr_vmem)
-                pltpu.sync_copy(key_hbm, key_vmem)
-                pltpu.sync_copy(rows_hbm.at[pl.ds(r0, L)], rows_vmem)
-                pltpu.sync_copy(table_rows_hbm.at[pl.ds(r0, L)], table_rows_vmem)
+                rows_vmem[...] = plsc.load_gather(offsets_vmem, (2 * L + lanes,))
+                table_rows_vmem[...] = plsc.load_gather(offsets_vmem, (3 * L + lanes,))
                 rows = plsc.Indices(rows_vmem, ignored_value=-1)
                 table_rows = plsc.Indices(table_rows_vmem, ignored_value=-1)
                 pltpu.sync_copy(emb_tables_hbm.at[table_rows], emb_vmem)
@@ -315,11 +338,18 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                 @pl.loop(0, (end - aligned + L - 1) // L)
                 def _chunk(i):
                     cs = pl.multiple_of(aligned + i * L, 8)
-                    pltpu.sync_copy(positions_hbm.at[pl.ds(cs, L)], positions_vmem)
-                    pltpu.sync_copy(slots_hbm.at[pl.ds(cs, L)], slots_vmem)
+                    pltpu.sync_copy(
+                        position_slots_hbm.at[pl.ds(cs, L)], position_slots_vmem
+                    )
+                    packed = position_slots_vmem[...]
+                    slots_vmem[...] = jax.lax.shift_right_logical(
+                        packed, jnp.int32(_SLOT_SHIFT)
+                    )
                     p = cs + lanes
                     positions_vmem[...] = jnp.where(
-                        (p >= start) & (p < end), positions_vmem[...], -1
+                        (p >= start) & (p < end),
+                        packed & jnp.int32((1 << _SLOT_SHIFT) - 1),
+                        -1,
                     )
                     pltpu.sync_copy(
                         grad_out_hbm.at[plsc.Indices(positions_vmem, ignored_value=-1)],
@@ -381,11 +411,8 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     weights_ref = jax.new_ref(emb_tables)
     momentum_ref = jax.new_ref(momentum)
     kernel(
-        unique_rows,
-        unique_table_rows,
-        positions,
-        slots,
-        run_offsets,
+        block_meta,
+        position_slots,
         lr_lanes,
         key_lanes,
         grad_out,
