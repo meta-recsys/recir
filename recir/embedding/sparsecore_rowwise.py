@@ -1157,62 +1157,22 @@ class SparseCoreRowwiseTables:
         key = ("block", stack, dim, chunk, np.dtype(out_dtype).name)
         if key in self._programs:
             return self._programs[key]
-        world, num_sc, axis = self._world, self._num_sc, self._axis
-        shards = world * num_sc
-        shard_size, rotation, offset = self._layout[stack]
-        cap = -(-chunk // shards) + 1
-        own = jnp.arange(num_sc, dtype=jnp.int32)
-        every = jnp.arange(world, dtype=jnp.int32)[:, None] * num_sc + own
-
-        def local_rows(u: jax.Array) -> jax.Array:
-            return own[None, :, None] * shard_size + u // shards + offset
+        owner_rows, assemble, receive = self._block_steps(stack, chunk)
+        axis = self._axis
 
         def export_local(table: jax.Array, ranges: jax.Array) -> jax.Array:
             table = table.reshape(table.shape[0], -1)
-            me = jax.lax.axis_index(axis).astype(jnp.int32)
-            # As a SparseCore owner: the rows each block device's chunk needs.
-            u, ok = _progressions(
-                ranges[:, None, 0],
-                ranges[:, None, 1],
-                jnp.mod(me * num_sc + own - rotation, shards)[None, :],
-                shards,
-                cap,
-            )
-            rows = jnp.clip(local_rows(u), 0, table.shape[0] - 1)
+            rows, ok = owner_rows(ranges)
+            rows = jnp.clip(rows, 0, table.shape[0] - 1)
             send = jnp.where(ok[..., None], table[rows], 0).astype(out_dtype)
-            recv = jax.lax.all_to_all(send, axis, 0, 0)
-            # As a block device: where each owner's rows land in my chunk.
-            lo, hi, pos0 = ranges[me, 0], ranges[me, 1], ranges[me, 2]
-            u, ok = _progressions(
-                lo, hi, jnp.mod(every - rotation, shards), shards, cap
-            )
-            pos = jnp.where(ok, pos0 + u - lo, chunk).reshape(-1)
-            out = jnp.zeros((chunk + 1, table.shape[1]), out_dtype)
-            return out.at[pos].set(recv.reshape(-1, table.shape[1]))[:chunk]
+            return assemble(send, ranges)
 
         def import_local(
             table: jax.Array, block: jax.Array, ranges: jax.Array
         ) -> jax.Array:
             flat = table.reshape(table.shape[0], -1)
-            me = jax.lax.axis_index(axis).astype(jnp.int32)
-            # As a block device: my chunk's rows for each SparseCore owner.
-            lo, hi, pos0 = ranges[me, 0], ranges[me, 1], ranges[me, 2]
-            u, ok = _progressions(
-                lo, hi, jnp.mod(every - rotation, shards), shards, cap
-            )
-            send = jnp.where(
-                ok[..., None], block[jnp.clip(pos0 + u - lo, 0, chunk - 1)], 0
-            )
-            recv = jax.lax.all_to_all(send, axis, 0, 0)
-            # As an owner: the local rows of what each block device sent.
-            u, ok = _progressions(
-                ranges[:, None, 0],
-                ranges[:, None, 1],
-                jnp.mod(me * num_sc + own - rotation, shards)[None, :],
-                shards,
-                cap,
-            )
-            rows = jnp.where(ok, local_rows(u), flat.shape[0]).reshape(-1)
+            recv, rows, ok = receive(block, ranges)
+            rows = jnp.where(ok, rows, flat.shape[0]).reshape(-1)
             flat = flat.at[rows].set(
                 recv.reshape(-1, flat.shape[1]).astype(flat.dtype), mode="drop"
             )
@@ -1243,6 +1203,61 @@ class SparseCoreRowwiseTables:
         )
         self._programs[key] = (export, import_)
         return self._programs[key]
+
+    def _block_steps(self, stack: str, chunk: int) -> Tuple[Any, Any, Any]:
+        """The per-device halves of moving one chunk of every device's id-order
+        block between it and ``stack``'s SparseCore layout (for `shard_map`):
+
+        - ``owner_rows(ranges)``: as a SparseCore owner, the local rows each block
+          device's chunk needs, [world, num_sc, cap], and which exist;
+        - ``assemble(send, ranges)``: all-to-all the owners' rows (in that order)
+          and place them in my chunk;
+        - ``receive(block, ranges)``: send my chunk's rows to their owners; as an
+          owner, the rows received and their local rows (``owner_rows``')."""
+        world, num_sc, axis = self._world, self._num_sc, self._axis
+        shards = world * num_sc
+        shard_size, rotation, offset = self._layout[stack]
+        cap = -(-chunk // shards) + 1
+        own = jnp.arange(num_sc, dtype=jnp.int32)
+        every = jnp.arange(world, dtype=jnp.int32)[:, None] * num_sc + own
+
+        def owner_rows(ranges: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            me = jax.lax.axis_index(axis).astype(jnp.int32)
+            u, ok = _progressions(
+                ranges[:, None, 0],
+                ranges[:, None, 1],
+                jnp.mod(me * num_sc + own - rotation, shards)[None, :],
+                shards,
+                cap,
+            )
+            return own[None, :, None] * shard_size + u // shards + offset, ok
+
+        def block_positions(ranges: jax.Array) -> Tuple[jax.Array, jax.Array]:
+            me = jax.lax.axis_index(axis).astype(jnp.int32)
+            lo, hi, pos0 = ranges[me, 0], ranges[me, 1], ranges[me, 2]
+            u, ok = _progressions(
+                lo, hi, jnp.mod(every - rotation, shards), shards, cap
+            )
+            return pos0 + u - lo, ok
+
+        def assemble(send: jax.Array, ranges: jax.Array) -> jax.Array:
+            dim = send.shape[-1]
+            recv = jax.lax.all_to_all(send, axis, 0, 0)
+            pos, ok = block_positions(ranges)
+            pos = jnp.where(ok, pos, chunk).reshape(-1)
+            out = jnp.zeros((chunk + 1, dim), send.dtype)
+            return out.at[pos].set(recv.reshape(-1, dim))[:chunk]
+
+        def receive(
+            block: jax.Array, ranges: jax.Array
+        ) -> Tuple[jax.Array, jax.Array, jax.Array]:
+            pos, ok = block_positions(ranges)
+            send = jnp.where(ok[..., None], block[jnp.clip(pos, 0, chunk - 1)], 0)
+            recv = jax.lax.all_to_all(send, axis, 0, 0)
+            rows, ok = owner_rows(ranges)
+            return recv, rows, ok
+
+        return owner_rows, assemble, receive
 
     def _chunking(self, table: str) -> Tuple[int, int]:
         block = self.block_rows(table)
