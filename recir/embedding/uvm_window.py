@@ -59,6 +59,8 @@ class WindowPlanner:
         self.slot_of_row = np.full(rows, -1, np.int32)
         self.row_of_slot = np.full(num_sc * w_sc, -1, np.int32)
         self.last_use = np.full(num_sc * w_sc, -1, np.int32)
+        # Per row, the index of one of its requests in the current plan.
+        self._claim = np.zeros(rows, np.int32)
 
     def plan(self, step: int, requests: np.ndarray) -> WindowPlan:
         """``requests``: [world * cap] physical rows any device wants at ``step``
@@ -66,8 +68,14 @@ class WindowPlanner:
         valid = requests >= 0
         rows = requests[valid]
         held = self.slot_of_row[rows]
-        self.last_use[held[held >= 0]] = step
-        missing = np.unique(rows[held < 0])
+        hit = held >= 0
+        self.last_use[held[hit]] = step
+        # Unique by claims rather than np.unique's hashing (half the plan):
+        # exactly one request of each row reads back its own index.
+        wanted = rows[~hit]
+        index = np.arange(wanted.size, dtype=np.int32)
+        self._claim[wanted] = index
+        missing = np.sort(wanted[self._claim[wanted] == index])
         bounds = np.searchsorted(
             missing, np.arange(1, self.num_sc, dtype=np.int64) * self.shard_size
         )
@@ -107,8 +115,11 @@ class WindowPlanner:
             self.last_use[slots] = step
             fill_slots.append(slots)
             fill_rows.append(new.astype(np.int32))
+        # Held rows keep their slots: they were used at this step, so none
+        # of them is evicted.
+        held[~hit] = self.slot_of_row[wanted]
         reply = np.full(requests.shape, -1, np.int32)
-        reply[valid] = self.slot_of_row[rows] - (rows // self.shard_size) * self.w_sc
+        reply[valid] = held - (rows // self.shard_size) * self.w_sc
 
         def cat(parts: List[np.ndarray]) -> np.ndarray:
             return np.concatenate(parts) if parts else np.zeros((0,), np.int32)

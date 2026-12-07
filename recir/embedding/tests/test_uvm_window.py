@@ -43,6 +43,8 @@ class WindowPlannerTest(unittest.TestCase):
 
             plan = planner.plan(step, requests)
 
+            # Each wanted row is filled once, however many senders request it.
+            self.assertEqual(np.unique(plan.fill_rows).size, plan.fill_rows.size)
             np.testing.assert_array_equal(window[plan.evict_slots], plan.evict_rows)
             window[plan.evict_slots] = -1
             self.assertTrue((window[plan.fill_slots] == -1).all())
