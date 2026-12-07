@@ -13,6 +13,7 @@ from concurrent.futures import Future
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 from typing import Any, List, NamedTuple, Tuple
 
@@ -317,6 +318,38 @@ class PrefetchTest(unittest.TestCase):
         self.assertEqual([], self.sc._prefetched)
         self.assertEqual(0.5, self.sc._step_inputs[1].result().fill)
 
+    def test_every_step_the_producer_runs_ahead_stays_prefetched(self) -> None:
+        """At ``RECIR_PREPROC_LOOKAHEAD=k`` the producer has k+1 un-consumed
+        prefetches outstanding when the oldest is looked up.
+
+        A fixed number of slots silently drops that oldest entry, so the
+        lookup misses, rebuilds the inputs inline on its own thread, and the
+        prefetch that the knob was raised to buy is paid for twice instead.
+        """
+        lookahead = 3
+        # 8 ids per batch, as the fixture's size key requires; overlapping
+        # windows give each one its own memory, as a real step's slices do.
+        batches = [{"f": self.ids[i * 2 : i * 2 + 8]} for i in range(lookahead + 1)]
+        with unittest.mock.patch.dict(
+            os.environ, {"RECIR_PREPROC_LOOKAHEAD": str(lookahead)}
+        ):
+            for batch in batches:
+                self.sc.prefetch(batch)
+            # The prefetches build on the single worker in order: a no-op
+            # queued behind them returns once every one has been built.
+            prefetcher = self.sc._prefetcher
+            assert prefetcher is not None
+            prefetcher.submit(lambda: None).result()
+            built_before = len(self.built)
+            self.sc.lookup(batches[0])
+
+        self.assertEqual(
+            built_before,
+            len(self.built),
+            f"the oldest of {lookahead + 1} outstanding prefetches was evicted, "
+            "so the lookup rebuilt its host inputs inline",
+        )
+
     def test_lookup_of_other_ids_builds_its_own_inputs(self) -> None:
         self.sc.prefetch({"f": self.ids[:8]})
         acts = self.sc.lookup({"f": self.ids[:8].copy()})
@@ -325,11 +358,11 @@ class PrefetchTest(unittest.TestCase):
         self.assertEqual(threading.main_thread().name, self.built[1][0])
         self.assertEqual(1, len(self.sc._prefetched))
 
-    def test_only_the_last_two_prefetches_are_kept(self) -> None:
-        for start in (0, 4, 8):
+    def test_only_the_last_three_prefetches_are_kept(self) -> None:
+        for start in (0, 2, 4, 6):
             self.sc.prefetch({"f": self.ids[start : start + 8]})
 
-        self.assertEqual([4, 8], [ids["f"][0] for ids, _, _ in self.sc._prefetched])
+        self.assertEqual([2, 4, 6], [ids["f"][0] for ids, _, _ in self.sc._prefetched])
 
     def test_prefetch_waits_for_a_lookup_to_build_the_program(self) -> None:
         self.sc._programs = {}
