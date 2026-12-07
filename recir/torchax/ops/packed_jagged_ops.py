@@ -594,13 +594,13 @@ def _packed_bmm(
                 ((values.shape[1] + 127) // 128) * 128,
                 min(512, ((weights.shape[2] + 127) // 128) * 128),
             ),
-            existing_out=jnp.zeros((lhs.shape[0], weights.shape[2]), jnp.float32),
             interpret=interpret,
         )[: values.shape[0]]
     return jnp.where(valid[:, None], out, 0)
 
 
 def _gmm_with_bias(lhs: Any, rhs: Any, bias: Any, sizes: Any, interpret: bool) -> Any:
+    """Grouped ``lhs @ rhs + bias``; rows outside every group are left unwritten."""
     m, k = lhs.shape
     n = rhs.shape[2]
     tm = _GROUP_TILE_ROWS
@@ -615,22 +615,8 @@ def _gmm_with_bias(lhs: Any, rhs: Any, bias: Any, sizes: Any, interpret: bool) -
     )
     input_dtype = common.select_input_dtype(lhs, rhs)
 
-    def kernel(
-        md: Any,
-        x: Any,
-        w: Any,
-        b: Any,
-        existing: Any,
-        out: Any,
-        acc: Any,
-    ) -> None:
+    def kernel(md: Any, x: Any, w: Any, b: Any, out: Any, acc: Any) -> None:
         tile = pl.program_id(1)
-        previous = jnp.maximum(tile - 1, 0)
-
-        @pl.when((tile == 0) | (md[2][tile] != md[2][previous]))
-        def initialize() -> None:
-            out[...] = existing[...]
-
         xx, ww = x[...], w[...]
         if k % tk:
             xx = jnp.where(jnp.arange(tk)[None, :] < k, xx.astype(jnp.float32), 0)
@@ -669,20 +655,18 @@ def _gmm_with_bias(lhs: Any, rhs: Any, bias: Any, sizes: Any, interpret: bool) -
                 pl.BlockSpec((tm, tk), lhs_index),
                 pl.BlockSpec((None, tk, tn), rhs_index),
                 pl.BlockSpec((None, 8, tn), bias_index),
-                out_spec,
             ],
             out_specs=out_spec,
             grid=((n + tn - 1) // tn, active_tiles),
             scratch_shapes=[pltpu.VMEM((tm, tn), jnp.float32)],
         ),
-        input_output_aliases={6: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "arbitrary")
         ),
         interpret=interpret,
     )
     aligned_bias = jnp.pad(bias[:, None, :], ((0, 0), (0, 7), (0, 0)))
-    return call(metadata, lhs, rhs, aligned_bias, jnp.zeros((m, n), jnp.float32))
+    return call(metadata, lhs, rhs, aligned_bias)
 
 
 def _packed_bmm_add(
@@ -721,7 +705,6 @@ def _packed_bmm_backward(
     if values.dtype == weights.dtype == jnp.bfloat16:
         grad = grad.astype(jnp.bfloat16)
     _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _pad_rows(jnp.where(valid[:, None], values, 0))
     grad = _pad_rows(jnp.where(valid[:, None], grad, 0))
     sizes = jnp.diff(offsets).astype(jnp.int32)
     with jax.enable_x64(False):
@@ -736,7 +719,6 @@ def _packed_bmm_backward(
                 min(1024, ((values.shape[1] + 127) // 128) * 128),
             ),
             transpose_rhs=True,
-            existing_out=jnp.zeros_like(lhs),
             interpret=interpret,
         )[: values.shape[0]]
         dw = _packed_weight_grad(
