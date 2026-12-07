@@ -99,7 +99,7 @@ def execute_policy(
 
 @contextlib.contextmanager
 def autocast(
-    device: Any, dtype: torch.dtype = torch.bfloat16, env: Any = None
+    device: Any, dtype: torch.dtype | None = torch.bfloat16, env: Any = None
 ) -> Iterator[None]:
     del device
     if env is None:
@@ -116,10 +116,9 @@ def jax_autocast_factory(
     dtype: torch.dtype = torch.bfloat16,
     enabled: bool = True,
 ) -> "contextlib.AbstractContextManager[None]":
-    """Autocast factory that routes shared call sites through torchax AMP."""
-    if not enabled:
-        return contextlib.nullcontext()
-    return autocast(device_type, dtype=dtype)
+    """Autocast factory that routes shared call sites through torchax AMP.
+    ``enabled=False`` clears an enclosing region's dtype, as ``torch.autocast`` does."""
+    return autocast(device_type, dtype=dtype if enabled else None)
 
 
 # https://github.com/pytorch/pytorch/blob/05faba40287cf7d8734da96cb2e904f39710bf29/aten/src/ATen/autocast_mode.cpp#L327

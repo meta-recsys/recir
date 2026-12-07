@@ -54,6 +54,16 @@ class AutocastTest(unittest.TestCase):
 
             self.assertTrue(torch.allclose(c.cpu(), c_cpu))
 
+    def test_disabled_factory_region_stays_fp32(self) -> None:
+        with self.env:
+            a = torch.randn(2, 2, device="jax")
+            with recir.torchax.amp.jax_autocast_factory("jax"):
+                with recir.torchax.amp.jax_autocast_factory("jax", enabled=False):
+                    inner = a @ a
+                outer = a @ a
+            self.assertEqual(inner.dtype, torch.float32)
+            self.assertEqual(outer.dtype, torch.bfloat16)
+
     def test_auto_cast_cat_stack_promote(self) -> None:
         # cat/stack use the PROMOTE policy and take a LIST of tensors as their
         # first arg. Regression for "'list' object has no attribute 'dtype'":
