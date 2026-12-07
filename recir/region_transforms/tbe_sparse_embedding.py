@@ -168,6 +168,8 @@ class _LookupSite:
     fqn: str
     offsets: fx.Node | None = None
     pooling: _PoolingMode = "none"
+    # A weighted pooled lookup's per-ID weights.
+    weights: fx.Node | None = None
 
 
 @dataclass(frozen=True)
@@ -408,6 +410,7 @@ def _rows_by_local_rank(bags_received: Sequence[int], local_size: int) -> list[i
 def route_row_block_pooled_indices(
     indices: torch.Tensor,
     lengths: torch.Tensor,
+    weights: torch.Tensor | None = None,
     *,
     num_embeddings: tuple[int, ...],
     ranks: range,
@@ -415,7 +418,7 @@ def route_row_block_pooled_indices(
     world_size: int,
     buckets: tuple[int, ...] | None = None,
 ) -> tuple[
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor | None, ...],
     tuple[torch.Tensor, ...],
     tuple[torch.Tensor, ...],
 ]:
@@ -435,10 +438,12 @@ def route_row_block_pooled_indices(
     MPZCH input distribution with ``input_hash_size=0`` sends them, for that
     rank to remap.
 
+    ``weights``, one per ID, travel with their IDs in one more all-to-all.
+
     Returns this rank's feature-major IDs and offsets, sources ordered by
-    (local rank, node), and, on the host, the bags it received from each rank
-    and the IDs it received of each feature, then the route-start and
-    route-continue pipeline boundaries.
+    (local rank, node), on the host the bags it received from each rank and the
+    IDs it received of each feature, and, with ``weights``, the IDs' weights;
+    then the route-start and route-continue pipeline boundaries.
     """
     feature_count = len(num_embeddings)
     local_size = len(ranks)
@@ -461,16 +466,19 @@ def route_row_block_pooled_indices(
         )
         # Like TorchRec's pooled input distribution, pooled bags need no
         # unbucketize permutation.
-        lengths, indices, _, _, _ = torch.ops.fbgemm.block_bucketize_sparse_features(
-            lengths,
-            indices,
-            bucketize_pos=False,
-            sequence=False,
-            block_sizes=block_sizes,
-            my_size=local_size,
-            max_B=batch_size,
-            total_num_blocks=total_num_blocks,
-            keep_orig_idx=buckets is not None,
+        lengths, indices, weights, _, _ = (
+            torch.ops.fbgemm.block_bucketize_sparse_features(
+                lengths,
+                indices,
+                bucketize_pos=False,
+                sequence=False,
+                block_sizes=block_sizes,
+                my_size=local_size,
+                weights=weights,
+                max_B=batch_size,
+                total_num_blocks=total_num_blocks,
+                keep_orig_idx=buckets is not None,
+            )
         )
     # Bucket `b` goes to rank `ranks.start + b`, every bucket with all bags.
     if buckets is None:
@@ -515,16 +523,29 @@ def route_row_block_pooled_indices(
     pending_indices = torch.ops._c10d_functional.all_to_all_single(
         indices, ids_received, ids_sent, group_name
     )
+    pending_weights = (
+        None
+        if weights is None
+        else torch.ops._c10d_functional.all_to_all_single(
+            weights, ids_received, ids_sent, group_name
+        )
+    )
     received_lengths = torch.ops._c10d_functional.wait_tensor(pending_lengths)
     received_indices = torch.ops._c10d_functional.wait_tensor(pending_indices)
     source_to_feature = torch.ops.recir.pooled_source_to_feature_permute(
         received_lengths, received_bags, feature_count, local_size
-    )
+    ).to(torch.int32)
     local_lengths, local_indices = torch.ops.recir.permute_sparse_data_1d(
-        source_to_feature.to(torch.int32), received_lengths, received_indices
+        source_to_feature, received_lengths, received_indices
     )
     local_offsets = torch.cat((local_lengths.new_zeros((1,)), local_lengths)).cumsum(
         dim=0
+    )
+    routed: tuple[torch.Tensor | None, ...] = (
+        local_indices,
+        local_offsets,
+        bags_received_cpu,
+        feature_ids_received_cpu,
     )
     start_boundary: tuple[torch.Tensor, ...] = (
         pending_lengths,
@@ -534,12 +555,18 @@ def route_row_block_pooled_indices(
         ids_received_cpu,
     )
     if feature_ids_received_cpu is not None:
-        start_boundary = (*start_boundary, feature_ids_received_cpu)
-    return (
-        (local_indices, local_offsets, bags_received_cpu, feature_ids_received_cpu),
-        start_boundary,
-        (pending_indices, received_lengths),
-    )
+        start_boundary += (feature_ids_received_cpu,)
+    continue_boundary: tuple[torch.Tensor, ...] = (pending_indices, received_lengths)
+    if weights is not None and pending_weights is not None:
+        _, local_weights = torch.ops.recir.permute_sparse_data_1d(
+            source_to_feature,
+            received_lengths,
+            torch.ops._c10d_functional.wait_tensor(pending_weights),
+        )
+        routed += (local_weights,)
+        start_boundary += (weights,)
+        continue_boundary += (pending_weights,)
+    return routed, start_boundary, continue_boundary
 
 
 def _received_feature_counts(
@@ -706,7 +733,10 @@ def _pooled_lookup_site(
         raise ValueError("TBE sparse transform requires one-dimensional IDs.")
     if not isinstance(offsets, fx.Node) or len(offsets.meta["val"].shape) != 1:
         raise ValueError("TBE pooled transform requires one-dimensional offsets.")
-    mode = _embedding_bag_mode(node)
+    mode = _embedding_bag_mode(node, allow_weights=True)
+    weights = _node_argument(node, "per_sample_weights")
+    if weights is not None and not isinstance(weights, fx.Node):
+        raise ValueError("TBE weighted lookups need per-sample weights tensors.")
     outputs = [
         user
         for user in node.users
@@ -724,6 +754,7 @@ def _pooled_lookup_site(
         fqn,
         offsets,
         "sum" if mode == 0 else "mean",
+        weights,
     )
 
 
@@ -951,6 +982,7 @@ def _lookup_dependencies(sites: Sequence[_LookupSite]) -> set[fx.Node]:
     relevant: set[fx.Node] = set()
     pending = [site.indices for site in sites]
     pending.extend(site.offsets for site in sites if site.offsets is not None)
+    pending.extend(site.weights for site in sites if site.weights is not None)
     while pending:
         node = pending.pop()
         if node in relevant:
@@ -1067,11 +1099,12 @@ def _table_row_wise_group_names(
 class TBESparseEmbeddingTransform(RegionTransform):
     """Use grouped local TBE while retaining sparse collectives in the graph.
 
-    Supports unpooled and SUM/MEAN pooled one-dimensional feature ID tensors
-    with Exact RowWiseAdagrad and no weight decay. Compatible lookup sites are
-    grouped by placement, pooling shape, dtype, device, embedding dimension,
-    storage location, and optimizer settings, and pooled sites also by the KJT
-    they look up, as DMP builds one TBE per sharded EBC.
+    Supports unpooled, SUM/MEAN pooled and weighted SUM pooled one-dimensional
+    feature ID tensors with Exact RowWiseAdagrad and no weight decay. Compatible
+    lookup sites are grouped by placement, pooling shape, weighting, dtype,
+    device, embedding dimension, storage location, and optimizer settings, and
+    pooled sites also by the KJT they look up, as DMP builds one TBE per sharded
+    EBC.
 
     Pooled table-row-wise tables split their rows over the ranks of one node,
     as the plan's ``table_row_wise_group_size`` defines nodes; the transform
@@ -1413,6 +1446,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 if sharding_type == EmbeddingShardingType.TABLE_WISE
                 else site.pooling != "none",
                 bag_source,
+                site.weights is not None,
                 parameter.device,
                 parameter.dtype,
                 int(parameter.shape[1]),
@@ -1579,12 +1613,10 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites, key=lambda site: node_positions[site.output]
         ).output
         if any(
-            node_positions[site.indices] >= node_positions[insertion_target]
-            or (
-                site.offsets is not None
-                and node_positions[site.offsets] >= node_positions[insertion_target]
-            )
+            node_positions[node] >= node_positions[insertion_target]
             for site in sites
+            for node in (site.indices, site.offsets, site.weights)
+            if node is not None
         ):
             raise RuntimeError("TBE feature inputs must be available before the group.")
         if is_pooled and any(site.offsets is None for site in sites):
@@ -1603,6 +1635,9 @@ class TBESparseEmbeddingTransform(RegionTransform):
             kwargs["metadata"] = tuple(
                 _node_argument(remap, "metadata") for remap in remaps
             )
+        # Grouping keeps weighted and unweighted lookups apart.
+        if sites[0].weights is not None:
+            kwargs["weights"] = tuple(site.weights for site in sites)
         with gm.graph.inserting_before(insertion_target):
             if is_pooled:
                 grouped_output = gm.graph.call_module(
@@ -2056,6 +2091,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         raw IDs ahead of its remap instead, so that each rank remaps the IDs of
         its own buckets."""
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
+        packed_weights = _node_argument(forward, "per_sample_weights")
         # An MPZCH group looks up the rows that its remap returns.
         entry_node, route_ids = forward, packed_indices
         if group.mpzch_buckets is not None:
@@ -2076,6 +2112,9 @@ class TBESparseEmbeddingTransform(RegionTransform):
         # The unpooled dedup path reconstructs one output row per original ID.
         # Pooled routing must preserve per-bag membership instead, so it routes
         # every ID until a bag-aware reverse mapping is available.
+        route_inputs = [route_ids, source_lengths]
+        if isinstance(packed_weights, fx.Node):
+            route_inputs.append(packed_weights)
         route_output, route_nodes = _inline_before(
             gm,
             entry_node,
@@ -2087,7 +2126,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 world_size=self.world_size,
                 buckets=group.mpzch_buckets,
             ),
-            (route_ids, source_lengths),
+            route_inputs,
         )
         output, start_boundary, continue_boundary = route_output
         start_nodes = _dependency_closure(start_boundary, route_nodes)
@@ -2097,15 +2136,19 @@ class TBESparseEmbeddingTransform(RegionTransform):
         graph_nodes = set(gm.graph.nodes)
         preprocess_nodes = {
             node
-            for node in _dependency_closure(
-                (route_ids, source_lengths), graph_nodes - route_nodes
-            )
+            for node in _dependency_closure(route_inputs, graph_nodes - route_nodes)
             if node.op not in ("placeholder", "get_attr")
         }
         mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
         mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
         mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
-        received_indices, local_offsets, received_bags, feature_ids_received = output
+        (
+            received_indices,
+            local_offsets,
+            received_bags,
+            feature_ids_received,
+            *received_weights,
+        ) = output
         if entry_node is forward:
             lookup_nodes = self._replace_forward_inputs(
                 gm,
@@ -2114,6 +2157,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 packed_offsets,
                 received_indices,
                 local_offsets,
+                *received_weights,
             )
         else:
             if not isinstance(feature_ids_received, fx.Node):
@@ -2216,9 +2260,12 @@ class TBESparseEmbeddingTransform(RegionTransform):
         old_offsets: fx.Node,
         new_indices: fx.Node,
         new_offsets: fx.Node,
+        new_weights: fx.Node | None = None,
     ) -> set[fx.Node]:
         _set_node_argument(forward, "indices", new_indices)
         _set_node_argument(forward, "offsets", new_offsets)
+        if new_weights is not None:
+            _set_node_argument(forward, "per_sample_weights", new_weights)
         _refresh_value(forward)
         lookup_nodes = {forward}
         for node in tuple(gm.graph.nodes):

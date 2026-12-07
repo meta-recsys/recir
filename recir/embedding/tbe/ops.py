@@ -363,6 +363,7 @@ def tbe_forward(
     indices: torch.Tensor,
     offsets: torch.Tensor,
     pooled: bool,
+    per_sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del state_token, autograd_placeholder
     group = _get_tbe_group(handle)
@@ -404,7 +405,7 @@ def tbe_forward(
         with stateless._reparametrize_module(group.tbe, state):
             group.tbe.iter_cpu = iter_cpu
             group.tbe.learning_rate_tensor = learning_rate
-            output = group._forward_impl(indices, offsets)
+            output = group._forward_impl(indices, offsets, per_sample_weights)
     context_id = next(_NEXT_CONTEXT)
     _TBE_CONTEXTS[context_id] = (handle, output)
     context = torch.tensor(context_id, dtype=torch.int64, device="cpu")
@@ -421,8 +422,9 @@ def _fake_tbe_forward(
     indices: torch.Tensor,
     offsets: torch.Tensor,
     pooled: bool,
+    per_sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del state_token, autograd_placeholder, tbe_state, learning_rate
+    del state_token, autograd_placeholder, tbe_state, learning_rate, per_sample_weights
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
         raise RuntimeError("TBE pooling metadata does not match the registered group.")
@@ -527,7 +529,13 @@ class TBEFunction(torch.autograd.Function):
         indices: torch.Tensor,
         offsets: torch.Tensor,
         pooled: bool,
+        per_sample_weights: torch.Tensor | None,
     ) -> torch.Tensor:
+        if ctx.needs_input_grad[8]:
+            raise NotImplementedError(
+                "TBE per-sample weights must not require grad: TBE computes no "
+                "weight gradient."
+            )
         output, context = tbe_forward(
             handle,
             state_token,
@@ -537,6 +545,7 @@ class TBEFunction(torch.autograd.Function):
             indices,
             offsets,
             pooled,
+            per_sample_weights,
         )
         ctx.handle = handle
         ctx.tbe_state = tbe_state
@@ -555,4 +564,4 @@ class TBEFunction(torch.autograd.Function):
             context,
             grad_outputs[0].contiguous(),
         )
-        return None, None, None, None, None, None, None, None
+        return None, None, None, None, None, None, None, None, None

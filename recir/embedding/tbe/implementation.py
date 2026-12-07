@@ -178,6 +178,21 @@ def _mpzch_remaps(
     return remaps
 
 
+def _pack_weights(
+    feature_indices: Sequence[torch.Tensor],
+    weights: Sequence[torch.Tensor] | None,
+) -> torch.Tensor | None:
+    """Each feature's per-ID ``weights``, packed as its IDs are."""
+    if weights is None:
+        return None
+    if len(weights) != len(feature_indices) or any(
+        feature_weights.shape != ids.shape
+        for feature_weights, ids in zip(weights, feature_indices)
+    ):
+        raise ValueError("Weighted local TBE needs one weight per ID of each feature.")
+    return torch.cat(tuple(weights))
+
+
 def _validate_pooled_offset_spans(
     feature_indices: Sequence[torch.Tensor],
     feature_offsets: Sequence[torch.Tensor],
@@ -204,9 +219,10 @@ class LocalTBEGroup(torch.nn.Module):
 
     The main interface accepts one routed ID tensor per feature. Unpooled groups
     return one embedding per ID. SUM groups also accept one offsets tensor per
-    feature and return one embedding per bag. ``forward_flat`` exposes TBE's
-    native packed ``indices`` and ``offsets`` interface for lower-level callers.
-    ``segments_per_feature`` controls only unpooled no-bag work subdivision.
+    feature and return one embedding per bag, and may take one FP32 weight per
+    ID. ``forward_flat`` exposes TBE's native packed ``indices`` and ``offsets``
+    interface for lower-level callers. ``segments_per_feature`` controls only
+    unpooled no-bag work subdivision.
 
     The module owns embedding weights and RowWiseAdagrad state. Its backward
     updates touched rows inside FBGEMM; callers must not put these weights in a
@@ -347,12 +363,15 @@ class LocalTBEGroup(torch.nn.Module):
         feature_offsets: Sequence[torch.Tensor] | None = None,
         identities: Sequence[torch.Tensor] | None = None,
         metadata: Sequence[torch.Tensor] | None = None,
+        weights: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Pack per-feature routed IDs into one grouped local lookup.
 
         Pooled callers provide canonical ``include_last_offset=True`` offsets
         spanning each corresponding ID tensor. RecIR's EBC tracing and routing
         paths construct that representation before calling this module.
+        Weighted SUM callers also provide each feature's per-ID ``weights``,
+        which scale the lookups and get no gradient.
 
         A group of MPZCH tables takes raw IDs and each table's MPZCH
         ``identities`` and TTL ``metadata``, which its remap updates.
@@ -386,6 +405,7 @@ class LocalTBEGroup(torch.nn.Module):
                     "Pooled local TBE features must have the same number of bags."
                 )
             _validate_pooled_offset_spans(feature_indices, feature_offsets)
+            flat_weights = _pack_weights(feature_indices, weights)
             packed_lengths = torch.cat(
                 tuple(offsets[1:] - offsets[:-1] for offsets in feature_offsets)
             )
@@ -403,11 +423,13 @@ class LocalTBEGroup(torch.nn.Module):
                     self._recir_state_token,
                     self._tbe_state(),
                 )
-            flat_output = self.forward_flat(flat_indices, packed_offsets)
+            flat_output = self.forward_flat(flat_indices, packed_offsets, flat_weights)
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
 
-        if feature_offsets is not None:
-            raise ValueError("Unpooled local TBE does not accept feature offsets.")
+        if feature_offsets is not None or weights is not None:
+            raise ValueError(
+                "Unpooled local TBE does not accept feature offsets or weights."
+            )
         feature_lengths = [indices.shape[0] for indices in feature_indices]
         flat_indices = torch.cat(tuple(feature_indices))
         offsets = nobag_tbe_offsets(
@@ -425,9 +447,13 @@ class LocalTBEGroup(torch.nn.Module):
     ) -> torch.Tensor:
         """Run a grouped local lookup with TBE-native flat inputs."""
         if per_sample_weights is not None:
-            raise NotImplementedError(
-                "ReCIR TBE custom ops do not yet support per-sample weights."
-            )
+            if self.pooling_mode != "sum" or per_sample_weights.dtype != torch.float32:
+                # FBGEMM takes FP32 weights whatever the tables' dtype.
+                raise ValueError(
+                    "Local TBE per-sample weights must be FP32, with SUM pooling."
+                )
+            if per_sample_weights.shape != indices.shape:
+                raise ValueError("Weighted local TBE needs one weight per ID.")
         return TBEFunction.apply(
             self._recir_handle,
             self._recir_state_token,
@@ -437,6 +463,7 @@ class LocalTBEGroup(torch.nn.Module):
             indices,
             offsets,
             self.pooling_mode != "none",
+            per_sample_weights,
         )
 
     @torch.no_grad()
@@ -500,11 +527,12 @@ class LocalTBEGroup(torch.nn.Module):
         self,
         indices: torch.Tensor,
         offsets: torch.Tensor,
+        per_sample_weights: torch.Tensor | None,
     ) -> torch.Tensor:
         return self.tbe(
             indices=indices,
             offsets=offsets,
-            per_sample_weights=None,
+            per_sample_weights=per_sample_weights,
         )
 
     @torch.no_grad()

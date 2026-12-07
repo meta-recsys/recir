@@ -10,7 +10,7 @@
 
 Each rank keeps its row block of every table, runs the transform's inner
 rewrite, joint trace and routing, and executes one training step. Outputs and
-updated rows are checked against TorchRec's EBC trained with row-wise Adagrad
+updated rows are checked against TorchRec's EBCs trained with row-wise Adagrad
 on the global batch. Each process group's members must issue the same
 collectives.
 """
@@ -57,6 +57,14 @@ _TWO_NODE_TABLES: _Tables = {
     "owned2": (4, PoolingType.MEAN, EmbeddingShardingType.TABLE_WISE, 0),
     "spread": (11, PoolingType.SUM, EmbeddingShardingType.ROW_WISE, 0),
 }
+# The tables of a weighted EBC on the same nodes. `w_n1`'s one row leaves rank 3
+# an empty block.
+_WEIGHTED_TWO_NODE_TABLES: _Tables = {
+    "w_n0": (5, PoolingType.SUM, EmbeddingShardingType.TABLE_ROW_WISE, 0),
+    "w_n1": (1, PoolingType.SUM, EmbeddingShardingType.TABLE_ROW_WISE, 1),
+    "w_owned": (6, PoolingType.SUM, EmbeddingShardingType.TABLE_WISE, 2),
+    "w_spread": (7, PoolingType.SUM, EmbeddingShardingType.ROW_WISE, 0),
+}
 # One row-wise group: `full` covers MEAN over row-wise, `short`'s 3 rows leave
 # rank 3 an empty block.
 _ROW_WISE_TABLES: _Tables = {
@@ -74,28 +82,54 @@ _BATCH_SIZES: tuple[tuple[int, ...], ...] = (
 _Batch = tuple[torch.Tensor, ...]
 
 
+def _ebc(tables: _Tables, is_weighted: bool) -> EmbeddingBagCollection:
+    return EmbeddingBagCollection(
+        tables=[
+            EmbeddingBagConfig(
+                name=name,
+                embedding_dim=_DIM,
+                num_embeddings=rows,
+                feature_names=[name],
+                pooling=pooling,
+            )
+            for name, (rows, pooling, _placement, _slot) in tables.items()
+        ],
+        is_weighted=is_weighted,
+        device=torch.device("cpu"),
+    )
+
+
 class _Model(nn.Module):
-    def __init__(self, tables: _Tables) -> None:
+    """An EBC of ``tables`` and, with ``weighted_tables``, a weighted EBC of
+    those, whose outputs follow."""
+
+    def __init__(self, tables: _Tables, weighted_tables: _Tables) -> None:
         super().__init__()
         self.feature_keys: list[str] = list(tables)
-        self.ebc = EmbeddingBagCollection(
-            tables=[
-                EmbeddingBagConfig(
-                    name=name,
-                    embedding_dim=_DIM,
-                    num_embeddings=rows,
-                    feature_names=[name],
-                    pooling=pooling,
-                )
-                for name, (rows, pooling, _placement, _slot) in tables.items()
-            ],
-            device=torch.device("cpu"),
+        self.weighted_keys: list[str] = list(weighted_tables)
+        self.ebc: EmbeddingBagCollection = _ebc(tables, is_weighted=False)
+        self.weighted_ebc: EmbeddingBagCollection | None = (
+            _ebc(weighted_tables, is_weighted=True) if weighted_tables else None
         )
 
-    def forward(self, values: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        return self.ebc(
+    def forward(
+        self, values: torch.Tensor, lengths: torch.Tensor, *weighted: torch.Tensor
+    ) -> torch.Tensor:
+        pooled = self.ebc(
             KeyedJaggedTensor(keys=self.feature_keys, values=values, lengths=lengths)
         ).values()
+        if self.weighted_ebc is None:
+            return pooled
+        weighted_values, weighted_lengths, weights = weighted
+        scored = self.weighted_ebc(
+            KeyedJaggedTensor(
+                keys=self.weighted_keys,
+                values=weighted_values,
+                lengths=weighted_lengths,
+                weights=weights,
+            )
+        ).values()
+        return torch.cat((pooled, scored), dim=1)
 
 
 def _plan(model: nn.Module, tables: _Tables) -> EmbeddingShardingPlan:
@@ -117,20 +151,37 @@ def _plan(model: nn.Module, tables: _Tables) -> EmbeddingShardingPlan:
     )
 
 
-def _batch(rank: int, sizes: tuple[int, ...], seed: int, tables: _Tables) -> _Batch:
-    """``rank``'s IDs and lengths, and the coefficients its loss weighs the
-    outputs by."""
+def _batch(
+    rank: int,
+    sizes: tuple[int, ...],
+    seed: int,
+    tables: _Tables,
+    weighted_tables: _Tables,
+) -> _Batch:
+    """``rank``'s IDs and lengths, then with ``weighted_tables`` their IDs,
+    lengths and weights, and the coefficients its loss weighs the outputs by."""
     batch = sizes[rank]
     generator = torch.Generator().manual_seed(100 * seed + rank)
-    ids, lengths = [], []
-    for rows, _pooling, _placement, _slot in tables.values():
-        feature_lengths = torch.randint(0, 4, (batch,), generator=generator)
-        lengths.append(feature_lengths)
-        ids.append(
-            torch.randint(0, rows, (int(feature_lengths.sum()),), generator=generator)
-        )
-    coefficients = torch.randn(batch, len(tables) * _DIM, generator=generator)
-    return torch.cat(ids), torch.cat(lengths), coefficients
+
+    def features(of: _Tables) -> tuple[torch.Tensor, torch.Tensor]:
+        ids, lengths = [], []
+        for rows, _pooling, _placement, _slot in of.values():
+            feature_lengths = torch.randint(0, 4, (batch,), generator=generator)
+            lengths.append(feature_lengths)
+            ids.append(
+                torch.randint(
+                    0, rows, (int(feature_lengths.sum()),), generator=generator
+                )
+            )
+        return torch.cat(ids), torch.cat(lengths)
+
+    inputs = features(tables)
+    if weighted_tables:
+        weighted_ids, weighted_lengths = features(weighted_tables)
+        weights = torch.rand(weighted_ids.numel(), generator=generator) + 0.5
+        inputs += (weighted_ids, weighted_lengths, weights)
+    width = (len(tables) + len(weighted_tables)) * _DIM
+    return *inputs, torch.randn(batch, width, generator=generator)
 
 
 def _shard(model: nn.Module, plan: EmbeddingShardingPlan, rank: int) -> dict[str, int]:
@@ -156,6 +207,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         world_size: int,
         store_path: str,
         tables: _Tables,
+        weighted_tables: _Tables,
         two_nodes: bool,
     ) -> None:
         # A file store rather than `MASTER_PORT`: ports picked per test can
@@ -169,7 +221,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         )
         try:
             for step, sizes in enumerate(_BATCH_SIZES):
-                cls._check_step(rank, step, sizes, tables, two_nodes)
+                cls._check_step(rank, step, sizes, tables, weighted_tables, two_nodes)
         finally:
             dist.destroy_process_group()
 
@@ -180,19 +232,20 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         step: int,
         sizes: tuple[int, ...],
         tables: _Tables,
+        weighted_tables: _Tables,
         two_nodes: bool,
     ) -> None:
         test = unittest.TestCase()
         torch.manual_seed(0)
-        reference = _Model(tables)
-        model = _Model(tables)
+        reference = _Model(tables, weighted_tables)
+        model = _Model(tables, weighted_tables)
         reference.load_state_dict(model.state_dict())
-        plan = _plan(model, tables)
+        plan = _plan(model, tables | weighted_tables)
         num_rows = _shard(model, plan, rank)
-        test.assertEqual(patch_ebc_for_tracing(model), 1)
+        test.assertEqual(patch_ebc_for_tracing(model), 1 + bool(weighted_tables))
         fqns = tuple(name for name, _ in model.named_parameters())
         weights = tuple(parameter for _, parameter in model.named_parameters())
-        *inputs, coefficients = _batch(rank, sizes, step, tables)
+        *inputs, coefficients = _batch(rank, sizes, step, tables, weighted_tables)
 
         def forward(*args: torch.Tensor) -> torch.Tensor:
             return torch.func.functional_call(
@@ -257,7 +310,9 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         optimizer.zero_grad()
         losses, expected = [], []
         for source in range(_WORLD_SIZE):
-            *source_inputs, source_coefficients = _batch(source, sizes, step, tables)
+            *source_inputs, source_coefficients = _batch(
+                source, sizes, step, tables, weighted_tables
+            )
             source_output = reference(*source_inputs)
             expected.append(source_output.detach().clone())
             losses.append((source_output * source_coefficients).sum())
@@ -329,6 +384,19 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                 world_size=_WORLD_SIZE,
                 store_path=os.path.join(directory, "store"),
                 tables=_TWO_NODE_TABLES,
+                weighted_tables={},
+                two_nodes=True,
+            )
+
+    @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
+    def test_weighted_step_matches_torchrec_on_the_global_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            self._run_multi_process_test(
+                callable=self._run,
+                world_size=_WORLD_SIZE,
+                store_path=os.path.join(directory, "store"),
+                tables=_TWO_NODE_TABLES,
+                weighted_tables=_WEIGHTED_TWO_NODE_TABLES,
                 two_nodes=True,
             )
 
@@ -342,5 +410,6 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                 world_size=_WORLD_SIZE,
                 store_path=os.path.join(directory, "store"),
                 tables=_ROW_WISE_TABLES,
+                weighted_tables={},
                 two_nodes=False,
             )
