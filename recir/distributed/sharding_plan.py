@@ -9,6 +9,18 @@ from enum import Enum
 from typing import Dict, Set
 
 
+def row_wise_block_rows(num_rows: int, world_size: int) -> int:
+    """Rows per rank in a row-wise placement, as TorchRec computes them."""
+    return (num_rows + world_size - 1) // world_size
+
+
+def row_wise_local_rows(num_rows: int, world_size: int, rank: int) -> int:
+    """Rows ``rank`` owns. Trailing ranks own fewer, possibly zero, rows
+    (13 rows on 8 ranks: 2,2,2,2,2,2,1,0)."""
+    block_rows = row_wise_block_rows(num_rows, world_size)
+    return max(0, min(block_rows, num_rows - rank * block_rows))
+
+
 class EmbeddingShardingType(Enum):
     """Sharding strategy for an embedding table's weight parameter.
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import operator
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate
@@ -29,8 +29,18 @@ import torch.distributed._functional_collectives as funcol
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
-from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable, nobag_tbe_offsets
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_wise_block_rows,
+    row_wise_local_rows,
+)
+from recir.embedding.tbe.local import (
+    keep_table_parameter_in_sync,
+    LocalTBEGroup,
+    LocalTBETable,
+    nobag_tbe_offsets,
+)
 from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
 from recir.pipeline import mark_pipeline_region
 from recir.pipeline_strategies import PipelineRegion
@@ -130,6 +140,7 @@ class _LookupSite:
     fqn: str
     offsets: fx.Node | None = None
     pooling: _PoolingMode = "none"
+    weights: fx.Node | None = None
 
 
 @dataclass(frozen=True)
@@ -150,15 +161,6 @@ def _as_float(value: object, name: str) -> float:
         # This runs once during compilation, not in the training loop.
         return float(value.detach().to(device="cpu").item())
     return float(value)  # pyre-ignore[6]
-
-
-def _row_wise_block_size(num_rows: int, world_size: int) -> int:
-    return (num_rows + world_size - 1) // world_size
-
-
-def _row_wise_local_rows(num_rows: int, world_size: int, rank: int) -> int:
-    block_size = _row_wise_block_size(num_rows, world_size)
-    return max(0, min(block_size, num_rows - rank * block_size))
 
 
 def route_row_wise_indices_grouped(
@@ -219,7 +221,7 @@ def route_row_wise_indices_grouped(
         )
     block_sizes = torch.stack(
         tuple(
-            packed_indices.new_full((), _row_wise_block_size(rows, world_size))
+            packed_indices.new_full((), row_wise_block_rows(rows, world_size))
             for rows in num_embeddings
         )
     )
@@ -377,7 +379,9 @@ def _exchange_pooled_indices(
     received_count_splits: list[int],
     group_name: str,
     world_size: int,
-) -> torch.Tensor:
+    bucketized_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Send IDs, and optionally their weights, to their owner ranks."""
     send_splits = send_counts.reshape(world_size, -1).sum(dim=1)
     receive_splits = torch.stack(
         tuple(
@@ -400,7 +404,17 @@ def _exchange_pooled_indices(
         send_split_list,
         group_name,
     )
-    return received_indices
+    received_weights = (
+        None
+        if bucketized_weights is None
+        else torch.ops._c10d_functional.all_to_all_single(
+            bucketized_weights,
+            receive_split_list,
+            send_split_list,
+            group_name,
+        )
+    )
+    return received_indices, received_weights
 
 
 def _pooled_value_splits(
@@ -506,25 +520,30 @@ def route_table_wise_pooled_gradients_grouped(
 def route_row_wise_pooled_indices_grouped(
     packed_indices: torch.Tensor,
     packed_offsets: torch.Tensor,
+    packed_weights: torch.Tensor | None = None,
     *,
     num_embeddings: tuple[int, ...],
     group_name: str,
     world_size: int,
 ) -> tuple[
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, ...],
     tuple[torch.Tensor, ...],
     tuple[torch.Tensor, ...],
 ]:
-    """Route pooled IDs while preserving every feature and bag boundary."""
+    """Route pooled IDs while preserving every feature and bag boundary.
+
+    Per-sample weights, when given, travel with their IDs; the routed weights
+    follow the four routed tensors in the first output.
+    """
     feature_count = len(num_embeddings)
     packed_lengths = packed_offsets[1:] - packed_offsets[:-1]
     block_sizes = torch.stack(
         tuple(
-            packed_indices.new_full((), _row_wise_block_size(rows, world_size))
+            packed_indices.new_full((), row_wise_block_rows(rows, world_size))
             for rows in num_embeddings
         )
     )
-    send_counts, bucketized_indices, _bucketize_permute, _unbucketize_permute = (
+    send_counts, bucketized_indices, bucketize_permute, _unbucketize_permute = (
         torch.ops.recir.bucketize_sparse_features(
             packed_lengths,
             packed_indices,
@@ -546,23 +565,24 @@ def route_row_wise_pooled_indices_grouped(
         world_size,
     )
     received_counts = torch.ops._c10d_functional.wait_tensor(pending_received_counts)
-    pending_received_indices = _exchange_pooled_indices(
+    pending_received_indices, pending_received_weights = _exchange_pooled_indices(
         bucketized_indices,
         send_counts,
         received_counts,
         received_count_splits,
         group_name,
         world_size,
+        None if packed_weights is None else packed_weights[bucketize_permute],
     )
     received_indices = torch.ops._c10d_functional.wait_tensor(pending_received_indices)
     source_to_feature = torch.ops.recir.pooled_source_to_feature_permute(
         received_counts,
         batch_sizes,
         feature_count,
-    )
+    ).to(torch.int32)
     feature_major_counts, feature_major_indices = (
         torch.ops.recir.permute_sparse_data_1d(
-            source_to_feature.to(torch.int32),
+            source_to_feature,
             received_counts,
             received_indices,
         )
@@ -570,15 +590,28 @@ def route_row_wise_pooled_indices_grouped(
     local_offsets = torch.cat(
         (feature_major_counts.new_zeros((1,)), feature_major_counts)
     ).cumsum(dim=0)
+    routed: tuple[torch.Tensor, ...] = (
+        feature_major_indices,
+        local_offsets,
+        cpu_segment_splits,
+        uniform_batch_per_rank,
+    )
+    continue_boundary: tuple[torch.Tensor, ...] = (
+        pending_received_indices,
+        received_counts,
+    )
+    if pending_received_weights is not None:
+        _, feature_major_weights = torch.ops.recir.permute_sparse_data_1d(
+            source_to_feature,
+            received_counts,
+            torch.ops._c10d_functional.wait_tensor(pending_received_weights),
+        )
+        routed += (feature_major_weights,)
+        continue_boundary += (pending_received_weights,)
     return (
-        (
-            feature_major_indices,
-            local_offsets,
-            cpu_segment_splits,
-            uniform_batch_per_rank,
-        ),
+        routed,
         (pending_received_counts, bucketized_indices, cpu_segment_splits),
-        (pending_received_indices, received_counts),
+        continue_boundary,
     )
 
 
@@ -721,7 +754,8 @@ def _pooled_lookup_site(
         raise ValueError("TBE sparse transform requires one-dimensional IDs.")
     if not isinstance(offsets, fx.Node) or len(offsets.meta["val"].shape) != 1:
         raise ValueError("TBE pooled transform requires one-dimensional offsets.")
-    mode = _embedding_bag_mode(node)
+    mode = _embedding_bag_mode(node, allow_weights=True)
+    weights = cast(fx.Node | None, _node_argument(node, 6, "per_sample_weights", None))
     outputs = [
         user
         for user in node.users
@@ -739,7 +773,43 @@ def _pooled_lookup_site(
         fqn,
         offsets,
         "sum" if mode == 0 else "mean",
+        weights,
     )
+
+
+def _bag_count_key(site: _LookupSite) -> object:
+    """Identify a site's bag count (None for unpooled sites, which have no
+    offsets); grouped pooled routing assumes one bag count for every feature in
+    the group.
+
+    Sites share a key only when the shape environment proves their bag counts
+    equal. Tracing must therefore give independent batch dimensions distinct
+    sizes: duck shaping assigns equal-sized trace inputs one symbol.
+    """
+    if site.offsets is None:
+        return None
+    size = site.offsets.meta["val"].shape[0]
+    if not isinstance(size, torch.SymInt):
+        return size
+    shape_env = size.node.shape_env
+    return size.node.expr if shape_env is None else shape_env.simplify(size.node.expr)
+
+
+def _raise_on_split_tables(groups: Iterable[Sequence[_LookupSite]]) -> None:
+    """Raise unless all lookups of each table share one TBE group: every group
+    would train its own copy of the table's rows."""
+    group_of: dict[str, int] = {}
+    split: set[str] = set()
+    for index, sites in enumerate(groups):
+        for site in sites:
+            if group_of.setdefault(site.fqn, index) != index:
+                split.add(site.fqn)
+    if split:
+        raise NotImplementedError(
+            f"Lookups of TBE tables {sorted(split)} need separate TBE groups, for "
+            "example for different bag counts, and each group would train its "
+            "own copy of a table."
+        )
 
 
 def _lookup_site_from_node(
@@ -888,6 +958,7 @@ def _lookup_dependencies(sites: Sequence[_LookupSite]) -> set[fx.Node]:
     relevant: set[fx.Node] = set()
     pending = [site.indices for site in sites]
     pending.extend(site.offsets for site in sites if site.offsets is not None)
+    pending.extend(site.weights for site in sites if site.weights is not None)
     while pending:
         node = pending.pop()
         if node in relevant:
@@ -1104,12 +1175,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         if self._sharding_type(fqn) == EmbeddingShardingType.TABLE_WISE:
             owner_rank = self._table_wise_owner(fqn)
             return global_rows if owner_rank == rank else 0
-        expected_rows = _row_wise_local_rows(global_rows, self.world_size, rank)
-        if expected_rows == 0:
-            raise NotImplementedError(
-                "TBE row-wise sharding requires non-empty local table shards."
-            )
-        return expected_rows
+        return row_wise_local_rows(global_rows, self.world_size, rank)
 
     def _optimizer_entry(
         self,
@@ -1130,9 +1196,14 @@ class TBESparseEmbeddingTransform(RegionTransform):
         parameter = module.get_parameter(fqn)
         if parameter.dim() != 2:
             raise ValueError(f"TBE embedding parameter {fqn!r} must be 2-D.")
-        global_rows = self.num_embeddings_map.get(
-            fqn, int(parameter.shape[0]) * self.world_size
-        )
+        # A shard's own row count cannot give the table's: shards may be uneven
+        # or empty.
+        if fqn not in self.num_embeddings_map:
+            raise ValueError(
+                f"TBE table {fqn!r} needs its global row count: pass the pre-shard "
+                "module or num_embeddings_map."
+            )
+        global_rows = self.num_embeddings_map[fqn]
         rank = self._rank()
         local_rows = int(parameter.shape[0])
         expected_local_rows = self._expected_local_rows(fqn, global_rows, rank)
@@ -1247,6 +1318,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 site.pooling
                 if sharding_type == EmbeddingShardingType.TABLE_WISE
                 else site.pooling != "none",
+                _bag_count_key(site),
+                site.weights is not None,
                 parameter.device,
                 parameter.dtype,
                 int(parameter.shape[1]),
@@ -1257,6 +1330,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 id(state.settings.learning_rate_tensor),
             )
             grouped.setdefault(key, []).append(site)
+        _raise_on_split_tables(grouped.values())
         module = self.mod
         if module is None:
             raise RuntimeError("prepare_after_shard must set the source module.")
@@ -1289,6 +1363,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
         if sharding_type == EmbeddingShardingType.TABLE_WISE and not is_pooled:
             raise NotImplementedError(
                 "Table-wise TBE currently supports pooled EBC lookups only."
+            )
+        if (
+            sharding_type == EmbeddingShardingType.TABLE_WISE
+            and sites[0].weights is not None
+        ):
+            raise NotImplementedError(
+                "Table-wise TBE does not support weighted pooled lookups."
             )
         pooling_mode = sites[0].pooling
         if sharding_type == EmbeddingShardingType.ROW_WISE and pooling_mode == "mean":
@@ -1365,10 +1446,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
         return table_fqns, local_tbe
 
     def _owns_table(self, fqn: str) -> bool:
-        if self._sharding_type(fqn) == EmbeddingShardingType.ROW_WISE:
-            return True
-        owner_rank = self._table_wise_owner(fqn)
-        return self._rank() == owner_rank
+        # Table-wise non-owners and empty row-wise shards hold no rows.
+        return int(self._table_states[fqn].parameter.shape[0]) > 0
 
     def _tbe_source_weight(self, fqn: str) -> torch.Tensor:
         parameter = self._table_states[fqn].parameter
@@ -1388,25 +1467,25 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites, key=lambda site: node_positions[site.output]
         ).output
         if any(
-            node_positions[site.indices] >= node_positions[insertion_target]
-            or (
-                site.offsets is not None
-                and node_positions[site.offsets] >= node_positions[insertion_target]
-            )
+            node_positions[node] >= node_positions[insertion_target]
             for site in sites
+            for node in (site.indices, site.offsets, site.weights)
+            if node is not None
         ):
             raise RuntimeError("TBE feature inputs must be available before the group.")
         if is_pooled and any(site.offsets is None for site in sites):
             raise RuntimeError("Pooled TBE lookup site is missing offsets.")
         with gm.graph.inserting_before(insertion_target):
             if is_pooled:
-                grouped_output = gm.graph.call_module(
-                    graph_name,
-                    args=(
-                        tuple(site.indices for site in sites),
-                        tuple(cast(fx.Node, site.offsets) for site in sites),
-                    ),
+                pooled_args: tuple[Any, ...] = (
+                    tuple(site.indices for site in sites),
+                    tuple(cast(fx.Node, site.offsets) for site in sites),
                 )
+                if sites[0].weights is not None:
+                    pooled_args += (
+                        tuple(cast(fx.Node, site.weights) for site in sites),
+                    )
+                grouped_output = gm.graph.call_module(graph_name, args=pooled_args)
             else:
                 grouped_output = gm.graph.call_module(
                     graph_name,
@@ -1494,11 +1573,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites=tuple(
                 _FeatureSite(
                     site.fqn,
-                    self.num_embeddings_map.get(
-                        site.fqn,
-                        int(self._table_states[site.fqn].parameter.shape[0])
-                        * self.world_size,
-                    ),
+                    self.num_embeddings_map[site.fqn],
                     int(self._table_states[site.fqn].parameter.shape[1]),
                 )
                 for site in sites
@@ -1564,12 +1639,15 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self,
         fqn: str,
         tbe_weight: torch.Tensor,
+        local_tbe: LocalTBEGroup,
+        table_index: int,
     ) -> nn.Parameter | None:
         if not self._owns_table(fqn):
             return None
         parent, attribute = self._parameter_parent(fqn)
         checkpoint_parameter = nn.Parameter(tbe_weight, requires_grad=False)
         setattr(parent, attribute, checkpoint_parameter)
+        keep_table_parameter_in_sync(parent, attribute, local_tbe, table_index)
         return checkpoint_parameter
 
     @staticmethod
@@ -1614,6 +1692,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
             checkpoint_parameter = self._install_checkpoint_parameter(
                 fqn,
                 tbe_weights[table_index],
+                local_tbe,
+                table_index,
             )
             self._replace_optimizer_parameter(
                 state,
@@ -1923,11 +2003,20 @@ class TBESparseEmbeddingTransform(RegionTransform):
         group: _CompiledGroup,
     ) -> None:
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
+        packed_weights = _node_argument(forward, 8, "per_sample_weights", None)
 
         # The unpooled dedup path reconstructs one output row per original ID.
         # Pooled routing must preserve per-bag membership instead, so it routes
         # every ID until a bag-aware reverse mapping is available.
-        feature_count = len(group.sites)
+        placeholder_ids = len(group.sites) * _PLACEHOLDER_SIZE
+        route_inputs = [packed_indices, packed_offsets]
+        example_inputs = [
+            torch.arange(placeholder_ids, device=group.device),
+            torch.arange(placeholder_ids + 1, dtype=torch.int64, device=group.device),
+        ]
+        if isinstance(packed_weights, fx.Node):
+            route_inputs.append(packed_weights)
+            example_inputs.append(torch.ones(placeholder_ids, device=group.device))
         route_output, route_nodes = _inline_before(
             gm,
             forward,
@@ -1937,18 +2026,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 group_name=self.group_name,
                 world_size=self.world_size,
             ),
-            (
-                torch.arange(
-                    feature_count * _PLACEHOLDER_SIZE,
-                    device=group.device,
-                ),
-                torch.arange(
-                    feature_count * _PLACEHOLDER_SIZE + 1,
-                    dtype=torch.int64,
-                    device=group.device,
-                ),
-            ),
-            (packed_indices, packed_offsets),
+            example_inputs,
+            route_inputs,
         )
         output, start_boundary, continue_boundary = route_output
         start_nodes = _dependency_closure(start_boundary, route_nodes)
@@ -1958,9 +2037,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         graph_nodes = set(gm.graph.nodes)
         preprocess_nodes = {
             node
-            for node in _dependency_closure(
-                (packed_indices, packed_offsets), graph_nodes - route_nodes
-            )
+            for node in _dependency_closure(route_inputs, graph_nodes - route_nodes)
             if node.op not in ("placeholder", "get_attr")
         }
         mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
@@ -1971,6 +2048,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             local_offsets,
             cpu_segment_splits,
             uniform_batch_per_rank,
+            *received_weights,
         ) = output
         lookup_nodes = self._replace_forward_inputs(
             gm,
@@ -1979,6 +2057,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             packed_offsets,
             received_indices,
             local_offsets,
+            received_weights[0] if received_weights else None,
         )
         lookup_nodes.update(
             self._return_pooled_group_output(
@@ -2247,10 +2326,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
         old_offsets: fx.Node,
         new_indices: fx.Node,
         new_offsets: fx.Node,
+        new_weights: fx.Node | None = None,
     ) -> set[fx.Node]:
         forward_args = list(forward.args)
         forward_args[5] = new_indices
         forward_args[6] = new_offsets
+        if new_weights is not None:
+            forward_args[8] = new_weights
         forward.args = tuple(forward_args)
         lookup_nodes = {forward}
         for node in tuple(gm.graph.nodes):

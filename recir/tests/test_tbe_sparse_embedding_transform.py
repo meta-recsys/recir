@@ -9,7 +9,7 @@
 import operator
 import unittest
 from collections import OrderedDict
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -55,6 +55,151 @@ class _OneTableBagModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.table = nn.Embedding(8, 4)
+
+
+class _TwoBatchBagModel(nn.Module):
+    """Pooled lookups under different parents with different bag counts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ro = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="ro_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["ro_feature"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+        self.nro = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="nro_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["nro_feature"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+
+    def forward(
+        self,
+        ro_values: torch.Tensor,
+        ro_lengths: torch.Tensor,
+        nro_values: torch.Tensor,
+        nro_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ro = self.ro(
+            KeyedJaggedTensor(keys=["ro_feature"], values=ro_values, lengths=ro_lengths)
+        )
+        nro = self.nro(
+            KeyedJaggedTensor(
+                keys=["nro_feature"], values=nro_values, lengths=nro_lengths
+            )
+        )
+        return ro.values(), nro.values()
+
+
+class _SharedTableBagModel(nn.Module):
+    """One table looked up by two EBC calls on separate batches or, with
+    ``two_features``, by one call for two features of one batch."""
+
+    def __init__(self, two_features: bool) -> None:
+        super().__init__()
+        self.two_features = two_features
+        self.ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="table",
+                    embedding_dim=4,
+                    num_embeddings=16,
+                    feature_names=["f0", "f1"] if two_features else ["f0"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+
+    def forward(
+        self,
+        values_0: torch.Tensor,
+        lengths_0: torch.Tensor,
+        values_1: torch.Tensor,
+        lengths_1: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        if self.two_features:
+            features = KeyedJaggedTensor(
+                keys=["f0", "f1"],
+                values=torch.cat((values_0, values_1)),
+                lengths=torch.cat((lengths_0, lengths_1)),
+            )
+            return (self.ebc(features).values(),)
+        return tuple(
+            self.ebc(
+                KeyedJaggedTensor(keys=["f0"], values=values, lengths=lengths)
+            ).values()
+            for values, lengths in ((values_0, lengths_0), (values_1, lengths_1))
+        )
+
+
+class _WeightedBagModel(nn.Module):
+    """Unweighted and weighted pooled lookups over one batch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="plain_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["plain"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+        self.score_ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="scored_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["scored"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            is_weighted=True,
+            device=torch.device("cpu"),
+        )
+
+    def forward(
+        self,
+        plain_values: torch.Tensor,
+        plain_lengths: torch.Tensor,
+        scored_values: torch.Tensor,
+        scored_lengths: torch.Tensor,
+        scored_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        plain = self.ebc(
+            KeyedJaggedTensor(
+                keys=["plain"], values=plain_values, lengths=plain_lengths
+            )
+        )
+        scored = self.score_ebc(
+            KeyedJaggedTensor(
+                keys=["scored"],
+                values=scored_values,
+                lengths=scored_lengths,
+                weights=scored_weights,
+            )
+        )
+        return plain.values(), scored.values()
 
 
 class _TestRowWiseAdagrad(torch.optim.Optimizer):
@@ -157,6 +302,25 @@ def _keyword_embedding_bag_graph(model: _OneTableBagModel) -> fx.GraphModule:
     output.meta["val"] = torch.randn(2, 4)
     graph.output(output)
     return fx.GraphModule(model, graph)
+
+
+def _apply_tbe_transform(
+    model: nn.Module, gm: fx.GraphModule, fqns: set[str], **kwargs: Any
+) -> TBESparseEmbeddingTransform:
+    """Apply the TBE transform to ``gm``, a trace of ``model``, on one rank."""
+    transform = TBESparseEmbeddingTransform(
+        fqns, _mock_mesh(1), model, stochastic_rounding=False, **kwargs
+    )
+    transform.prepare_after_shard(model, ())
+    called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+        OrderedDict({"": (model, (), {})})
+    )
+    transform.select_forward_root_fqns(called)
+    with patch(
+        "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
+    ):
+        transform.transform_graph(gm, called)
+    return transform
 
 
 class TBESparseEmbeddingTransformTest(unittest.TestCase):
@@ -397,17 +561,26 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CPU TBE only supports host storage"):
             self._transform(world_size=1, embedding_plan=plan)
 
-    def test_row_wise_rejects_empty_local_table_shard(self) -> None:
-        with self.assertRaisesRegex(NotImplementedError, "non-empty local"):
-            self._transform(
-                world_size=2,
-                rank=1,
-                model=_TwoTableModel(rows_0=0),
-                num_embeddings_map={
-                    "table_0.weight": 1,
-                    "table_1.weight": 12,
-                },
-            )
+    def test_row_wise_empty_local_shard_holds_no_trainable_rows(self) -> None:
+        # TorchRec places 1 row on 2 ranks as 1,0; rank 1 owns no rows.
+        transform, model, _gm = self._transform(
+            world_size=2,
+            rank=1,
+            model=_TwoTableModel(rows_0=0),
+            num_embeddings_map={
+                "table_0.weight": 1,
+                "table_1.weight": 12,
+            },
+            learning_rate_tensor=torch.tensor(0.1, dtype=torch.float32),
+        )
+
+        self.assertEqual(model.table_0.weight.shape, torch.Size((0, 4)))
+        optimizer = transform._optimizers[0]
+        optimizer_parameters = optimizer.param_groups[0]["params"]
+        self.assertFalse(any(p is model.table_0.weight for p in optimizer_parameters))
+        self.assertNotIn(model.table_0.weight, optimizer.state)
+        self.assertTrue(any(p is model.table_1.weight for p in optimizer_parameters))
+        self.assertEqual(optimizer.state[model.table_1.weight]["sum"].shape[0], 6)
 
     def _pooled_transform(
         self,
@@ -665,6 +838,147 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             include_last_offset=True,
         )
         torch.testing.assert_close(actual, expected)
+
+    def _transform_bag_model(
+        self,
+        model: nn.Module,
+        inputs: tuple[torch.Tensor, ...],
+        embedding_plan: EmbeddingShardingPlan | None = None,
+    ) -> tuple[fx.GraphModule, tuple[torch.Tensor, ...]]:
+        """Trace ``model`` on ``inputs`` and apply the TBE transform on one rank;
+        return the graph and the parameters it takes before ``inputs``."""
+        self.assertEqual(patch_ebc_for_tracing(model), 2)
+        fqns = tuple(name for name, _ in model.named_parameters())
+        weights = tuple(parameter for _, parameter in model.named_parameters())
+
+        def forward(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.func.functional_call(
+                model,
+                dict(zip(fqns, args[: len(fqns)])),
+                args[len(fqns) :],
+            )
+
+        gm = make_fx(
+            forward,
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )(*weights, *inputs)
+        _apply_tbe_transform(model, gm, set(fqns), embedding_plan=embedding_plan)
+        return gm, weights
+
+    def test_pooled_sites_with_different_bag_counts_use_separate_groups(
+        self,
+    ) -> None:
+        model = _TwoBatchBagModel()
+        inputs = (
+            torch.tensor([1, 2, 3], dtype=torch.int64),
+            torch.tensor([2, 1], dtype=torch.int64),
+            torch.tensor([4, 5, 6, 7], dtype=torch.int64),
+            torch.tensor([1, 1, 0, 2], dtype=torch.int64),
+        )
+        expected = model(*inputs)
+
+        gm, weights = self._transform_bag_model(model, inputs)
+
+        groups = [
+            name
+            for name, _ in gm.named_children()
+            if name.startswith("_recir_tbe_group_")
+        ]
+        self.assertEqual(len(groups), 2)
+        actual = gm(*weights, *inputs)
+        for actual_output, expected_output in zip(actual, expected):
+            torch.testing.assert_close(actual_output, expected_output)
+
+    def _transform_shared_table(self, two_features: bool) -> _SharedTableBagModel:
+        """Trace ``_SharedTableBagModel`` with every batch dim symbolic, as RecIR
+        traces, and apply the TBE transform on one rank."""
+        model = _SharedTableBagModel(two_features)
+        self.assertEqual(patch_ebc_for_tracing(model), 1)
+        ((fqn, weight),) = tuple(model.named_parameters())
+        inputs = (
+            torch.tensor([1, 2, 3]),
+            torch.tensor([2, 1]),
+            torch.tensor([4, 5, 6]),
+            torch.tensor([1, 1, 1]) if not two_features else torch.tensor([3, 0]),
+        )
+        gm = make_fx(
+            lambda table, *args: torch.func.functional_call(model, {fqn: table}, args),
+            tracing_mode="symbolic",
+        )(weight, *inputs)
+        _apply_tbe_transform(model, gm, {fqn})
+        return model
+
+    def test_table_looked_up_with_two_bag_counts_is_refused(self) -> None:
+        # Each group would train its own copy of the table.
+        with self.assertRaisesRegex(NotImplementedError, "need separate TBE groups"):
+            self._transform_shared_table(two_features=False)
+
+    def test_table_of_two_features_uses_one_group(self) -> None:
+        model = self._transform_shared_table(two_features=True)
+
+        (group,) = model.get_submodule("_recir_tbe_sparse_groups").children()
+        self.assertEqual(cast(LocalTBEGroup, group).feature_table_map, (0, 0))
+
+    def test_load_state_dict_must_not_replace_table_parameters(self) -> None:
+        _transform, model, gm = self._transform(world_size=1)
+        group = cast(LocalTBEGroup, gm.get_submodule("_recir_tbe_group_0"))
+        storage = group.split_embedding_weights()[0].data_ptr()
+
+        with self.assertRaisesRegex(RuntimeError, "assign"):
+            model.load_state_dict(model.state_dict(), assign=True)
+        with self.assertRaisesRegex(RuntimeError, "assign"):
+            model.table_0.load_state_dict(model.table_0.state_dict(), assign=True)
+        model.table_0.load_state_dict(model.table_0.state_dict())
+
+        self.assertEqual(model.table_0.weight.data_ptr(), storage)
+
+    def _weighted_transform(
+        self,
+        *,
+        table_wise: bool = False,
+    ) -> tuple[
+        _WeightedBagModel,
+        fx.GraphModule,
+        tuple[torch.Tensor, ...],
+        tuple[torch.Tensor, ...],
+    ]:
+        model = _WeightedBagModel()
+        fqns = [name for name, _ in model.named_parameters()]
+        inputs = (
+            torch.tensor([1, 2, 3], dtype=torch.int64),
+            torch.tensor([2, 1], dtype=torch.int64),
+            torch.tensor([4, 5, 6, 7], dtype=torch.int64),
+            torch.tensor([3, 1], dtype=torch.int64),
+            torch.tensor([0.5, 2.0, -1.0, 4.0]),
+        )
+        embedding_plan = (
+            EmbeddingShardingPlan(
+                sharding_map={fqn: EmbeddingShardingType.TABLE_WISE for fqn in fqns},
+                table_wise_rank_map=dict.fromkeys(fqns, 0),
+            )
+            if table_wise
+            else None
+        )
+        gm, weights = self._transform_bag_model(model, inputs, embedding_plan)
+        return model, gm, weights, inputs
+
+    def test_weighted_pooled_lookup_uses_its_own_group(self) -> None:
+        model, gm, weights, inputs = self._weighted_transform()
+        expected = model(*inputs)
+
+        groups = [
+            name
+            for name, _ in gm.named_children()
+            if name.startswith("_recir_tbe_group_")
+        ]
+        self.assertEqual(len(groups), 2)
+        for actual_output, expected_output in zip(gm(*weights, *inputs), expected):
+            torch.testing.assert_close(actual_output, expected_output)
+
+    def test_table_wise_rejects_weighted_pooled_lookup(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "weighted"):
+            self._weighted_transform(table_wise=True)
 
     def test_unpooled_transform_accepts_changed_feature_lengths(self) -> None:
         _transform, model, gm = self._transform(world_size=1)

@@ -309,6 +309,22 @@ class SparseEmbeddingBagGraphContractTest(unittest.TestCase):
                 embedding_plan=EmbeddingShardingPlan(),
             ).finalize_compiled_graph(gm)
 
+    def test_row_wise_rejects_empty_shard(self) -> None:
+        module = nn.Module()
+        module.add_module("emb", nn.Embedding(13, 4))
+
+        for forward_only in (False, True):
+            with (
+                self.subTest(forward_only=forward_only),
+                self.assertRaisesRegex(NotImplementedError, "empty row-wise shard"),
+            ):
+                SparseEmbeddingTransform(
+                    embedding_param_fqns={"emb.weight"},
+                    mesh=_mock_mesh(world_size=8),
+                    mod=module,
+                    forward_only=forward_only,
+                )
+
     def test_row_wise_does_not_query_table_wise_mesh_coordinate(self) -> None:
         gm = _build_joint_graph(
             param_fqns=["emb.weight"],

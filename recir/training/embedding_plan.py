@@ -80,8 +80,9 @@ def should_row_wise_shard(
 
     The per-table ``EmbeddingTable.sharding`` config is authoritative:
 
-      * ``ROW_WISE``      -> row-wise shard. Must pass the 0-row-shard safety
-        check, else raise.
+      * ``ROW_WISE``      -> row-wise shard. As in TorchRec, trailing ranks
+        may own empty shards (4 rows on 8 ranks: 1,1,1,1,0,0,0,0); a lowering
+        that cannot handle them rejects them.
       * ``DATA_PARALLEL`` -> replicate (never sharded, regardless of size).
       * any other explicit ShardingType must be handled by the caller or raises;
         it must never silently change into replication.
@@ -90,14 +91,6 @@ def should_row_wise_shard(
         replicate.
     """
     if declared == ShardingType.ROW_WISE:
-        if not _safe_for_row_wise(num_embeddings, world_size):
-            raise ValueError(
-                f"table declared ShardingType.ROW_WISE has {num_embeddings} "
-                f"rows, which cannot be chunked into {world_size} non-empty "
-                "shards (a trailing rank would get 0 rows, crashing "
-                "SparseEmbeddingTransform). Declare ShardingType.DATA_PARALLEL "
-                "for a table this small, or increase num_embeddings."
-            )
         return True
     if declared == ShardingType.DATA_PARALLEL:
         return False

@@ -261,12 +261,15 @@ class LocalTBEGroup(torch.nn.Module):
         self,
         feature_indices: Sequence[torch.Tensor],
         feature_offsets: Sequence[torch.Tensor] | None = None,
+        feature_weights: Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Pack per-feature routed IDs into one grouped local lookup.
 
         Pooled callers provide canonical ``include_last_offset=True`` offsets
         spanning each corresponding ID tensor. RecIR's EBC tracing and routing
         paths construct that representation before calling this module.
+        Weighted SUM callers also provide one per-sample weight per ID; the
+        weights scale lookups but receive no gradient.
         """
         if len(feature_indices) != len(self.feature_table_map):
             raise ValueError(
@@ -292,6 +295,14 @@ class LocalTBEGroup(torch.nn.Module):
                     "Pooled local TBE features must have the same number of bags."
                 )
             _validate_pooled_offset_spans(feature_indices, feature_offsets)
+            flat_weights = None
+            if feature_weights is not None:
+                if len(feature_weights) != len(feature_indices) or any(
+                    weights.shape != indices.shape
+                    for weights, indices in zip(feature_weights, feature_indices)
+                ):
+                    raise ValueError("Weighted local TBE needs one weight per ID.")
+                flat_weights = torch.cat(tuple(feature_weights))
             packed_lengths = torch.cat(
                 tuple(offsets[1:] - offsets[:-1] for offsets in feature_offsets)
             )
@@ -299,11 +310,13 @@ class LocalTBEGroup(torch.nn.Module):
             packed_offsets = torch.cat(
                 (packed_lengths.new_zeros((1,)), packed_lengths)
             ).cumsum(dim=0)
-            flat_output = self.forward_flat(flat_indices, packed_offsets)
+            flat_output = self.forward_flat(flat_indices, packed_offsets, flat_weights)
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
 
-        if feature_offsets is not None:
-            raise ValueError("Unpooled local TBE does not accept feature offsets.")
+        if feature_offsets is not None or feature_weights is not None:
+            raise ValueError(
+                "Unpooled local TBE does not accept feature offsets or weights."
+            )
         feature_lengths = [indices.shape[0] for indices in feature_indices]
         flat_indices = torch.cat(tuple(feature_indices))
         offsets = nobag_tbe_offsets(
@@ -320,10 +333,8 @@ class LocalTBEGroup(torch.nn.Module):
         per_sample_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run a grouped local lookup with TBE-native flat inputs."""
-        if per_sample_weights is not None:
-            raise NotImplementedError(
-                "ReCIR TBE custom ops do not yet support per-sample weights."
-            )
+        if per_sample_weights is not None and self.pooling_mode != "sum":
+            raise ValueError("Local TBE per-sample weights require SUM pooling.")
         state: dict[str, torch.Tensor] = {}
         for name, parameter in self.tbe.named_parameters():
             state[name] = parameter
@@ -339,17 +350,20 @@ class LocalTBEGroup(torch.nn.Module):
             indices,
             offsets,
             self.pooling_mode != "none",
+            # FBGEMM takes fp32 weights.
+            None if per_sample_weights is None else per_sample_weights.float(),
         )
 
     def _forward_impl(
         self,
         indices: torch.Tensor,
         offsets: torch.Tensor,
+        per_sample_weights: torch.Tensor | None,
     ) -> torch.Tensor:
         return self.tbe(
             indices=indices,
             offsets=offsets,
-            per_sample_weights=None,
+            per_sample_weights=per_sample_weights,
         )
 
     @torch.no_grad()
@@ -381,3 +395,65 @@ class LocalTBEGroup(torch.nn.Module):
     def set_learning_rate(self, learning_rate: float) -> None:
         """Update the learning rate used by subsequent fused backward calls."""
         self.get_buffer("_recir_learning_rate").fill_(learning_rate)
+
+
+@torch.no_grad()
+def _drop_cached_rows(group: LocalTBEGroup, table_indices: Sequence[int]) -> None:
+    """Empty the cache slots that hold rows of the group's tables
+    ``table_indices``: lookups then read those rows from the backing storage,
+    and no flush writes them back."""
+    tbe = group.tbe
+    if not table_indices or not tbe.get_buffer("lxu_cache_weights").numel():
+        return
+    state = tbe.get_buffer("lxu_cache_state")
+    # An occupied slot holds its row's linear cache index, which FBGEMM's
+    # `cache_index_table_map` maps to a feature; an empty slot holds -1.
+    feature_tables = torch.tensor(group.feature_table_map, device=state.device)
+    slot_features = tbe.get_buffer("cache_index_table_map")[state.clamp(min=0)]
+    dropped = torch.tensor(table_indices, device=state.device)
+    state.masked_fill_(
+        (state >= 0) & torch.isin(feature_tables[slot_features], dropped), -1
+    )
+
+
+def keep_table_parameter_in_sync(
+    owner: torch.nn.Module, name: str, group: LocalTBEGroup, table: int
+) -> None:
+    """Keep the state dict of ``owner.<name>``, a parameter that views the
+    storage of ``group``'s table ``table``, consistent with the group's cache.
+    The hooks run for ``state_dict`` and ``load_state_dict`` on ``owner`` and on
+    any module above it.
+
+    A UVM_CACHING group keeps updated rows in its cache until eviction, so
+    ``state_dict`` writes them back first. A load whose state dict holds the
+    parameter drops the table's cached rows instead of writing them back: DCP
+    loads into the tensors ``state_dict`` returned before it calls
+    ``load_state_dict``, and a write-back would undo that load. Other tables
+    keep their cached rows.
+
+    ``load_state_dict(assign=True)`` raises: it would replace the parameter.
+    """
+    caches_rows = bool(group.tbe.get_buffer("lxu_cache_weights").numel())
+
+    def flush(_owner: torch.nn.Module, *_: object) -> None:
+        group.tbe.flush()
+
+    def drop_loaded_rows(
+        module: torch.nn.Module,
+        state_dict: dict[str, object],
+        prefix: str,
+        local_metadata: dict[str, object],
+        *_: object,
+    ) -> None:
+        if local_metadata.get("assign_to_params_buffers", False):
+            raise RuntimeError(
+                f"{type(module).__name__}.{name} views TBE table storage; "
+                "load_state_dict(assign=True) would replace it. Load without "
+                "assign."
+            )
+        if caches_rows and prefix + name in state_dict:
+            _drop_cached_rows(group, (table,))
+
+    if caches_rows:
+        owner.register_state_dict_pre_hook(flush)
+    owner.register_load_state_dict_pre_hook(drop_loaded_rows)

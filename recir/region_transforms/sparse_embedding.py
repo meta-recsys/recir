@@ -24,7 +24,11 @@ import torch.distributed._functional_collectives as funcol
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_wise_local_rows,
+)
 from recir.region_transforms.base import RegionTransform
 from recir.region_transforms.sparse_collectives import (
     declare_split_invariants,
@@ -503,12 +507,13 @@ _EMBEDDING_BAG_OPS: Tuple[torch._ops.OpOverload, ...] = (
 )
 
 
-def _embedding_bag_mode(node: fx.Node) -> int:
+def _embedding_bag_mode(node: fx.Node, *, allow_weights: bool = False) -> int:
     """Validate the shared native/TBE pooling contract and return its mode."""
+    has_weights = _node_argument(node, 6, "per_sample_weights", None) is not None
     unsupported = (
         (_node_argument(node, 3, "scale_grad_by_freq", False), "frequency scaling"),
         (_node_argument(node, 5, "sparse", False), "sparse gradients"),
-        (_node_argument(node, 6, "per_sample_weights", None) is not None, "weights"),
+        (has_weights and not allow_weights, "weights"),
         (
             not _node_argument(node, 7, "include_last_offset", False),
             "offsets without a final offset",
@@ -635,6 +640,16 @@ class SparseEmbeddingTransform(RegionTransform):
             if mod is not None
             else {}
         )
+        for fqn, rows in self._global_rows.items():
+            if (
+                fqn not in table_wise_fqns
+                and row_wise_local_rows(rows, self.world_size, self.world_size - 1) == 0
+            ):
+                raise NotImplementedError(
+                    "Native sparse lowering, which also lowers every forward-only "
+                    "graph, does not support an empty row-wise shard: "
+                    f"{fqn!r} has {rows} rows on {self.world_size} ranks."
+                )
 
     def finalize_compiled_graph(
         self,

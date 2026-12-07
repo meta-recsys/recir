@@ -122,6 +122,114 @@ class LocalTBEGroupTest(unittest.TestCase):
         torch.testing.assert_close(before[0][0], after[0][0])
         torch.testing.assert_close(before[1][1], after[1][1])
 
+    def _make_weighted_group(
+        self, weight_dtype: torch.dtype, output_dtype: torch.dtype | None = None
+    ) -> LocalTBEGroup:
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            group = LocalTBEGroup(
+                tables=(
+                    LocalTBETable("table_0", local_rows=8, embedding_dim=4),
+                    LocalTBETable("table_1", local_rows=6, embedding_dim=4),
+                ),
+                feature_table_map=(0, 1),
+                device=torch.device("cpu"),
+                weight_dtype=weight_dtype,
+                output_dtype=output_dtype,
+                learning_rate=0.1,
+                eps=1.0e-8,
+                stochastic_rounding=False,
+                pooling_mode="sum",
+            )
+        group.load_table_weights(
+            (
+                torch.arange(32, dtype=torch.float32).reshape(8, 4) / 32,
+                torch.arange(24, dtype=torch.float32).reshape(6, 4) / 24 - 0.5,
+            )
+        )
+        return group
+
+    def test_pooled_weighted_sum_scales_rows_and_their_updates(self) -> None:
+        indices = (
+            torch.tensor([1, 3, 1], dtype=torch.int64),
+            torch.tensor([0, 5], dtype=torch.int64),
+        )
+        offsets = (
+            torch.tensor([0, 2, 2, 3], dtype=torch.int64),
+            torch.tensor([0, 0, 1, 2], dtype=torch.int64),
+        )
+        # Not exact in FP16, so pooling FP16 rows with FP16-rounded weights
+        # misses the FP32 sums by more than the tolerance.
+        weights = (
+            torch.tensor([0.3, 1.7, -1.1]),
+            torch.tensor([3.3, 0.2]),
+        )
+        upstream = torch.tensor(
+            [[1.0, -2.0, 0.5, 3.0], [0.0, 1.0, 1.0, 1.0], [2.0, 0.5, -1.0, 1.0]]
+        )
+        for weight_dtype in (torch.float32, torch.float16):
+            with self.subTest(weight_dtype=weight_dtype):
+                group = self._make_weighted_group(weight_dtype, torch.float32)
+                tables = [weight.float() for weight in group.split_embedding_weights()]
+
+                outputs = group(indices, offsets, weights)
+
+                expected_rows = []
+                for table, ids, bags, scales, output in zip(
+                    tables, indices, offsets, weights, outputs
+                ):
+                    bag_ids = torch.repeat_interleave(
+                        torch.arange(bags.numel() - 1), bags.diff()
+                    )
+                    expected = torch.zeros(bags.numel() - 1, 4).index_add(
+                        0, bag_ids, table[ids] * scales.unsqueeze(1)
+                    )
+                    torch.testing.assert_close(
+                        output, expected, atol=1.0e-6, rtol=1.0e-6
+                    )
+                    # Exact row-wise Adagrad from zero state, one step.
+                    gradient = torch.zeros_like(table).index_add(
+                        0, ids, scales.unsqueeze(1) * upstream[bag_ids]
+                    )
+                    momentum = gradient.pow(2).mean(dim=1, keepdim=True)
+                    expected_rows.append(
+                        table - 0.1 * gradient / (momentum.sqrt() + 1.0e-8)
+                    )
+                if weight_dtype != torch.float32:
+                    continue
+                torch.stack(
+                    [(output * upstream).sum() for output in outputs]
+                ).sum().backward()
+                for actual, expected in zip(
+                    group.split_embedding_weights(), expected_rows
+                ):
+                    torch.testing.assert_close(actual, expected)
+
+    def test_pooled_weights_must_not_require_grad(self) -> None:
+        group = self._make_weighted_group(torch.float32)
+
+        with self.assertRaisesRegex(NotImplementedError, "must not require grad"):
+            group(
+                (torch.tensor([1]), torch.tensor([3])),
+                (torch.tensor([0, 1]), torch.tensor([0, 1])),
+                (
+                    torch.tensor([1.0], requires_grad=True),
+                    torch.tensor([1.0], requires_grad=True),
+                ),
+            )
+
+    def test_pooled_weights_must_match_feature_ids(self) -> None:
+        group = self._make_weighted_group(torch.float32)
+
+        with self.assertRaisesRegex(ValueError, "one weight per ID"):
+            group(
+                (torch.tensor([1, 2]), torch.tensor([3])),
+                (torch.tensor([0, 2]), torch.tensor([0, 1])),
+                (torch.tensor([1.0]), torch.tensor([1.0])),
+            )
+
     def test_pooled_mean_preserves_empty_bags(self) -> None:
         group = self._make_group(pooling_mode="mean")
         feature_indices = (

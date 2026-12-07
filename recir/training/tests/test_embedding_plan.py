@@ -108,9 +108,9 @@ class ShouldRowWiseShardTest(unittest.TestCase):
     def test_row_wise_large_shards(self) -> None:
         self.assertTrue(should_row_wise_shard(2_000_000, 8, ShardingType.ROW_WISE))
 
-    def test_row_wise_too_small_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            should_row_wise_shard(4, 8, ShardingType.ROW_WISE)
+    def test_row_wise_allows_empty_trailing_shards(self) -> None:
+        # TorchRec places 4 rows on 8 ranks as 1,1,1,1,0,0,0,0.
+        self.assertTrue(should_row_wise_shard(4, 8, ShardingType.ROW_WISE))
 
     def test_row_wise_single_host_small_ok(self) -> None:
         # world_size <= 1 is always safe -> no raise.
