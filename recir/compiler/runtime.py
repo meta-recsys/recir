@@ -160,6 +160,28 @@ def sync_named_state_to_torch(
     )
 
 
+def snapshot_named_state(
+    compiled_fn: Callable[..., Any], fqn_substrings: Sequence[str]
+) -> dict[int, Any] | None:
+    """Device copies of the state entries whose FQN matches one of the
+    substrings, for ``sync_named_snapshot_to_torch``; None before the first
+    step."""
+    compiled_obj = compiled_fn.__dict__.get(COMPILED_OBJECT_KEY, None)
+    if compiled_obj is None or compiled_obj.state_manager.device_state is None:
+        return None
+    return compiled_obj.state_manager.snapshot_named_state(fqn_substrings)
+
+
+def sync_named_snapshot_to_torch(
+    compiled_fn: Callable[..., Any], snapshot: dict[int, Any]
+) -> None:
+    """Copy a ``snapshot_named_state`` back into the state tensors."""
+    compiled_obj = compiled_fn.__dict__.get(COMPILED_OBJECT_KEY, None)
+    if compiled_obj is None:
+        return
+    compiled_obj.state_manager.copy_snapshot_to_host(compiled_obj.flat_state, snapshot)
+
+
 def set_compiled_output_deferred(
     compiled_fn: Callable[..., Any], deferred: bool
 ) -> bool:

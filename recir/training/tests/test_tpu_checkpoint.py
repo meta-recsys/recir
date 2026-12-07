@@ -351,9 +351,9 @@ class RecirCheckpointableTest(unittest.TestCase):
         # So a write to the module IS visible in a snapshot already handed to
         # DCP. That is safe only because nothing writes these entries between
         # two checkpoints -- the periodic host sync is narrowed to the LR
-        # buffers (model_family.sync_lr_to_host). This asserts the aliasing
-        # rather than the safety: if a writer comes back, it is that narrowing
-        # that has to be revisited, not this snapshot.
+        # buffers (RecirXLACompiledModule.write_lr_snapshot). This asserts the
+        # aliasing rather than the safety: if a writer comes back, it is that
+        # narrowing that has to be revisited, not this snapshot.
         with torch.no_grad():
             wrapper.dense.fill_(4.0)
         torch.testing.assert_close(torch.tensor([4.0]), dense)
