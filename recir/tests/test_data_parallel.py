@@ -44,6 +44,7 @@ from recir.region_transforms.sparse_embedding import (
     decomposed_row_wise_embedding,
     decomposed_table_wise_embedding_bag,
 )
+from recir.training.optim import prime_optimizer_state, TensorLRRowWiseAdagrad
 from recir.utils.meta_tensor_init import get_meta_init_spec
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -3239,6 +3240,196 @@ class TestShardStateDict(unittest.TestCase):
 
         self.assertEqual(state["sum"].device.type, "cpu")
         torch.testing.assert_close(state["sum"], torch.zeros(2, 1))
+
+
+# `emb1` and `emb2` of `MultiEmbeddingMLP` on two nodes of two ranks.
+_TABLE_ROW_WISE_PLAN_ARGS: dict[str, Any] = {
+    "sharding_map": {
+        "emb1.weight": EmbeddingShardingType.TABLE_ROW_WISE,
+        "emb2.weight": EmbeddingShardingType.TABLE_ROW_WISE,
+    },
+    "table_row_wise_group_map": {"emb1.weight": 1, "emb2.weight": 0},
+    "table_row_wise_group_size": 2,
+}
+# Each rank's row block of `_TABLE_ROW_WISE_PLAN_ARGS`'s tables, as TorchRec's:
+# ranks 2 and 3 keep 8 of `emb1`'s 16 rows each, rank 0 keeps `emb2`'s 1 row and
+# rank 1 an empty block.
+_TABLE_ROW_WISE_BLOCKS: dict[str, dict[int, slice]] = {
+    "emb1": {2: slice(0, 8), 3: slice(8, 16)},
+    "emb2": {0: slice(0, 1), 1: slice(1, 1)},
+}
+
+
+class TestShardParamsByPlanTableRowWise(DTensorTestBase):
+    """Two emulated nodes of two ranks on gloo."""
+
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    @property
+    def device_type(self) -> str:
+        return "cpu"
+
+    def _shard(self, model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
+        shard_params_by_plan(
+            model,
+            OrderedDict(model.named_parameters()),
+            optimizer,
+            DeviceMesh("cpu", torch.arange(self.world_size)),
+            DataParallelStyle.REPLICATE,
+            embedding_plan=EmbeddingShardingPlan(**_TABLE_ROW_WISE_PLAN_ARGS),
+        )
+
+    @with_comms
+    def test_group_ranks_keep_their_row_blocks_and_optimizer_state(self) -> None:
+        model = MultiEmbeddingMLP(num_emb1=16, num_emb2=1)
+        optimizer = torch.optim.SGD(
+            model.parameters(), lr=0.1, momentum=0.9, foreach=True
+        )
+        model(torch.tensor([[1, 9]]), torch.tensor([[0, 0]])).sum().backward()
+        optimizer.step()
+        originals = {
+            name: (
+                parameter.detach().clone(),
+                optimizer.state[parameter]["momentum_buffer"].clone(),
+            )
+            for name, parameter in (
+                ("emb1", model.emb1.weight),
+                ("emb2", model.emb2.weight),
+            )
+        }
+
+        self._shard(model, optimizer)
+
+        for name, rank_rows in _TABLE_ROW_WISE_BLOCKS.items():
+            parameter = getattr(model, name).weight
+            weight, momentum = originals[name]
+            self.assertTrue(
+                any(p is parameter for p in optimizer.param_groups[0]["params"])
+            )
+            # Blocks and placeholders own their storage: the full table can be
+            # freed.
+            self.assertEqual(
+                parameter.untyped_storage().nbytes(),
+                parameter.numel() * parameter.element_size(),
+            )
+            rows = rank_rows.get(self.rank)
+            if rows is None:
+                self.assertEqual(parameter.shape, (0, 8))
+                self.assertNotIn(parameter, optimizer.state)
+                continue
+            torch.testing.assert_close(parameter, weight[rows])
+            momentum_buffer = optimizer.state[parameter]["momentum_buffer"]
+            torch.testing.assert_close(momentum_buffer, momentum[rows])
+            self.assertEqual(
+                momentum_buffer.untyped_storage().nbytes(),
+                momentum_buffer.numel() * momentum_buffer.element_size(),
+            )
+
+    @with_comms
+    def test_row_wise_adagrad_state_follows_the_rows_of_each_block(self) -> None:
+        # Row-wise Adagrad's `sum`, one value per row, follows the rows. State
+        # of another shape stays whole even when its first dim matches the
+        # table's rows, as a 16 x 16 row preconditioner of `emb1` does.
+        model = MultiEmbeddingMLP(num_emb1=16, num_emb2=1)
+        tables = {"emb1": model.emb1.weight, "emb2": model.emb2.weight}
+        optimizer = TensorLRRowWiseAdagrad(
+            list(tables.values()),
+            lr_tensor=torch.tensor(0.1),
+            eps=1.0e-8,
+            weight_decay=0.0,
+        )
+        prime_optimizer_state(optimizer)
+        for weight in tables.values():
+            optimizer.state[weight]["sum"].copy_(
+                torch.arange(weight.shape[0], dtype=torch.float32).unsqueeze(1)
+            )
+        preconditioner = torch.eye(16)
+        optimizer.state[model.emb1.weight]["preconditioner"] = preconditioner
+
+        self._shard(model, optimizer)
+
+        for name, rank_rows in _TABLE_ROW_WISE_BLOCKS.items():
+            parameter = getattr(model, name).weight
+            rows = rank_rows.get(self.rank)
+            if rows is None:
+                self.assertNotIn(parameter, optimizer.state)
+                continue
+            torch.testing.assert_close(
+                optimizer.state[parameter]["sum"],
+                torch.arange(tables[name].shape[0], dtype=torch.float32)[
+                    rows
+                ].unsqueeze(1),
+            )
+        if self.rank >= 2:
+            torch.testing.assert_close(
+                optimizer.state[model.emb1.weight]["preconditioner"], preconditioner
+            )
+
+
+def _mock_mesh(world_size: int, rank: int) -> DeviceMesh:
+    mesh = MagicMock(spec=DeviceMesh)
+    mesh.ndim = 1
+    mesh.shape = (world_size,)
+    mesh.device_type = "cuda"
+    mesh.mesh = torch.arange(world_size)
+    mesh.size.return_value = world_size
+    mesh.get_coordinate.return_value = [rank]
+    return mesh
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestShardParamsByPlanTableRowWiseOnCuda(unittest.TestCase):
+    """Rank 2 of two emulated nodes of two ranks: it keeps the first block of
+    `emb1`, placed on node 1."""
+
+    def test_meta_tables_and_primed_adagrad_state_get_their_block(self) -> None:
+        # As XSM builds them: tables and row-wise Adagrad state on `meta`.
+        with torch.device("meta"):
+            model = MultiEmbeddingMLP(num_emb1=16, num_emb2=1)
+        optimizer = TensorLRRowWiseAdagrad(
+            [model.emb1.weight, model.emb2.weight],
+            lr_tensor=torch.tensor(0.1),
+            eps=1.0e-8,
+            weight_decay=0.0,
+        )
+        prime_optimizer_state(optimizer)
+
+        shard_params_by_plan(
+            model,
+            OrderedDict(model.named_parameters()),
+            optimizer,
+            _mock_mesh(4, rank=2),
+            DataParallelStyle.REPLICATE,
+            embedding_plan=EmbeddingShardingPlan(**_TABLE_ROW_WISE_PLAN_ARGS),
+        )
+
+        self.assertEqual(model.emb1.weight.shape, (8, 8))
+        self.assertEqual(model.emb1.weight.device.type, "cuda")
+        state = optimizer.state[model.emb1.weight]["sum"]
+        self.assertEqual(state.device.type, "cuda")
+        torch.testing.assert_close(state, torch.zeros(8, 1, device="cuda"))
+        self.assertEqual(model.emb2.weight.shape, (0, 8))
+        self.assertNotIn(model.emb2.weight, optimizer.state)
+
+    def test_uvm_table_block_stays_in_managed_memory(self) -> None:
+        model = MultiEmbeddingMLP(num_emb1=16, num_emb2=1).to("cuda")
+        rows = model.emb1.weight.detach()[:8].clone()
+
+        shard_params_by_plan(
+            model,
+            OrderedDict(model.named_parameters()),
+            None,
+            _mock_mesh(4, rank=2),
+            DataParallelStyle.REPLICATE,
+            embedding_plan=EmbeddingShardingPlan(
+                **_TABLE_ROW_WISE_PLAN_ARGS, location_map={"emb1.weight": "UVM"}
+            ),
+        )
+
+        self.assertTrue(torch.ops.fbgemm.is_uvm_tensor(model.emb1.weight))
+        torch.testing.assert_close(model.emb1.weight, rows)
 
 
 class TestShardParamsByPlanContract(unittest.TestCase):

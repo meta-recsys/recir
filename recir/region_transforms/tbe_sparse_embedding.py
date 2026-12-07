@@ -10,26 +10,39 @@
 
 The inner rewrite replaces compatible ``aten.embedding`` and
 ``aten._embedding_bag`` sites with grouped, rank-local FBGEMM TBE calls. The
-outer rewrite keeps row-wise and table-wise routing as ordinary functional
-collective nodes around the opaque native TBE operators.
+outer rewrite keeps routing as ordinary functional collective nodes around the
+opaque native TBE operators.
+
+Every pooled table splits its rows over a range of ranks: all of them for
+row-wise, the ranks of one node for table-row-wise, its owner for table-wise.
+One router serves every pooled group, at its own lookup. Ranks outside a
+group's range run the same routing and a lookup of no bags, so every rank
+issues the same collectives.
 """
 
 from __future__ import annotations
 
 import operator
+import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate
 from typing import Any, cast, Literal
 
 import torch
+import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+    row_block,
+    row_wise_block_rows,
+)
 from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable, nobag_tbe_offsets
 from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
 from recir.pipeline import mark_pipeline_region
@@ -38,9 +51,6 @@ from recir.region_transforms.base import RegionTransform
 from recir.region_transforms.sparse_collectives import (
     declare_split_invariants,
     materialize_splits,
-    return_table_wise_rows,
-    route_table_wise_jagged,
-    route_table_wise_rows,
     split_lists,
 )
 from recir.region_transforms.sparse_embedding import _embedding_bag_mode
@@ -159,8 +169,8 @@ class _CompiledGroup:
     hash_size_cumsum: tuple[int, ...]
     hash_size_offset: tuple[int, ...]
     is_pooled: bool
-    sharding_type: EmbeddingShardingType
-    owner_rank: int | None
+    # The ranks holding the group's rows, each a `row_block` of every table.
+    ranks: range
 
 
 def _as_float(value: object, name: str) -> float:
@@ -170,15 +180,6 @@ def _as_float(value: object, name: str) -> float:
         # This runs once during compilation, not in the training loop.
         return float(value.detach().to(device="cpu").item())
     return float(value)  # pyre-ignore[6]
-
-
-def _row_wise_block_size(num_rows: int, world_size: int) -> int:
-    return (num_rows + world_size - 1) // world_size
-
-
-def _row_wise_local_rows(num_rows: int, world_size: int, rank: int) -> int:
-    block_size = _row_wise_block_size(num_rows, world_size)
-    return max(0, min(block_size, num_rows - rank * block_size))
 
 
 def route_row_wise_indices_grouped(
@@ -239,7 +240,7 @@ def route_row_wise_indices_grouped(
         )
     block_sizes = torch.stack(
         tuple(
-            packed_indices.new_full((), _row_wise_block_size(rows, world_size))
+            packed_indices.new_full((), row_wise_block_rows(rows, world_size))
             for rows in num_embeddings
         )
     )
@@ -346,109 +347,44 @@ def _dependency_closure(
     return closure
 
 
-def _exchange_pooled_counts(
-    send_counts: torch.Tensor,
-    packed_lengths: torch.Tensor,
-    feature_count: int,
-    group_name: str,
-    world_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, list[int], torch.Tensor, torch.Tensor]:
-    local_batch_size = packed_lengths.shape[0] // feature_count
-    local_batch_size_tensor = torch.scalar_tensor(
-        local_batch_size,
-        dtype=torch.int64,
-        device=packed_lengths.device,
-    ).reshape(1)
-    batch_sizes = torch.ops._c10d_functional.all_gather_into_tensor(
-        local_batch_size_tensor,
-        world_size,
-        group_name,
-    )
-    batch_sizes = torch.ops._c10d_functional.wait_tensor(batch_sizes)
-    uniform_batch_per_rank = (batch_sizes == local_batch_size_tensor).all()
-    sent_segment_counts = batch_sizes.new_full(
-        (world_size,),
-        local_batch_size * feature_count,
-    )
-    received_segment_counts = batch_sizes * feature_count
-    send_splits, receive_splits, cpu_segment_splits = materialize_splits(
-        sent_segment_counts,
-        received_segment_counts,
-    )
-    received_counts = torch.ops._c10d_functional.all_to_all_single(
-        send_counts,
-        receive_splits,
-        send_splits,
-        group_name,
-    )
-    return (
-        received_counts,
-        batch_sizes,
-        receive_splits,
-        cpu_segment_splits,
-        uniform_batch_per_rank,
-    )
+def _exchange_routing_counts(
+    send_counts: torch.Tensor, group_name: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange a pooled group's ``(bags, ids)`` send counts in one all-to-all.
 
-
-def _exchange_pooled_indices(
-    bucketized_indices: torch.Tensor,
-    send_counts: torch.Tensor,
-    received_counts: torch.Tensor,
-    received_count_splits: list[int],
-    group_name: str,
-    world_size: int,
-) -> torch.Tensor:
-    send_splits = send_counts.reshape(world_size, -1).sum(dim=1)
-    receive_splits = torch.stack(
-        tuple(
-            source_counts.sum()
-            for source_counts in torch.split(
-                received_counts,
-                received_count_splits,
-            )
-        )
-    )
-    send_split_list, receive_split_list, _cpu_splits = materialize_splits(
-        send_splits,
-        receive_splits,
-    )
-    declare_split_invariants(send_split_list, bucketized_indices.shape[0])
-    declare_split_invariants(receive_split_list)
-    received_indices = torch.ops._c10d_functional.all_to_all_single(
-        bucketized_indices,
-        receive_split_list,
-        send_split_list,
-        group_name,
-    )
-    return received_indices
-
-
-def _pooled_value_splits(
-    cpu_segment_splits: torch.Tensor,
-    embedding_dim: int,
-    world_size: int,
-) -> tuple[list[int], list[int]]:
-    """Convert feature-bag counts to flattened value counts.
-
-    Each split counts bags across all features for one rank, so multiplying by
-    the per-feature embedding dimension produces the flattened TBE value count.
+    Returns the batch size each rank sends this rank, on the device, then, from
+    one device-to-host copy, the IDs this rank sends each rank and the bags and
+    IDs it receives from each rank.
     """
-    local_segment_splits, source_segment_splits = split_lists(
-        cpu_segment_splits,
-        world_size,
+    world_size = send_counts.shape[0]
+    splits = [2] * world_size
+    received = torch.ops._c10d_functional.wait_tensor(
+        torch.ops._c10d_functional.all_to_all_single(
+            send_counts.reshape(-1), splits, splits, group_name
+        )
+    ).view(world_size, 2)
+    received_bags = received[:, 0]
+    # Citrine C6: one batched D2H copy supplies every routing stage.
+    ids_sent, bags_received, ids_received = (
+        torch.cat((send_counts[:, 1], received_bags, received[:, 1]))
+        .to(device="cpu", copy=True)
+        .split(world_size)
     )
-    return (
-        [size * embedding_dim for size in local_segment_splits],
-        [size * embedding_dim for size in source_segment_splits],
-    )
+    return received_bags, ids_sent, bags_received, ids_received
 
 
-def route_table_wise_pooled_indices_grouped(
-    packed_indices: torch.Tensor,
-    packed_offsets: torch.Tensor,
+def _rows_by_local_rank(bags_received: Sequence[int], local_size: int) -> list[int]:
+    """The bags this rank received from the sources of each local rank, over
+    every node; nodes are ``local_size`` consecutive ranks."""
+    return [sum(bags_received[peer::local_size]) for peer in range(local_size)]
+
+
+def route_row_block_pooled_indices(
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
     *,
-    feature_count: int,
-    owner_rank: int,
+    num_embeddings: tuple[int, ...],
+    ranks: range,
     group_name: str,
     world_size: int,
 ) -> tuple[
@@ -456,270 +392,215 @@ def route_table_wise_pooled_indices_grouped(
     tuple[torch.Tensor, ...],
     tuple[torch.Tensor, ...],
 ]:
-    """Route complete pooled features to one table owner."""
-    packed_lengths = packed_offsets[1:] - packed_offsets[:-1]
-    received_indices, received_lengths, cpu_bag_splits, received_bag_counts = (
-        route_table_wise_jagged(
-            packed_indices,
-            packed_lengths,
-            owner_rank,
-            group_name,
-            world_size,
-            segments_per_bag=feature_count,
-        )
-    )
+    """Route a pooled group's IDs to the ranks that hold their rows.
 
+    Each feature's table splits its rows in ceil blocks over ``ranks``: every
+    rank for row-wise, the owner for table-wise, and one node for
+    table-row-wise. ``lengths`` holds the source's bag lengths, feature-major,
+    with one batch size for every feature, and ``indices`` their IDs.
+
+    One all-to-all tells each rank every source's batch size and ID count; one
+    device-to-host copy gives every split of the group's routing, forward and
+    backward. Ranks outside ``ranks`` receive no bags.
+
+    Returns this rank's feature-major IDs and offsets, sources ordered by
+    (local rank, node), and the bags it received from each rank, on the host,
+    then the route-start and route-continue pipeline boundaries.
+    """
+    feature_count = len(num_embeddings)
+    local_size = len(ranks)
+    batch_size = lengths.shape[0] // feature_count
+    if local_size > 1:
+        # Citrine C3: build the static block sizes directly on their device.
+        block_sizes = torch.tensor(
+            [row_wise_block_rows(rows, local_size) for rows in num_embeddings],
+            dtype=indices.dtype,
+            device=indices.device,
+        )
+        # Like TorchRec's pooled input distribution, pooled bags need no
+        # unbucketize permutation.
+        lengths, indices, _, _, _ = torch.ops.fbgemm.block_bucketize_sparse_features(
+            lengths,
+            indices,
+            bucketize_pos=False,
+            sequence=False,
+            block_sizes=block_sizes,
+            my_size=local_size,
+            max_B=batch_size,
+        )
+    # Bucket `b` goes to rank `ranks.start + b`, every bucket with all bags.
+    ids_per_rank = lengths.view(local_size, feature_count * batch_size).sum(dim=1)
+    send_counts = torch.nn.functional.pad(
+        torch.stack(
+            (ids_per_rank.new_full((local_size,), batch_size), ids_per_rank), dim=1
+        ),
+        (0, 0, ranks.start, world_size - ranks.stop),
+    )
+    received_bags, ids_sent_cpu, bags_received_cpu, ids_received_cpu = (
+        _exchange_routing_counts(send_counts, group_name)
+    )
+    ids_sent = ids_sent_cpu.tolist()
+    ids_received = ids_received_cpu.tolist()
+    lengths_received = [bags * feature_count for bags in bags_received_cpu.tolist()]
+    declare_split_invariants(lengths_received)
+    pending_lengths = torch.ops._c10d_functional.all_to_all_single(
+        lengths,
+        lengths_received,
+        [
+            batch_size * feature_count if peer in ranks else 0
+            for peer in range(world_size)
+        ],
+        group_name,
+    )
+    declare_split_invariants(ids_sent, indices.shape[0])
+    declare_split_invariants(ids_received)
+    pending_indices = torch.ops._c10d_functional.all_to_all_single(
+        indices, ids_received, ids_sent, group_name
+    )
+    received_lengths = torch.ops._c10d_functional.wait_tensor(pending_lengths)
+    received_indices = torch.ops._c10d_functional.wait_tensor(pending_indices)
     source_to_feature = torch.ops.recir.pooled_source_to_feature_permute(
-        received_lengths,
-        received_bag_counts,
-        feature_count,
+        received_lengths, received_bags, feature_count, local_size
     )
-    owner_lengths, owner_indices = torch.ops.recir.permute_sparse_data_1d(
-        source_to_feature.to(torch.int32),
-        received_lengths,
-        received_indices,
+    local_lengths, local_indices = torch.ops.recir.permute_sparse_data_1d(
+        source_to_feature.to(torch.int32), received_lengths, received_indices
     )
-    owner_offsets = torch.cat((owner_lengths.new_zeros((1,)), owner_lengths)).cumsum(
+    local_offsets = torch.cat((local_lengths.new_zeros((1,)), local_lengths)).cumsum(
         dim=0
     )
     return (
-        (owner_indices, owner_offsets, cpu_bag_splits),
-        (cpu_bag_splits,),
-        (owner_indices, owner_offsets),
+        (local_indices, local_offsets, bags_received_cpu),
+        (pending_lengths, indices, ids_sent_cpu, bags_received_cpu, ids_received_cpu),
+        (pending_indices, received_lengths),
     )
 
 
-def return_table_wise_pooled_embeddings_grouped(
-    owner_embeddings: torch.Tensor,
-    cpu_bag_splits: torch.Tensor,
-    *,
-    group_name: str,
-    world_size: int,
-) -> torch.Tensor:
-    """Return complete pooled rows from the table owner to source ranks."""
-    send_bag_splits, _received_bag_splits = split_lists(cpu_bag_splits, world_size)
-    return return_table_wise_rows(
-        owner_embeddings,
-        cpu_bag_splits,
-        sum(send_bag_splits),
-        group_name,
-        world_size,
-    )
-
-
-def route_table_wise_pooled_gradients_grouped(
-    gradients: torch.Tensor,
-    cpu_bag_splits: torch.Tensor,
-    *,
-    group_name: str,
-    world_size: int,
-) -> torch.Tensor:
-    """Route source gradients to the complete table owner."""
-    return route_table_wise_rows(
-        gradients,
-        cpu_bag_splits,
-        group_name,
-        world_size,
-    )
-
-
-def route_row_wise_pooled_indices_grouped(
-    packed_indices: torch.Tensor,
-    packed_offsets: torch.Tensor,
-    *,
-    num_embeddings: tuple[int, ...],
-    group_name: str,
-    world_size: int,
-) -> tuple[
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    tuple[torch.Tensor, ...],
-    tuple[torch.Tensor, ...],
-]:
-    """Route pooled IDs while preserving every feature and bag boundary."""
-    feature_count = len(num_embeddings)
-    packed_lengths = packed_offsets[1:] - packed_offsets[:-1]
-    block_sizes = torch.stack(
-        tuple(
-            packed_indices.new_full((), _row_wise_block_size(rows, world_size))
-            for rows in num_embeddings
-        )
-    )
-    send_counts, bucketized_indices, _bucketize_permute, _unbucketize_permute = (
-        torch.ops.recir.bucketize_sparse_features(
-            packed_lengths,
-            packed_indices,
-            block_sizes,
-            world_size,
-        )
-    )
-    (
-        pending_received_counts,
-        batch_sizes,
-        received_count_splits,
-        cpu_segment_splits,
-        uniform_batch_per_rank,
-    ) = _exchange_pooled_counts(
-        send_counts,
-        packed_lengths,
-        feature_count,
-        group_name,
-        world_size,
-    )
-    received_counts = torch.ops._c10d_functional.wait_tensor(pending_received_counts)
-    pending_received_indices = _exchange_pooled_indices(
-        bucketized_indices,
-        send_counts,
-        received_counts,
-        received_count_splits,
-        group_name,
-        world_size,
-    )
-    received_indices = torch.ops._c10d_functional.wait_tensor(pending_received_indices)
-    source_to_feature = torch.ops.recir.pooled_source_to_feature_permute(
-        received_counts,
-        batch_sizes,
-        feature_count,
-    )
-    feature_major_counts, feature_major_indices = (
-        torch.ops.recir.permute_sparse_data_1d(
-            source_to_feature.to(torch.int32),
-            received_counts,
-            received_indices,
-        )
-    )
-    local_offsets = torch.cat(
-        (feature_major_counts.new_zeros((1,)), feature_major_counts)
-    ).cumsum(dim=0)
-    return (
-        (
-            feature_major_indices,
-            local_offsets,
-            cpu_segment_splits,
-            uniform_batch_per_rank,
-        ),
-        (pending_received_counts, bucketized_indices, cpu_segment_splits),
-        (pending_received_indices, received_counts),
-    )
-
-
-def return_row_wise_pooled_embeddings_grouped(
+def return_row_block_pooled_embeddings(
     local_embeddings: torch.Tensor,
-    source_offsets: torch.Tensor,
-    cpu_segment_splits: torch.Tensor,
-    uniform_batch_per_rank: torch.Tensor,
+    lengths: torch.Tensor,
+    received_bags: torch.Tensor,
     *,
     feature_count: int,
-    group_name: str,
+    ranks: range,
+    intra_group_name: str | None,
+    cross_group_name: str | None,
     world_size: int,
+    rank: int,
 ) -> torch.Tensor:
-    """Return owner-local partial bag sums and combine them on source ranks."""
+    """Return a pooled group's partial bag sums to their sources, summed.
 
-    def uniform_batch(
-        embeddings: torch.Tensor,
-        _offsets: torch.Tensor,
-        _splits: torch.Tensor,
-    ) -> torch.Tensor:
-        reduced = torch.ops._c10d_functional.reduce_scatter_tensor(
-            embeddings,
-            "sum",
-            world_size,
-            group_name,
-        )
-        return torch.ops._c10d_functional.wait_tensor(reduced)
+    ``local_embeddings`` holds this rank's partial sums, one row per received
+    bag in (source local rank, source node) order. With several ranks per
+    node, an all-to-all within the node and a sum leave each rank the bags of
+    the sources with its local rank; with several nodes, an all-to-all across
+    nodes then returns each source its bags from the group's node. Row-wise
+    groups need only the first stage and table-wise groups only the second.
+    Every rank runs the same stages: on a node without the group, they
+    exchange nothing.
 
-    def variable_batch(
-        embeddings: torch.Tensor,
-        offsets: torch.Tensor,
-        segment_splits: torch.Tensor,
-    ) -> torch.Tensor:
-        output_width = embeddings.shape[1]
-        embedding_dim = output_width // feature_count
-        local_splits, source_splits = _pooled_value_splits(
-            segment_splits,
-            embedding_dim,
-            world_size,
+    ``lengths`` are the lengths of the bags this rank routed, as
+    ``route_row_block_pooled_indices`` takes them; they give its batch size.
+    ``received_bags``, on the host, counts the bags this rank received from
+    each rank, as ``route_row_block_pooled_indices`` returns them.
+    """
+    local_size = len(ranks)
+    node_count = world_size // local_size
+    local_rank = rank % local_size
+    batch_size = lengths.shape[0] // feature_count
+    width = local_embeddings.shape[1]
+    bags_received = received_bags.tolist()
+    partials = local_embeddings
+    if local_size > 1:
+        rows = _rows_by_local_rank(bags_received, local_size)
+        # With one node, a rank's rows are its own batch.
+        own_rows = batch_size if node_count == 1 else rows[local_rank]
+        send_splits = [count * width for count in rows]
+        declare_split_invariants(send_splits, partials.numel())
+        receive_splits = [own_rows * width] * local_size
+        declare_split_invariants(receive_splits)
+        exchanged = torch.ops._c10d_functional.wait_tensor(
+            torch.ops._c10d_functional.all_to_all_single(
+                partials.reshape(-1), receive_splits, send_splits, intra_group_name
+            )
         )
-        declare_split_invariants(source_splits, embeddings.numel())
-        declare_split_invariants(local_splits)
-        returned = torch.ops._c10d_functional.all_to_all_single(
-            embeddings.reshape(-1),
-            local_splits,
-            source_splits,
-            group_name,
+        partials = exchanged.view(local_size, own_rows, width).sum(dim=0)
+    if node_count == 1:
+        return partials
+    group_node = ranks.start // local_size
+    send_splits = [bags * width for bags in bags_received[local_rank::local_size]]
+    declare_split_invariants(send_splits, partials.numel())
+    returned = torch.ops._c10d_functional.wait_tensor(
+        torch.ops._c10d_functional.all_to_all_single(
+            partials.reshape(-1),
+            [
+                batch_size * width if node == group_node else 0
+                for node in range(node_count)
+            ],
+            send_splits,
+            cross_group_name,
         )
-        returned = torch.ops._c10d_functional.wait_tensor(returned)
-        return torch.ops.recir.sum_pooled_embeddings(
-            returned,
-            offsets,
-            feature_count,
-            world_size,
-            output_width,
-        )
-
-    return torch.cond(
-        uniform_batch_per_rank,
-        uniform_batch,
-        variable_batch,
-        (local_embeddings, source_offsets, cpu_segment_splits),
     )
+    return returned.view(batch_size, width)
 
 
-def route_row_wise_pooled_gradients_grouped(
+def route_row_block_pooled_gradients(
     gradients: torch.Tensor,
     local_embeddings: torch.Tensor,
-    cpu_segment_splits: torch.Tensor,
-    uniform_batch_per_rank: torch.Tensor,
+    received_bags: torch.Tensor,
     *,
-    feature_count: int,
-    group_name: str,
+    ranks: range,
+    intra_group_name: str | None,
+    cross_group_name: str | None,
     world_size: int,
+    rank: int,
 ) -> torch.Tensor:
-    """Send each source bag gradient to every row owner."""
+    """Send each source's output gradients to every rank that pooled its bags,
+    mirroring ``return_row_block_pooled_embeddings``: across nodes to the
+    group's node, then replicated to every rank of that node. Returns the
+    gradients of ``local_embeddings``, this rank's partial sums."""
+    local_size = len(ranks)
+    node_count = world_size // local_size
+    local_rank = rank % local_size
+    width = gradients.shape[1]
+    bags_received = received_bags.tolist()
+    if node_count > 1:
+        group_node = ranks.start // local_size
+        receive_splits = [
+            bags * width for bags in bags_received[local_rank::local_size]
+        ]
+        declare_split_invariants(
+            receive_splits, local_embeddings.numel() if local_size == 1 else None
+        )
+        gradients = torch.ops._c10d_functional.wait_tensor(
+            torch.ops._c10d_functional.all_to_all_single(
+                gradients.contiguous().view(-1),
+                receive_splits,
+                [
+                    gradients.numel() if node == group_node else 0
+                    for node in range(node_count)
+                ],
+                cross_group_name,
+            )
+        ).view(-1, width)
+    if local_size > 1:
+        replicated = gradients.unsqueeze(0).expand(local_size, -1, -1).contiguous()
+        receive_splits = [
+            count * width for count in _rows_by_local_rank(bags_received, local_size)
+        ]
+        declare_split_invariants(receive_splits, local_embeddings.numel())
+        gradients = torch.ops._c10d_functional.wait_tensor(
+            torch.ops._c10d_functional.all_to_all_single(
+                replicated.view(-1),
+                receive_splits,
+                [gradients.numel()] * local_size,
+                intra_group_name,
+            )
+        )
+    return gradients.reshape(local_embeddings.shape)
 
-    def uniform_batch(
-        source_gradients: torch.Tensor,
-        _local_embeddings: torch.Tensor,
-        _splits: torch.Tensor,
-    ) -> torch.Tensor:
-        gathered = torch.ops._c10d_functional.all_gather_into_tensor(
-            source_gradients,
-            world_size,
-            group_name,
-        )
-        return torch.ops._c10d_functional.wait_tensor(gathered)
 
-    def variable_batch(
-        source_gradients: torch.Tensor,
-        embeddings: torch.Tensor,
-        segment_splits: torch.Tensor,
-    ) -> torch.Tensor:
-        output_width = source_gradients.shape[1]
-        embedding_dim = output_width // feature_count
-        local_splits, source_splits = _pooled_value_splits(
-            segment_splits,
-            embedding_dim,
-            world_size,
-        )
-        replicated = (
-            source_gradients.unsqueeze(0).expand(world_size, -1, -1).contiguous()
-        )
-        declare_split_invariants(local_splits, replicated.numel())
-        declare_split_invariants(source_splits, embeddings.numel())
-        received = torch.ops._c10d_functional.all_to_all_single(
-            replicated.reshape(-1),
-            source_splits,
-            local_splits,
-            group_name,
-        )
-        received = torch.ops._c10d_functional.wait_tensor(received)
-        return torch.ops.recir.reshape_pooled_gradients(received, embeddings)
-
-    return torch.cond(
-        uniform_batch_per_rank,
-        uniform_batch,
-        variable_batch,
-        (gradients, local_embeddings, cpu_segment_splits),
-    )
+def _lengths_from_offsets(offsets: torch.Tensor) -> torch.Tensor:
+    return offsets[1:] - offsets[:-1]
 
 
 def _tensor_value(node: fx.Node) -> torch.Tensor:
@@ -767,6 +648,34 @@ def _pooled_lookup_site(
         offsets,
         "sum" if mode == 0 else "mean",
     )
+
+
+def _bag_source(offsets: fx.Node) -> fx.Node:
+    """The KJT split whose per-key offsets ``offsets`` is, else ``offsets``
+    itself: pooled lookups share a TBE group only when they pool one KJT, as
+    DMP builds one TBE per sharded EBC and never merges EBCs."""
+    split = offsets.args[0] if offsets.target is operator.getitem else None
+    if isinstance(split, fx.Node) and isinstance(split.target, torch._ops.OpOverload):
+        if split.target.name() == "recir_torchrec::kjt_split_per_feature_with_offsets":
+            return split
+    return offsets
+
+
+def _raise_on_split_tables(groups: Iterable[Sequence[_LookupSite]]) -> None:
+    """Raise unless all lookups of each table share one TBE group: every group
+    would train its own copy of the table's rows."""
+    group_of: dict[str, int] = {}
+    split: set[str] = set()
+    for index, sites in enumerate(groups):
+        for site in sites:
+            if group_of.setdefault(site.fqn, index) != index:
+                split.add(site.fqn)
+    if split:
+        raise NotImplementedError(
+            f"Lookups of TBE tables {sorted(split)} need separate TBE groups, for "
+            "example for two calls of one EBC, and each group would train its "
+            "own copy of a table."
+        )
 
 
 def _lookup_site_from_node(
@@ -995,15 +904,71 @@ def _rewrite_relevant_kjt_permutations(
         gm.graph.erase_node(node)
 
 
+# Cached by the world process group so train and eval share subgroups and c10d's
+# weak references stay alive for the group's lifetime without leaking across
+# `destroy_process_group`.
+_NODE_PROCESS_GROUPS: weakref.WeakKeyDictionary[
+    ProcessGroup, dict[int, tuple[ProcessGroup, ProcessGroup]]
+] = weakref.WeakKeyDictionary()
+
+
+def _table_row_wise_group_names(
+    mesh: DeviceMesh,
+    process_group: ProcessGroup | None,
+    local_size: int,
+    fallback_group_name: str,
+) -> tuple[str, str]:
+    """Names of this rank's intra-node and cross-node process groups, creating
+    and caching them on the world process group when distributed is active."""
+    if not dist.is_initialized():
+        return f"{fallback_group_name}_intra", f"{fallback_group_name}_cross"
+    world_pg = process_group if process_group is not None else mesh.get_group()
+    if not isinstance(world_pg, ProcessGroup):
+        return f"{fallback_group_name}_intra", f"{fallback_group_name}_cross"
+    world_ranks = dist.get_process_group_ranks(world_pg)
+    if world_ranks != list(range(dist.get_world_size())):
+        raise NotImplementedError(
+            "Table-row-wise TBE subgroups require the embedding process group "
+            f"to span all world ranks in order; got ranks {world_ranks} for "
+            f"world size {dist.get_world_size()}."
+        )
+    cached = _NODE_PROCESS_GROUPS.setdefault(world_pg, {})
+    if local_size not in cached:
+        world_size = mesh.size()
+        intra, _ = dist.new_subgroups_by_enumeration(
+            [
+                list(range(start, start + local_size))
+                for start in range(0, world_size, local_size)
+            ],
+            group_desc="recir_twrw_intra",
+        )
+        cross, _ = dist.new_subgroups_by_enumeration(
+            [
+                list(range(local_rank, world_size, local_size))
+                for local_rank in range(local_size)
+            ],
+            group_desc="recir_twrw_cross",
+        )
+        if not isinstance(intra, ProcessGroup) or not isinstance(cross, ProcessGroup):
+            raise RuntimeError("Every rank must join a table-row-wise process group.")
+        cached[local_size] = (intra, cross)
+    intra, cross = cached[local_size]
+    return funcol._resolve_group_name(intra), funcol._resolve_group_name(cross)
+
+
 class TBESparseEmbeddingTransform(RegionTransform):
     """Use grouped local TBE while retaining sparse collectives in the graph.
 
     Supports unpooled and SUM/MEAN pooled one-dimensional feature ID tensors
     with Exact RowWiseAdagrad and no weight decay. Compatible lookup sites are
-    grouped by pooling shape, dtype, device, embedding dimension, storage
-    location, and optimizer settings. Row-wise pooled groups with equal bag
-    counts across ranks select reduce-scatter automatically; unequal counts use
-    variable-split all-to-all.
+    grouped by placement, pooling shape, dtype, device, embedding dimension,
+    storage location, and optimizer settings, and pooled sites also by the KJT
+    they look up, as DMP builds one TBE per sharded EBC.
+
+    Pooled table-row-wise tables split their rows over the ranks of one node,
+    as the plan's ``table_row_wise_group_size`` defines nodes; the transform
+    creates and caches this rank's intra-node and cross-node subgroups on
+    demand.
     """
 
     def __init__(
@@ -1024,7 +989,10 @@ class TBESparseEmbeddingTransform(RegionTransform):
     ) -> None:
         """``forward_root_fqn``: the called module whose forward is re-traced
         and rewritten (it must own every TBE table; ``""`` is the root module).
-        Defaults to the deepest such module."""
+        Defaults to the deepest such module.
+
+        ``num_embeddings_map`` gives each table's global row count and defaults
+        to the tables of ``mod``, the pre-shard module."""
         if segments_per_feature <= 0:
             raise ValueError("TBE segments per feature must be positive.")
         self.embedding_param_fqns = embedding_param_fqns
@@ -1056,7 +1024,18 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self._segments_per_feature: int = segments_per_feature
         self._use_index_dedup: bool = use_index_dedup
         for fqn in self._source_fqns:
-            self._table_wise_owner(fqn)
+            self._row_ranks(fqn)
+        self._intra_group_name: str | None = None
+        self._cross_group_name: str | None = None
+        local_size = (
+            None if embedding_plan is None else embedding_plan.table_row_wise_group_size
+        )
+        if local_size is not None:
+            self._intra_group_name, self._cross_group_name = (
+                _table_row_wise_group_names(
+                    mesh, process_group, local_size, self.group_name
+                )
+            )
 
     def _sharding_type(self, fqn: str) -> EmbeddingShardingType:
         if self.embedding_plan is None:
@@ -1066,23 +1045,22 @@ class TBESparseEmbeddingTransform(RegionTransform):
             raise ValueError(
                 f"Embedding sharding plan does not classify parameter {fqn!r}."
             )
-        if sharding_type not in (
-            EmbeddingShardingType.ROW_WISE,
-            EmbeddingShardingType.TABLE_WISE,
-        ):
-            raise NotImplementedError(
-                f"TBE transform does not support sharding type {sharding_type.value!r}."
-            )
         return sharding_type
 
-    def _table_wise_owner(self, fqn: str) -> int | None:
-        sharding_type = self._sharding_type(fqn)
-        if sharding_type == EmbeddingShardingType.ROW_WISE:
-            return None
-        embedding_plan = self.embedding_plan
-        if embedding_plan is None:
-            raise RuntimeError("Table-wise TBE requires an embedding sharding plan.")
-        return embedding_plan.table_wise_owner(fqn)
+    def _row_ranks(self, fqn: str) -> range:
+        self._sharding_type(fqn)
+        if self.embedding_plan is None:
+            return range(self.world_size)
+        return self.embedding_plan.row_ranks(fqn, self.world_size)
+
+    def _stage_group_names(self, local_size: int) -> tuple[str | None, str | None]:
+        """The process groups of a pooled group's two return stages: within
+        its node, and across nodes."""
+        if local_size == self.world_size:
+            return self.group_name, None
+        if local_size == 1:
+            return None, self.group_name
+        return self._intra_group_name, self._cross_group_name
 
     def _embedding_location(self, fqn: str) -> str:
         if self.embedding_plan is None:
@@ -1146,17 +1124,6 @@ class TBESparseEmbeddingTransform(RegionTransform):
             fqn: self._capture_table_state(module, fqn) for fqn in self._source_fqns
         }
 
-    def _expected_local_rows(self, fqn: str, global_rows: int, rank: int) -> int:
-        if self._sharding_type(fqn) == EmbeddingShardingType.TABLE_WISE:
-            owner_rank = self._table_wise_owner(fqn)
-            return global_rows if owner_rank == rank else 0
-        expected_rows = _row_wise_local_rows(global_rows, self.world_size, rank)
-        if expected_rows == 0:
-            raise NotImplementedError(
-                "TBE row-wise sharding requires non-empty local table shards."
-            )
-        return expected_rows
-
     def _optimizer_entry(
         self,
         fqn: str,
@@ -1176,12 +1143,17 @@ class TBESparseEmbeddingTransform(RegionTransform):
         parameter = module.get_parameter(fqn)
         if parameter.dim() != 2:
             raise ValueError(f"TBE embedding parameter {fqn!r} must be 2-D.")
-        global_rows = self.num_embeddings_map.get(
-            fqn, int(parameter.shape[0]) * self.world_size
-        )
+        # A shard's own row count cannot give the table's: shards may be uneven
+        # or empty.
+        if fqn not in self.num_embeddings_map:
+            raise ValueError(
+                f"TBE table {fqn!r} needs its global row count: pass the pre-shard "
+                "module or num_embeddings_map."
+            )
+        global_rows = self.num_embeddings_map[fqn]
         rank = self._rank()
         local_rows = int(parameter.shape[0])
-        expected_local_rows = self._expected_local_rows(fqn, global_rows, rank)
+        expected_local_rows = row_block(global_rows, self._row_ranks(fqn), rank)[1]
         if local_rows != expected_local_rows:
             raise NotImplementedError(
                 "TBE sparse routing received an unexpected local table shape; "
@@ -1286,13 +1258,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
             state = self._table_states[site.fqn]
             parameter = state.parameter
             sharding_type = self._sharding_type(site.fqn)
-            owner_rank = self._table_wise_owner(site.fqn)
             key = (
                 sharding_type,
-                owner_rank,
+                self._row_ranks(site.fqn),
                 site.pooling
                 if sharding_type == EmbeddingShardingType.TABLE_WISE
                 else site.pooling != "none",
+                None if site.offsets is None else _bag_source(site.offsets),
                 parameter.device,
                 parameter.dtype,
                 int(parameter.shape[1]),
@@ -1303,6 +1275,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 id(state.settings.learning_rate_tensor),
             )
             grouped.setdefault(key, []).append(site)
+        _raise_on_split_tables(grouped.values())
         module = self.mod
         if module is None:
             raise RuntimeError("prepare_after_shard must set the source module.")
@@ -1331,17 +1304,19 @@ class TBESparseEmbeddingTransform(RegionTransform):
         if any((site.pooling != "none") != is_pooled for site in sites):
             raise RuntimeError("TBE group mixed pooled and unpooled lookup sites.")
         sharding_type = self._sharding_type(sites[0].fqn)
-        owner_rank = self._table_wise_owner(sites[0].fqn)
-        if sharding_type == EmbeddingShardingType.TABLE_WISE and not is_pooled:
+        ranks = self._row_ranks(sites[0].fqn)
+        if sharding_type != EmbeddingShardingType.ROW_WISE and not is_pooled:
             raise NotImplementedError(
-                "Table-wise TBE currently supports pooled EBC lookups only."
+                "Table-wise and table-row-wise TBE support pooled EBC lookups only."
             )
+        # Only a table-wise owner pools whole bags; partial sums pool as SUM,
+        # and the source divides.
         pooling_mode = sites[0].pooling
-        if sharding_type == EmbeddingShardingType.ROW_WISE and pooling_mode == "mean":
+        if sharding_type != EmbeddingShardingType.TABLE_WISE and pooling_mode == "mean":
             pooling_mode = "sum"
         if any(
             self._sharding_type(site.fqn) != sharding_type
-            or self._table_wise_owner(site.fqn) != owner_rank
+            or self._row_ranks(site.fqn) != ranks
             or (
                 sharding_type == EmbeddingShardingType.TABLE_WISE
                 and site.pooling != pooling_mode
@@ -1411,10 +1386,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
         return table_fqns, local_tbe
 
     def _owns_table(self, fqn: str) -> bool:
-        if self._sharding_type(fqn) == EmbeddingShardingType.ROW_WISE:
-            return True
-        owner_rank = self._table_wise_owner(fqn)
-        return self._rank() == owner_rank
+        # Ranks outside a table's placement, and empty row blocks, hold no rows.
+        return int(self._table_states[fqn].parameter.shape[0]) > 0
 
     def _tbe_source_weight(self, fqn: str) -> torch.Tensor:
         parameter = self._table_states[fqn].parameter
@@ -1496,14 +1469,11 @@ class TBESparseEmbeddingTransform(RegionTransform):
             output.meta = dict(site.output.meta)
         if (
             site.pooling == "mean"
-            and self._sharding_type(site.fqn) == EmbeddingShardingType.ROW_WISE
+            and self._sharding_type(site.fqn) != EmbeddingShardingType.TABLE_WISE
         ):
             offsets = cast(fx.Node, site.offsets)
             output, _ = _inline_before(
-                gm,
-                insertion_target,
-                _mean_from_pooled_sum,
-                (output, offsets),
+                gm, insertion_target, _mean_from_pooled_sum, (output, offsets)
             )
             output.meta = dict(site.output.meta)
         return output
@@ -1514,23 +1484,11 @@ class TBESparseEmbeddingTransform(RegionTransform):
         device: torch.device,
         is_pooled: bool,
     ) -> _CompiledGroup:
-        sharding_type = self._sharding_type(sites[0].fqn)
-        owner_rank = self._table_wise_owner(sites[0].fqn)
-        if any(
-            self._sharding_type(site.fqn) != sharding_type
-            or self._table_wise_owner(site.fqn) != owner_rank
-            for site in sites
-        ):
-            raise RuntimeError("TBE group mixed embedding placements.")
         return _CompiledGroup(
             sites=tuple(
                 _FeatureSite(
                     site.fqn,
-                    self.num_embeddings_map.get(
-                        site.fqn,
-                        int(self._table_states[site.fqn].parameter.shape[0])
-                        * self.world_size,
-                    ),
+                    self.num_embeddings_map[site.fqn],
                     int(self._table_states[site.fqn].parameter.shape[1]),
                 )
                 for site in sites
@@ -1539,8 +1497,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             hash_size_cumsum=self._dedup_hash_size_cumsum(sites),
             hash_size_offset=self._dedup_hash_size_offset(sites),
             is_pooled=is_pooled,
-            sharding_type=sharding_type,
-            owner_rank=owner_rank,
+            ranks=self._row_ranks(sites[0].fqn),
         )
 
     def _dedup_hash_size_cumsum(
@@ -1746,21 +1703,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
         group_index: int,
     ) -> None:
         if group.is_pooled:
-            if group.sharding_type == EmbeddingShardingType.TABLE_WISE:
-                self._route_table_wise_pooled_group(gm, forward, group)
-                return
-            if group.sharding_type != EmbeddingShardingType.ROW_WISE:
-                raise NotImplementedError(
-                    "TBE pooled routing does not support sharding type "
-                    f"{group.sharding_type.value!r}."
-                )
             self._route_pooled_group(gm, forward, group)
             return
-        if group.sharding_type != EmbeddingShardingType.ROW_WISE:
-            raise NotImplementedError(
-                "TBE unpooled routing does not support sharding type "
-                f"{group.sharding_type.value!r}."
-            )
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
         if packed_indices.target != torch.ops.aten.cat.default:
             raise RuntimeError("Expected LocalTBEGroup to pack indices with aten.cat.")
@@ -1922,8 +1866,15 @@ class TBESparseEmbeddingTransform(RegionTransform):
         forward: fx.Node,
         group: _CompiledGroup,
     ) -> None:
+        """Route a pooled group at its own lookup, the same way on every rank:
+        a rank that holds none of the group's rows looks up, on its placeholder
+        tables, the zero bags it receives."""
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
-
+        source_lengths, _ = _inline_before(
+            gm, forward, _lengths_from_offsets, (packed_offsets,)
+        )
+        if not isinstance(source_lengths, fx.Node):
+            raise RuntimeError("Expected pooled lengths to be an FX node.")
         # The unpooled dedup path reconstructs one output row per original ID.
         # Pooled routing must preserve per-bag membership instead, so it routes
         # every ID until a bag-aware reverse mapping is available.
@@ -1931,12 +1882,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
             gm,
             forward,
             partial(
-                route_row_wise_pooled_indices_grouped,
+                route_row_block_pooled_indices,
                 num_embeddings=tuple(site.global_rows for site in group.sites),
+                ranks=group.ranks,
                 group_name=self.group_name,
                 world_size=self.world_size,
             ),
-            (packed_indices, packed_offsets),
+            (packed_indices, source_lengths),
         )
         output, start_boundary, continue_boundary = route_output
         start_nodes = _dependency_closure(start_boundary, route_nodes)
@@ -1947,19 +1899,14 @@ class TBESparseEmbeddingTransform(RegionTransform):
         preprocess_nodes = {
             node
             for node in _dependency_closure(
-                (packed_indices, packed_offsets), graph_nodes - route_nodes
+                (packed_indices, source_lengths), graph_nodes - route_nodes
             )
             if node.op not in ("placeholder", "get_attr")
         }
         mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
         mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
         mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
-        (
-            received_indices,
-            local_offsets,
-            cpu_segment_splits,
-            uniform_batch_per_rank,
-        ) = output
+        received_indices, local_offsets, received_bags = output
         lookup_nodes = self._replace_forward_inputs(
             gm,
             forward,
@@ -1972,9 +1919,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
             self._return_pooled_group_output(
                 gm,
                 forward_output,
-                packed_offsets,
-                cpu_segment_splits,
-                uniform_batch_per_rank,
+                source_lengths,
+                received_bags,
                 group,
             )
         )
@@ -1983,148 +1929,19 @@ class TBESparseEmbeddingTransform(RegionTransform):
             gm,
             forward,
             forward_output,
-            cpu_segment_splits,
-            uniform_batch_per_rank,
+            received_bags,
             group,
         )
-
-    def _route_table_wise_pooled_group(
-        self,
-        gm: fx.GraphModule,
-        forward: fx.Node,
-        group: _CompiledGroup,
-    ) -> None:
-        owner_rank = group.owner_rank
-        if owner_rank is None:
-            raise RuntimeError("Table-wise TBE group is missing its owner rank.")
-        packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
-        feature_count = len(group.sites)
-        route_output, route_nodes = _inline_before(
-            gm,
-            forward,
-            partial(
-                route_table_wise_pooled_indices_grouped,
-                feature_count=feature_count,
-                owner_rank=owner_rank,
-                group_name=self.group_name,
-                world_size=self.world_size,
-            ),
-            (packed_indices, packed_offsets),
-        )
-        output, start_boundary, continue_boundary = route_output
-        start_nodes = _dependency_closure(start_boundary, route_nodes)
-        continue_nodes = (
-            _dependency_closure(continue_boundary, route_nodes) - start_nodes
-        )
-        graph_nodes = set(gm.graph.nodes)
-        preprocess_nodes = {
-            node
-            for node in _dependency_closure(
-                (packed_indices, packed_offsets), graph_nodes - route_nodes
-            )
-            if node.op not in ("placeholder", "get_attr")
-        }
-        mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
-        mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
-        mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
-        owner_indices, owner_offsets, cpu_bag_splits = output
-        lookup_nodes = self._replace_forward_inputs(
-            gm,
-            forward,
-            packed_indices,
-            packed_offsets,
-            owner_indices,
-            owner_offsets,
-        )
-        lookup_nodes.update(
-            self._return_table_wise_pooled_group_output(
-                gm,
-                forward_output,
-                cpu_bag_splits,
-                packed_offsets,
-                group,
-            )
-        )
-        mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
-        self._route_table_wise_pooled_group_backward(
-            gm,
-            forward,
-            cpu_bag_splits,
-            group,
-        )
-
-    def _return_table_wise_pooled_group_output(
-        self,
-        gm: fx.GraphModule,
-        forward_output: fx.Node,
-        cpu_bag_splits: fx.Node,
-        source_offsets: fx.Node,
-        group: _CompiledGroup,
-    ) -> set[fx.Node]:
-        output_width = len(group.sites) * group.sites[0].embedding_dim
-        node_positions = {node: index for index, node in enumerate(gm.graph.nodes)}
-        first_output_user = min(forward_output.users, key=node_positions.__getitem__)
-        returned_output, new_nodes = _inline_before(
-            gm,
-            first_output_user,
-            partial(
-                return_table_wise_pooled_embeddings_grouped,
-                group_name=self.group_name,
-                world_size=self.world_size,
-            ),
-            (forward_output, cpu_bag_splits),
-        )
-        if not isinstance(returned_output, fx.Node):
-            raise RuntimeError("Expected table-wise routing to return an FX node.")
-        source_offsets_value = source_offsets.meta.get("val")
-        forward_output_value = forward_output.meta.get("val")
-        if not isinstance(source_offsets_value, torch.Tensor) or not isinstance(
-            forward_output_value, torch.Tensor
-        ):
-            raise RuntimeError(
-                "Expected table-wise routing nodes to carry tensor metadata."
-            )
-        returned_output.meta = dict(forward_output.meta)
-        source_bag_count = (source_offsets_value.shape[0] - 1) // len(group.sites)
-        returned_output.meta["val"] = forward_output_value.new_empty(
-            (source_bag_count, output_width)
-        )
-        for user in tuple(forward_output.users):
-            if user not in new_nodes:
-                user.replace_input_with(forward_output, returned_output)
-        return new_nodes
-
-    def _route_table_wise_pooled_group_backward(
-        self,
-        gm: fx.GraphModule,
-        forward: fx.Node,
-        cpu_bag_splits: fx.Node,
-        group: _CompiledGroup,
-    ) -> None:
-        backward, grad_output = self._tbe_backward_and_gradient(gm, forward)
-        routed_grad, _ = _inline_before(
-            gm,
-            backward,
-            partial(
-                route_table_wise_pooled_gradients_grouped,
-                group_name=self.group_name,
-                world_size=self.world_size,
-            ),
-            (grad_output, cpu_bag_splits),
-        )
-        _set_node_argument(backward, "grad_output", routed_grad)
 
     def _return_pooled_group_output(
         self,
         gm: fx.GraphModule,
         forward_output: fx.Node,
-        source_offsets: fx.Node,
-        cpu_segment_splits: fx.Node,
-        uniform_batch_per_rank: fx.Node,
+        source_lengths: fx.Node,
+        received_bags: fx.Node,
         group: _CompiledGroup,
     ) -> set[fx.Node]:
-        feature_count = len(group.sites)
-        output_width = feature_count * group.sites[0].embedding_dim
+        intra_group_name, cross_group_name = self._stage_group_names(len(group.ranks))
         node_positions = {node: index for index, node in enumerate(gm.graph.nodes)}
         first_output_user = min(
             forward_output.users,
@@ -2134,33 +1951,18 @@ class TBESparseEmbeddingTransform(RegionTransform):
             gm,
             first_output_user,
             partial(
-                return_row_wise_pooled_embeddings_grouped,
-                feature_count=feature_count,
-                group_name=self.group_name,
+                return_row_block_pooled_embeddings,
+                feature_count=len(group.sites),
+                ranks=group.ranks,
+                intra_group_name=intra_group_name,
+                cross_group_name=cross_group_name,
                 world_size=self.world_size,
+                rank=self._rank(),
             ),
-            (
-                forward_output,
-                source_offsets,
-                cpu_segment_splits,
-                uniform_batch_per_rank,
-            ),
+            (forward_output, source_lengths, received_bags),
         )
         if not isinstance(returned_output, fx.Node):
             raise RuntimeError("Expected pooled routing to return an FX node.")
-        source_offsets_value = source_offsets.meta.get("val")
-        forward_output_value = forward_output.meta.get("val")
-        if not isinstance(source_offsets_value, torch.Tensor) or not isinstance(
-            forward_output_value, torch.Tensor
-        ):
-            raise RuntimeError(
-                "Expected pooled routing nodes to carry tensor metadata."
-            )
-        returned_output.meta = dict(forward_output.meta)
-        source_bag_count = (source_offsets_value.shape[0] - 1) // feature_count
-        returned_output.meta["val"] = forward_output_value.new_empty(
-            (source_bag_count, output_width)
-        )
         for user in tuple(forward_output.users):
             if user not in new_nodes:
                 user.replace_input_with(forward_output, returned_output)
@@ -2200,27 +2002,23 @@ class TBESparseEmbeddingTransform(RegionTransform):
         gm: fx.GraphModule,
         forward: fx.Node,
         forward_output: fx.Node,
-        cpu_segment_splits: fx.Node,
-        uniform_batch_per_rank: fx.Node,
+        received_bags: fx.Node,
         group: _CompiledGroup,
     ) -> None:
         backward, grad_output = self._tbe_backward_and_gradient(gm, forward)
-        feature_count = len(group.sites)
+        intra_group_name, cross_group_name = self._stage_group_names(len(group.ranks))
         routed_grad, _ = _inline_before(
             gm,
             backward,
             partial(
-                route_row_wise_pooled_gradients_grouped,
-                feature_count=feature_count,
-                group_name=self.group_name,
+                route_row_block_pooled_gradients,
+                ranks=group.ranks,
+                intra_group_name=intra_group_name,
+                cross_group_name=cross_group_name,
                 world_size=self.world_size,
+                rank=self._rank(),
             ),
-            (
-                grad_output,
-                forward_output,
-                cpu_segment_splits,
-                uniform_batch_per_rank,
-            ),
+            (grad_output, forward_output, received_bags),
         )
         _set_node_argument(backward, "grad_output", routed_grad)
 

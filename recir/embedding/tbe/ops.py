@@ -272,16 +272,20 @@ def pooled_source_to_feature_permute(
     source_major_lengths: torch.Tensor,
     batch_sizes: torch.Tensor,
     feature_count: int,
+    local_size: int,
 ) -> torch.Tensor:
     """Build the segment permutation from source-major to feature-major bags.
 
     For each source rank, ``source_major_lengths`` contains
-    ``batch_sizes[source] * feature_count`` consecutive bag lengths.
+    ``batch_sizes[source] * feature_count`` consecutive bag lengths. Each
+    feature's bags follow (source local rank, source node) order, nodes being
+    ``local_size`` consecutive ranks; with one node, that is source rank order.
     """
     if source_major_lengths.dim() != 1 or batch_sizes.dim() != 1:
         raise ValueError("Pooled lengths and batch sizes must be one-dimensional.")
     if feature_count <= 0:
         raise ValueError("Pooled feature count must be positive.")
+    world_size = batch_sizes.shape[0]
     source_spans = batch_sizes * feature_count
     source_ids = torch.repeat_interleave(
         torch.arange(batch_sizes.shape[0], device=batch_sizes.device),
@@ -300,7 +304,17 @@ def pooled_source_to_feature_permute(
         rounding_mode="floor",
     )
     bag_ids = torch.remainder(source_positions, source_batch_sizes)
-    batch_starts = batch_sizes.cumsum(dim=0) - batch_sizes
+    # Citrine C3: build the static source order directly on its device.
+    source_order = (
+        torch.arange(world_size, device=batch_sizes.device)
+        .reshape(world_size // local_size, local_size)
+        .t()
+        .reshape(-1)
+    )
+    ordered_sizes = batch_sizes[source_order]
+    batch_starts = torch.empty_like(batch_sizes).scatter(
+        0, source_order, ordered_sizes.cumsum(dim=0) - ordered_sizes
+    )
     target_positions = (
         feature_ids * batch_sizes.sum() + batch_starts[source_ids] + bag_ids
     )
@@ -316,71 +330,13 @@ def _fake_pooled_source_to_feature_permute(
     source_major_lengths: torch.Tensor,
     batch_sizes: torch.Tensor,
     feature_count: int,
+    local_size: int,
 ) -> torch.Tensor:
-    del batch_sizes, feature_count
+    del batch_sizes, feature_count, local_size
     return source_major_lengths.new_empty(
         source_major_lengths.shape,
         dtype=torch.int64,
     )
-
-
-@torch.library.custom_op("recir::sum_pooled_embeddings", mutates_args=())
-def sum_pooled_embeddings(
-    partials: torch.Tensor,
-    source_offsets: torch.Tensor,
-    feature_count: int,
-    world_size: int,
-    output_width: int,
-) -> torch.Tensor:
-    """Combine one row-wise pooled partial per owner and source bag."""
-    if partials.dim() != 1:
-        raise ValueError("Pooled embedding partials must be one-dimensional.")
-    if source_offsets.dim() != 1:
-        raise ValueError("Pooled source offsets must be one-dimensional.")
-    if feature_count <= 0:
-        raise ValueError("Pooled feature count must be positive.")
-    if (source_offsets.shape[0] - 1) % feature_count != 0:
-        raise ValueError("Pooled source offsets do not contain equal-sized features.")
-    batch_size = (source_offsets.shape[0] - 1) // feature_count
-    if partials.shape[0] != world_size * batch_size * output_width:
-        raise ValueError("Pooled embedding partial size does not match the mesh.")
-    return partials.reshape(world_size, batch_size, output_width).sum(dim=0)
-
-
-@sum_pooled_embeddings.register_fake
-def _fake_sum_pooled_embeddings(
-    partials: torch.Tensor,
-    source_offsets: torch.Tensor,
-    feature_count: int,
-    world_size: int,
-    output_width: int,
-) -> torch.Tensor:
-    del world_size
-    batch_size = (source_offsets.shape[0] - 1) // feature_count
-    return partials.new_empty((batch_size, output_width))
-
-
-@torch.library.custom_op("recir::reshape_pooled_gradients", mutates_args=())
-def reshape_pooled_gradients(
-    gradients: torch.Tensor,
-    local_embeddings: torch.Tensor,
-) -> torch.Tensor:
-    """Restore owner-local bag gradients after a flat all-to-all."""
-    if gradients.dim() != 1:
-        raise ValueError("Pooled gradients must be one-dimensional.")
-    if local_embeddings.dim() != 2:
-        raise ValueError("Pooled local embeddings must be two-dimensional.")
-    if gradients.shape[0] != local_embeddings.numel():
-        raise ValueError("Pooled gradient size does not match local embeddings.")
-    return gradients.reshape(local_embeddings.shape).clone()
-
-
-@reshape_pooled_gradients.register_fake
-def _fake_reshape_pooled_gradients(
-    gradients: torch.Tensor,
-    local_embeddings: torch.Tensor,
-) -> torch.Tensor:
-    return gradients.new_empty(local_embeddings.shape)
 
 
 def register_tbe_group(group: Any) -> int:
