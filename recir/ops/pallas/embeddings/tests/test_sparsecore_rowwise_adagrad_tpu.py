@@ -4,8 +4,9 @@
 # LICENSE file in the root directory of this source tree.
 
 """The SparseCore row-wise Adagrad kernel on a window of the table (``table_rows``)
-updates the same rows as on the whole table, bit for bit. Needs a SparseCore: skips
-elsewhere."""
+updates the same rows as on the whole table, bit for bit; and a row's update, FP16
+rounding included, does not depend on the other rows of the call (an update split
+into two calls gives the same table). Needs a SparseCore: skips elsewhere."""
 
 import unittest
 
@@ -53,3 +54,34 @@ class WindowAdagradTest(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(m2), np.asarray(m1))
         others = np.setdiff1d(np.arange(window_rows), slot_of[used])
         np.testing.assert_array_equal(new_window[others], window[others])
+
+
+@unittest.skipUnless(jax.default_backend() == "tpu", "needs a TPU with SparseCores")
+class SplitAdagradTest(unittest.TestCase):
+    def test_an_update_split_in_two_calls_is_the_same_update(self) -> None:
+        rng = np.random.default_rng(1)
+        rows_in_table, n, dim = 1 << 14, 1 << 13, 256
+        rows = rng.integers(0, rows_in_table // 4, size=n).astype(np.int32)
+        rows[rng.random(n) < 0.2] = -1
+        table = (rng.standard_normal((rows_in_table, dim)) * 0.02).astype(np.float16)
+        table = table.astype(np.float32)
+        momentum = rng.random(rows_in_table).astype(np.float32) * 0.01
+        grads = (rng.standard_normal((n, dim)) * 0.03).astype(np.float32)
+        first = rng.random(rows_in_table) < 0.4
+        mine = rows >= 0
+        part = mine & first[np.maximum(rows, 0)]
+        now = np.where(part, rows, -1).astype(np.int32)
+        later = np.where(mine & ~part, rows, -1).astype(np.int32)
+        key = fp16_rounding_key(jnp.int32(11), 2, jnp.int32(5))
+        lr = jnp.float32(0.01)
+        update = jax.jit(
+            lambda r, t, m: rowwise_adagrad_update(r, grads, t, m, lr, 1e-8, key)
+        )
+
+        whole = update(rows, table, momentum)
+        split = update(later, *update(now, table, momentum))
+
+        # Every row of a 16-run block, the first included, rounds by its own bits.
+        self.assertGreater(np.unique(rows[rows >= 0]).size, 16 * 64)
+        np.testing.assert_array_equal(np.asarray(split[0]), np.asarray(whole[0]))
+        np.testing.assert_array_equal(np.asarray(split[1]), np.asarray(whole[1]))
