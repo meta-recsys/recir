@@ -46,6 +46,7 @@ from recir.embedding.tpu import (
     TPUSparseArch,
     TPUSparseArchDispatcher,
 )
+from recir.lowering import companion as companion_lib
 from recir.lowering.xla_lower import _gspmd_mesh, _XLAModule, partial_lower_xla
 from recir.training.optim import warmup_lr
 from recir.utils.compile import _enable_compile
@@ -83,6 +84,9 @@ class _NumpySparseCore(SparseCoreRowwiseTables):
         self.grad_replicated: set = set()
         self.jax_sharding: Any = None
         self._host_ids: Dict[str, np.ndarray] = {}
+        self._bf16_features: set = set()
+        self._programs: Dict[Any, Any] = {}
+        self._overlap_done = False
 
     def lookup(self, host_ids: Dict[str, np.ndarray]) -> List[Any]:
         self._step_inputs = ({f: (a.size, a.size) for f, a in host_ids.items()},)
@@ -110,6 +114,35 @@ class _NumpySparseCore(SparseCoreRowwiseTables):
             rows = np.flatnonzero(np.any(g != 0, axis=1))
             self.m[t][rows] += np.mean(g[rows] ** 2, axis=1)
             w[rows] -= _LR * g[rows] / (np.sqrt(self.m[t][rows])[:, None] + _EPS)
+
+
+class _OverlapSparseCore(_NumpySparseCore):
+    """Hands the program that outputs its gradients a companion that returns
+    them, and applies them from its result."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self._overlap_bwd = True
+        self.companion_ran = False
+
+    def overlap_companion(self, grad_indices: Tuple[int, ...]) -> Any:
+        if self._step_inputs is None or self._overlap_done:
+            return None
+        self._overlap_done = True
+
+        def on_result(grads: Any) -> None:
+            self.companion_ran = True
+            _NumpySparseCore._apply(self, dict(zip(grad_indices, grads)))
+            self.applied.pop()  # Only the dispatch's own applies count.
+
+        return companion_lib.Companion(
+            key=("test-overlap", grad_indices),
+            fn=lambda grads: tuple(g * 1 for g in grads),
+            args=(),
+            donate=(),
+            out_shardings=None,
+            on_result=on_result,
+        )
 
 
 class _Wrapper(nn.Module):
@@ -151,7 +184,9 @@ def _trace(
     return gm, pytree.tree_leaves([params, buffers, {}])
 
 
-def _run(used: List[str], lower: bool) -> Dict[str, Any]:
+def _run(
+    used: List[str], lower: bool, bf16: bool = False, overlap: bool = False
+) -> Dict[str, Any]:
     torch.manual_seed(0)
     tables = [
         EmbeddingConfig(
@@ -177,7 +212,9 @@ def _run(used: List[str], lower: bool) -> Dict[str, Any]:
         tables, _SEQ, world_size=_CHIPS, table_plans=plans, on_device_init=False
     )
     w0 = arch._sparsecore_host_weights["big"][:50].numpy().copy()
-    sparsecore = _NumpySparseCore({"big": w0}, {"f0": "big", "f1": "big"})
+    sparsecore = (_OverlapSparseCore if overlap else _NumpySparseCore)(
+        {"big": w0}, {"f0": "big", "f1": "big"}
+    )
     arch.sparsecore = sparsecore
     wrapper = _Wrapper(arch, used)
     ref = {n: p.detach().clone() for n, p in wrapper.named_parameters()}
@@ -250,6 +287,8 @@ def _run(used: List[str], lower: bool) -> Dict[str, Any]:
         "applied": sparsecore.applied,
         "grad_types": sparsecore.grad_types,
         "grad_replicated": sparsecore.grad_replicated,
+        "bf16_features": sparsecore._bf16_features,
+        "companion_ran": getattr(sparsecore, "companion_ran", None),
     }
 
 
@@ -271,6 +310,12 @@ class SparseCoreInGraphTest(unittest.TestCase):
         self._check(out, [[0, 1]])
         self.assertEqual({"ArrayImpl"}, out["grad_types"])
         self.assertEqual({False}, out["grad_replicated"])
+
+    def test_lowered_overlap_runs_the_update_in_the_gradients_program(self) -> None:
+        out = _run(["f0", "f1", "f2"], lower=True, overlap=True)
+        # The dispatch then skips the update: `applied` stays empty.
+        self._check(out, [])
+        self.assertTrue(out["companion_ran"])
 
     def test_lowered_unused_feature_counts_as_zero_gradient(self) -> None:
         out = _run(["f0", "f2"], lower=True)
