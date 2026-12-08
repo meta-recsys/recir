@@ -116,6 +116,7 @@ class DataDependentModule(nn.Module):
             "This implementation is just an example of how to get around "
             "data-dependant user-defined modules. "
         )
+        # pyrefly: ignore [unreachable]
         shape = x.shape
         x = x.view(-1)
         positive = x[x >= 0]
@@ -807,4 +808,5 @@ class TraceTrainStepTest(DTensorTestBase):
 
 if __name__ == "__main__":
     if False:
+        # pyrefly: ignore [unreachable]
         run_tests()
