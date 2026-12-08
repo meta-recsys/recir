@@ -682,7 +682,9 @@ def _send_to_owners(
     """Each owner's [cap, dim] block of the send buffer, received as [world * cap,
     dim] in sender order. Ragged, only an owner's rows travel: they come first in
     its block (``send_rows`` is -1 after them), and the rest of the receiver's
-    block stays zero, as the padded transfer leaves it."""
+    block stays zero, as the padded transfer leaves it. Ragged, ``send`` may be
+    [world * cap, dim / 128, 128] (`sorted_segment_sum`'s ``lane_tiles``); the
+    result then has its shape."""
     if not ragged:
         return jax.lax.all_to_all(send.reshape(world, cap, -1), axis, 0, 0).reshape(
             world * cap, -1
@@ -1689,6 +1691,7 @@ class SparseCoreRowwiseTables:
         ) -> Any:
             cap, dim = caps[stack], g.shape[1]
             if sorted_segment_sum_enabled():
+                # Ragged, the sums come in the rows' transfer layout.
                 send = sorted_segment_sum(
                     g,
                     dest,
@@ -1696,12 +1699,14 @@ class SparseCoreRowwiseTables:
                     scale=self._grad_scale,
                     out_dtype=transfer,
                     block_rows=_SEGMENT_ROWS,
+                    lane_tiles=ragged and transfer == jnp.bfloat16 and dim % 128 == 0,
                 )
             else:
                 send = jnp.zeros((world * cap + 1, dim), jnp.float32)
                 send = send.at[dest].add(self._grad_scale * g, indices_are_sorted=True)
                 send = send[:-1].astype(transfer)
             recv = _send_to_owners(send, send_rows, world, cap, axis, ragged)
+            recv = recv.reshape(recv.shape[0], dim)
             recv_rows = jax.lax.all_to_all(
                 send_rows.reshape(world, cap), axis, 0, 0
             ).reshape(-1)
