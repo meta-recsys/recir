@@ -31,6 +31,12 @@ _LIB.define(
 )
 _LIB.define("gather_rows_sum(Tensor[] tables, Tensor[] indices) -> Tensor")
 _LIB.define(
+    "packed_jagged_bmm_add_cat(Tensor[] values, Tensor weights, Tensor bias, Tensor offsets, int max_len) -> Tensor"
+)
+_LIB.define(
+    "packed_jagged_bmm_add_cat_backward(Tensor grad, Tensor[] values, Tensor weights, Tensor bias, Tensor offsets, int max_len) -> Tensor[]"
+)
+_LIB.define(
     "packed_position_add(Tensor values, Tensor position, Tensor time, Tensor position_indices, Tensor time_indices, Tensor offsets, int max_len) -> Tensor"
 )
 _LIB.define(
@@ -55,6 +61,67 @@ def _gather_rows_sum_fake(
     tables: list[torch.Tensor], indices: list[torch.Tensor]
 ) -> torch.Tensor:
     return tables[0].new_empty((*indices[0].shape, tables[0].shape[1]))
+
+
+def _bmm_add_cat(
+    values: list[torch.Tensor],
+    weights: torch.Tensor,
+    bias: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> torch.Tensor:
+    return torch.ops.recir.packed_jagged_bmm_add(
+        torch.cat(values, dim=1), weights, bias, offsets, max_len
+    )
+
+
+def _bmm_add_cat_backward(
+    grad: torch.Tensor,
+    values: list[torch.Tensor],
+    weights: torch.Tensor,
+    bias: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> list[torch.Tensor]:
+    dv, dw, db = torch.ops.recir.packed_jagged_bmm_add_backward(
+        grad, torch.cat(values, dim=1), weights, bias, offsets, max_len
+    )
+    blocks = dv.split([v.shape[1] for v in values], dim=1)
+    return [block.contiguous() for block in blocks] + [dw, db]
+
+
+_LIB.impl("packed_jagged_bmm_add_cat", _bmm_add_cat, "CompositeExplicitAutograd")
+_LIB.impl(
+    "packed_jagged_bmm_add_cat_backward",
+    _bmm_add_cat_backward,
+    "CompositeExplicitAutograd",
+)
+
+
+@torch.library.register_fake("recir::packed_jagged_bmm_add_cat")
+def _bmm_add_cat_fake(
+    values: list[torch.Tensor],
+    weights: torch.Tensor,
+    bias: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> torch.Tensor:
+    return values[0].new_empty((values[0].shape[0], weights.shape[2]))
+
+
+@torch.library.register_fake("recir::packed_jagged_bmm_add_cat_backward")
+def _bmm_add_cat_backward_fake(
+    grad: torch.Tensor,
+    values: list[torch.Tensor],
+    weights: torch.Tensor,
+    bias: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> list[torch.Tensor]:
+    return [torch.empty_like(v) for v in values] + [
+        torch.empty_like(weights),
+        torch.empty_like(bias),
+    ]
 
 
 def _position_add(
