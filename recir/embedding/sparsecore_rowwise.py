@@ -33,12 +33,13 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
+from recir.embedding.sparsecore_host_process import HostInputProcess
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
 from recir.ops.pallas.embeddings.sorted_segment_sum import (
     sorted_segment_sum,
@@ -376,6 +377,152 @@ def _exchange_layout(
     return dest, send_rows, fill
 
 
+def _coo_inputs(
+    host_ids: Dict[str, np.ndarray],
+    sizes: Dict[str, Tuple[int, int]],
+    subs: Mapping[str, Sequence[_SubTable]],
+    local: int,
+    num_sc: int,
+    pool: ThreadPoolExecutor,
+) -> Tuple[
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray],
+    Dict[str, List[Any]],
+]:
+    """JTE's COO input of ``host_ids`` (indices, values and dense shape per feature
+    and sub-table), each position's slot, and each feature's `_device_inputs` per
+    device. ``subs``: each feature's sub-tables."""
+    indices: Dict[str, np.ndarray] = {}
+    values: Dict[str, np.ndarray] = {}
+    shapes: Dict[str, np.ndarray] = {}
+    slots: Dict[str, np.ndarray] = {}
+    per_device: Dict[str, List[Any]] = {}
+    # Per-device work runs in worker threads writing into preallocated arrays.
+    # Each stage is a single map over all (feature, device) jobs, so no thread
+    # idles at a feature boundary.
+    jobs = []
+    for f, ids in host_ids.items():
+        n, padded = sizes[f]
+        ids = ids.astype(np.int64, copy=False).reshape(local, n)
+        slots[f] = np.empty((local, n), np.int32)
+        jobs += [(ids[d], d, padded, num_sc, subs[f], slots[f]) for d in range(local)]
+    done = pool.map(_device_inputs, *zip(*jobs))
+    for f in host_ids:
+        padded = sizes[f][1]
+        per_device[f] = [next(done) for _ in range(local)]
+        slots[f] = slots[f].reshape(-1)
+        for i, sub in enumerate(subs[f]):
+            name = f"{f}@{sub.stack}"
+            rows = [p[0][i][0] for p in per_device[f]]
+            indices[name] = np.zeros((sum(r.size for r in rows), 2), np.int64)
+            np.concatenate(rows, out=indices[name][:, 0])
+            values[name] = np.concatenate([p[0][i][1] for p in per_device[f]])
+            shapes[name] = np.array([local * padded, 1], np.int64)
+    return indices, values, shapes, slots, per_device
+
+
+def _exchange_jobs(
+    per_device: Dict[str, List[Any]],
+    exchange: Any,
+    subs: Mapping[str, Sequence[_SubTable]],
+    world: int,
+    num_sc: int,
+    local: int,
+) -> List[Tuple[Any, ...]]:
+    """`_exchange_layout`'s arguments per (stack, device), stack-major."""
+    stack_features, caps, layout = exchange
+    jobs = []
+    for stack, features in stack_features.items():
+        sub = {f: next(x for x in subs[f] if x.stack == stack) for f in features}
+        jobs += [
+            (
+                [(per_device[f][d][1], per_device[f][d][2], sub[f]) for f in features],
+                layout[stack],
+                world,
+                num_sc,
+                caps[stack],
+            )
+            for d in range(local)
+        ]
+    return jobs
+
+
+def _join_exchange(
+    stacks: Sequence[str],
+    layouts: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+    local: int,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], float]:
+    """Each stack's per-device exchange layouts (stack-major) joined: each stack's
+    slots and rows to send, and the fullest owner's fill."""
+    dest, send_rows, fill = {}, {}, 0.0
+    for i, stack in enumerate(stacks):
+        out = layouts[i * local : (i + 1) * local]
+        dest[stack] = np.concatenate([o[0] for o in out])
+        send_rows[stack] = np.concatenate([o[1].reshape(-1) for o in out])
+        fill = max(fill, max(o[2] for o in out))
+    return dest, send_rows, fill
+
+
+def _preprocess(
+    jte_embedding: Any,
+    indices: Dict[str, np.ndarray],
+    values: Dict[str, np.ndarray],
+    shapes: Dict[str, np.ndarray],
+    specs: Any,
+    local: int,
+    world: int,
+    num_sc: int,
+) -> Tuple[Any, Any]:
+    """JTE's CSR input of the COO input, as int32 arrays, and its stats."""
+    csr, stats = jte_embedding.preprocess_sparse_dense_matmul_input_from_sparse_tensor(
+        indices=indices,
+        values=values,
+        dense_shapes=shapes,
+        feature_specs=specs,
+        local_device_count=local,
+        global_device_count=world,
+        num_sc_per_device=num_sc,
+        sharding_strategy="MOD",
+        allow_id_dropping=False,
+    )
+    # JTE's inputs are int32; under JAX_ENABLE_X64 numpy integers default to int64.
+    return jax.tree.map(lambda x: _int32(np.asarray(x)), csr), stats
+
+
+def host_arrays(
+    host_ids: Dict[str, np.ndarray],
+    sizes: Dict[str, Tuple[int, int]],
+    subs: Mapping[str, Sequence[_SubTable]],
+    specs: Any,
+    exchange: Any,
+    local: int,
+    world: int,
+    num_sc: int,
+    pool: ThreadPoolExecutor,
+    jte_embedding: Any,
+) -> Tuple[
+    Any, Any, Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray], float
+]:
+    """A step's host inputs as numpy arrays: (the CSR input, its stats, the
+    slots, and the exchange's slots, rows to send and fill)."""
+    indices, values, shapes, slots, per_device = _coo_inputs(
+        host_ids, sizes, subs, local, num_sc, pool
+    )
+    layouts = [
+        pool.submit(_exchange_layout, *job)
+        for job in _exchange_jobs(per_device, exchange, subs, world, num_sc, local)
+    ]
+    csr, stats = _preprocess(
+        jte_embedding, indices, values, shapes, specs, local, world, num_sc
+    )
+    dest, send_rows, fill = _join_exchange(
+        list(exchange[0]), [f.result() for f in layouts], local
+    )
+    return csr, stats, slots, dest, send_rows, fill
+
+
 def _keep_formats(tree: Any) -> Any:
     return jax.tree.map(lambda a: getattr(a, "format", None) or a.layout, tree)
 
@@ -486,6 +633,11 @@ class SparseCoreRowwiseTables:
         self._prefetch_lock = threading.Lock()
         # Collects the exchange layouts the pool builds for the backward.
         self._collector: Optional[ThreadPoolExecutor] = None
+        # Prefetches build their host inputs in a child process.
+        self._host_process_enabled: bool = (
+            os.environ.get("RECIR_SPARSECORE_HOST_PROCESS", "0") == "1"
+        )
+        self._host_process: Optional[HostInputProcess] = None
         self.ev_w: Dict[str, Any] = {}
         self.momentum: Dict[str, jax.Array] = {}
 
@@ -974,9 +1126,12 @@ class SparseCoreRowwiseTables:
                 self._prefetcher = ThreadPoolExecutor(
                     1, thread_name_prefix="sparsecore-prefetch"
                 )
-            future = self._prefetcher.submit(
-                self._host_inputs, host_ids, sizes, specs, exchange
-            )
+            build = self._host_inputs
+            if self._host_process_enabled:
+                if self._host_process is None:
+                    self._host_process = HostInputProcess()
+                build = self._remote_host_inputs
+            future = self._prefetcher.submit(build, host_ids, sizes, specs, exchange)
             # An entry holds its ids, so their memory cannot be reused by other
             # ids while it can still match a lookup. The entries that can still
             # match are the step being looked up and every step the producer
@@ -1040,6 +1195,11 @@ class SparseCoreRowwiseTables:
         acts = fwd(inputs.csr, self.ev_w, inputs.slots)
         return [acts[f] for f in host_ids]
 
+    def _feature_subs(
+        self, host_ids: Dict[str, np.ndarray]
+    ) -> Dict[str, List[_SubTable]]:
+        return {f: self._subs[self._feature_table[f]] for f in host_ids}
+
     def _host_inputs(
         self,
         host_ids: Dict[str, np.ndarray],
@@ -1048,91 +1208,76 @@ class SparseCoreRowwiseTables:
         exchange: Any,
     ) -> _HostInputs:
         """The CSR input, slots and exchange layout of ``host_ids``, on device."""
-        indices: Dict[str, np.ndarray] = {}
-        values: Dict[str, np.ndarray] = {}
-        shapes: Dict[str, np.ndarray] = {}
-        slots: Dict[str, np.ndarray] = {}
-        per_device: Dict[str, List[Any]] = {}
-        # Per-device work runs in worker threads writing into preallocated arrays:
-        # the main thread shares the GIL with the input pipeline's producer thread.
-        # Each stage is a single map over all (feature or stack, device) jobs, so
-        # no thread idles at a feature boundary.
-        local = self._local_devices
-        jobs = []
-        for f, ids in host_ids.items():
-            n, padded = sizes[f]
-            subs = self._subs[self._feature_table[f]]
-            ids = ids.astype(np.int64, copy=False).reshape(local, n)
-            slots[f] = np.empty((local, n), np.int32)
-            jobs += [
-                (ids[d], d, padded, self._num_sc, subs, slots[f]) for d in range(local)
-            ]
-        done = self._pool.map(_device_inputs, *zip(*jobs))
-        for f in host_ids:
-            padded = sizes[f][1]
-            subs = self._subs[self._feature_table[f]]
-            per_device[f] = [next(done) for _ in range(local)]
-            slots[f] = slots[f].reshape(-1)
-            for i, sub in enumerate(subs):
-                name = f"{f}@{sub.stack}"
-                rows = [p[0][i][0] for p in per_device[f]]
-                indices[name] = np.zeros((sum(r.size for r in rows), 2), np.int64)
-                np.concatenate(rows, out=indices[name][:, 0])
-                values[name] = np.concatenate([p[0][i][1] for p in per_device[f]])
-                shapes[name] = np.array([local * padded, 1], np.int64)
-        stack_features, caps, layout = exchange
-        jobs = []
-        for stack, features in stack_features.items():
-            sub = {
-                f: next(
-                    x for x in self._subs[self._feature_table[f]] if x.stack == stack
-                )
-                for f in features
-            }
-            jobs += [
-                (
-                    [
-                        (per_device[f][d][1], per_device[f][d][2], sub[f])
-                        for f in features
-                    ],
-                    layout[stack],
-                    self._world,
-                    self._num_sc,
-                    caps[stack],
-                )
-                for d in range(local)
-            ]
+        local, world, num_sc = self._local_devices, self._world, self._num_sc
+        subs = self._feature_subs(host_ids)
+        # Per-device work runs in worker threads: the main thread shares the GIL
+        # with the input pipeline's producer thread.
+        indices, values, shapes, slots, per_device = _coo_inputs(
+            host_ids, sizes, subs, local, num_sc, self._pool
+        )
         # The exchange layout is the backward's: it is built while this thread
         # builds the forward's CSR input.
-        layouts = [self._pool.submit(_exchange_layout, *job) for job in jobs]
+        layouts = [
+            self._pool.submit(_exchange_layout, *job)
+            for job in _exchange_jobs(per_device, exchange, subs, world, num_sc, local)
+        ]
         with self._prefetch_lock:
             if self._collector is None:
                 self._collector = ThreadPoolExecutor(
                     1, thread_name_prefix="sparsecore-exchange"
                 )
             exchange_inputs = self._collector.submit(
-                self._exchange_inputs, list(stack_features), layouts
+                self._exchange_inputs, list(exchange[0]), layouts
             )
-        csr, stats = (
-            self._jte_embedding.preprocess_sparse_dense_matmul_input_from_sparse_tensor(
-                indices=indices,
-                values=values,
-                dense_shapes=shapes,
-                feature_specs=specs,
-                local_device_count=self._local_devices,
-                global_device_count=self._world,
-                num_sc_per_device=self._num_sc,
-                sharding_strategy="MOD",
-                allow_id_dropping=False,
-            )
+        csr, stats = _preprocess(
+            self._jte_embedding, indices, values, shapes, specs, local, world, num_sc
         )
-        # JTE's inputs are int32; under JAX_ENABLE_X64 numpy integers default to int64.
         return _HostInputs(
-            csr=jax.tree.map(lambda x: self._global(_int32(np.asarray(x))), csr),
+            csr=jax.tree.map(self._global, csr),
             slots={f: self._global(v) for f, v in slots.items()},
             exchange=exchange_inputs,
             stats=stats,
         )
+
+    def _remote_host_inputs(
+        self,
+        host_ids: Dict[str, np.ndarray],
+        sizes: Dict[str, Tuple[int, int]],
+        specs: Any,
+        exchange: Any,
+    ) -> _HostInputs:
+        """`_host_inputs`, its arrays built by the host-input process."""
+        process = self._host_process
+        assert process is not None
+        csr, stats, slots, dest, send_rows, fill = process.build(
+            tuple(sorted(sizes.items())),
+            lambda: (
+                sizes,
+                self._feature_subs(host_ids),
+                specs,
+                exchange,
+                self._local_devices,
+                self._world,
+                self._num_sc,
+                self._jte_embedding.__name__,
+            ),
+            host_ids,
+        )
+        exchange_inputs: Future[_ExchangeInputs] = Future()
+        out = _HostInputs(
+            csr=jax.tree.map(self._global, csr),
+            slots={f: self._global(v) for f, v in slots.items()},
+            exchange=exchange_inputs,
+            stats=stats,
+        )
+        exchange_inputs.set_result(
+            _ExchangeInputs(
+                dest={s: self._global(v) for s, v in dest.items()},
+                send_rows={s: self._global(v) for s, v in send_rows.items()},
+                fill=fill,
+            )
+        )
+        return out
 
     def _exchange_inputs(
         self,
@@ -1141,16 +1286,14 @@ class SparseCoreRowwiseTables:
     ) -> _ExchangeInputs:
         """Each stack's per-device exchange layouts (stack-major, as submitted),
         concatenated and put on device."""
-        local = self._local_devices
-        dest, send_rows, fill = {}, {}, 0.0
-        for i, stack in enumerate(stacks):
-            out = [f.result() for f in layouts[i * local : (i + 1) * local]]
-            dest[stack] = self._global(np.concatenate([o[0] for o in out]))
-            send_rows[stack] = self._global(
-                np.concatenate([o[1].reshape(-1) for o in out])
-            )
-            fill = max(fill, max(o[2] for o in out))
-        return _ExchangeInputs(dest=dest, send_rows=send_rows, fill=fill)
+        dest, send_rows, fill = _join_exchange(
+            stacks, [f.result() for f in layouts], self._local_devices
+        )
+        return _ExchangeInputs(
+            dest={s: self._global(v) for s, v in dest.items()},
+            send_rows={s: self._global(v) for s, v in send_rows.items()},
+            fill=fill,
+        )
 
     def expect_gradients(self, indices: Sequence[int]) -> None:
         """The lookup outputs (``lookup`` order) the step delivers gradients for; an
