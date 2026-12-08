@@ -795,23 +795,37 @@ class SparseCoreRowwiseTables:
         ) -> Any:
             new_w, new_m = dict(ev_w), dict(mom)
             device = jax.lax.axis_index(axis).astype(jnp.int32)
+            previous: Optional[str] = None
             for stream, stack in enumerate(stacks):
                 rounding_key = (
                     fp16_rounding_key(counter, stream, device)
                     if stack in fp16_stacks
                     else None
                 )
+                # A stack's rows wait for the previous stack's SparseCore update,
+                # which then runs while the TensorCore sums and sends this stack's
+                # gradients. SparseCore runs its calls in issue order, and XLA
+                # otherwise issues this stack's row gathers first, which wait for
+                # its gradient all-to-all and hold up the previous update.
+                rows = send_rows[stack]
+                if previous is not None:
+                    rows, w, m = jax.lax.optimization_barrier(
+                        (rows, new_w[previous].table, new_m[previous])
+                    )
+                    new_w[previous] = new_w[previous]._replace(table=w)
+                    new_m[previous] = m
                 w, m = exchange_update(
                     stack,
                     sorted_grads[stack],
                     sorted_dest[stack],
-                    send_rows[stack],
+                    rows,
                     lr,
                     ev_w[stack].table,
                     mom[stack],
                     rounding_key,
                 )
                 new_w[stack], new_m[stack] = ev_w[stack]._replace(table=w), m
+                previous = stack
             return new_w, new_m
 
         # Its own program, so that libtpu offloads the gather (see _take_rows).
