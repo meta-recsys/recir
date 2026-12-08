@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import recir.ops.jagged_ops  # noqa: F401
 import torch
 from jax.sharding import Mesh, PartitionSpec as P
+from recir.ops.pallas.prefix_sums import int32_cumsum
 from recir.torchax.ops.decorators import op
 
 _DP_AXIS = "torch_dist"
@@ -320,7 +321,7 @@ def _scatter_add_cumsum(positions: Any, updates: Any, n: int) -> Any:
     delta = (
         jnp.zeros((n + 1,), jnp.int32).at[index].add(updates, mode="promise_in_bounds")
     )
-    return jnp.cumsum(delta[:n])
+    return int32_cumsum(delta[:n])
 
 
 def _segment_dma_enabled(values: Any) -> bool:
