@@ -323,6 +323,7 @@ class PrefetchTest(unittest.TestCase):
         sc._exchange_fill, sc._lookups = 0.0, 0
         sc._prefetcher, sc._prefetched = None, []
         sc._prefetch_lock = threading.Lock()
+        sc._host_process_enabled, sc._host_process = False, None
         sc.ev_w = {"t@0": "weights"}
         self.built: List[Tuple[str, Any]] = []
 
