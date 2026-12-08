@@ -743,8 +743,10 @@ def _jax_replace_last_n_jagged(
     destination, _ = _replace_last_n_destinations(
         offsets_left, offsets_right, values_left.shape[0], values_right.shape[0]
     )
-    return values_left.at[destination].set(
-        values_right, mode="drop", unique_indices=True
+    # TPU scatters sorted rows several times faster.
+    order = jnp.argsort(destination)
+    return values_left.at[destination[order]].set(
+        values_right[order], mode="drop", unique_indices=True, indices_are_sorted=True
     )
 
 
@@ -761,7 +763,9 @@ def _jax_replace_last_n_jagged_backward(
         grad[jnp.minimum(destination, grad.shape[0] - 1)],
         0,
     )
-    grad_left = grad.at[destination].set(0, mode="drop", unique_indices=True)
+    grad_left = grad.at[jnp.sort(destination)].set(
+        0, mode="drop", unique_indices=True, indices_are_sorted=True
+    )
     # The CPU form accumulates into zeros with index_add, which turns -0.0 into 0.0.
     return grad_left, _positive_zero(grad_right)
 
