@@ -245,7 +245,7 @@ def _add_backward(
         start = int(offsets[b].item())
         end = min(int(offsets[b + 1].item()), start + max_len)
         dv[start:end] = grad[start:end]
-        db[b] = grad[start:end].sum(0)
+        db[b] = grad[start:end].float().sum(0)
     return dv, db
 
 
@@ -256,7 +256,8 @@ def _bmm_add(
     offsets: torch.Tensor,
     max_len: int,
 ) -> torch.Tensor:
-    return _add(_bmm(values, weights, offsets, max_len), bias, offsets, max_len)
+    out = _add(_bmm(values, weights, offsets, max_len), bias, offsets, max_len)
+    return out.to(values.dtype)
 
 
 def _bmm_add_backward(
@@ -311,7 +312,7 @@ def _bmm_add_fake(
     offsets: torch.Tensor,
     max_len: int,
 ) -> torch.Tensor:
-    return _bmm_fake(values, weights, offsets, max_len)
+    return values.new_empty((values.shape[0], weights.shape[2]))
 
 
 @torch.library.register_fake("recir::packed_jagged_bmm_add_backward")
