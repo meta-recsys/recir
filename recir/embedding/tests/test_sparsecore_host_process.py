@@ -11,7 +11,7 @@ import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
 import numpy as np
@@ -49,6 +49,7 @@ def _config(
     int,
     int,
     int,
+    List[str],
 ]:
     padded = -(-n // (8 * _NUM_SC)) * 8 * _NUM_SC
     cap = 2 * padded + 1024
@@ -57,7 +58,16 @@ def _config(
         {"t@0": cap, "t@1": cap},
         {"t@0": _LAYOUT, "t@1": _LAYOUT},
     )
-    return ({"f": (n, padded)}, {"f": _SUBS}, None, exchange, _LOCAL, _WORLD, _NUM_SC)
+    return (
+        {"f": (n, padded)},
+        {"f": _SUBS},
+        None,
+        exchange,
+        _LOCAL,
+        _WORLD,
+        _NUM_SC,
+        [],
+    )
 
 
 def _ids(n: int, seed: int) -> Dict[str, np.ndarray]:
