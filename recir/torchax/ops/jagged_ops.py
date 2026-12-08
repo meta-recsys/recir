@@ -469,25 +469,36 @@ def _jax_concat_2d_jagged_gather(
     is_left = intra_offset < pos_left_len
 
     # A shard may legitimately receive 0 rows, which contribute no index space.
-    n_left = values_left.shape[0]
-    gap = 0
+    n_left, n_right = values_left.shape[0], values_right.shape[0]
+    left_base, right_base = 0, n_left
     if n_left == 0:
         combined = values_right
-    elif values_right.shape[0] == 0:
+    elif n_right == 0:
         combined = values_left
     elif _sparsecore_gather():
-        # The right rows start on a whole tile: XLA concatenates at an unaligned
-        # row by shifting every row of the second operand (2.5x slower).
-        gap = -n_left % 32
+        # The second operand starts on a whole tile: XLA concatenates at an
+        # unaligned row by shifting every row of it (2.5x slower). The larger
+        # operand goes first: XLA pads a small operand out to the whole buffer
+        # slower than it copies a large one into it (0.34 vs 0.21 ms for 328k
+        # rows of 512).
+        first, second = values_left, values_right
+        if n_right > n_left:
+            first, second = values_right, values_left
+        second_base = first.shape[0] + (-first.shape[0] % 32)
+        if n_right > n_left:
+            left_base, right_base = second_base, 0
+        else:
+            right_base = second_base
         trailing = values_left.ndim - 1
         dtype = jnp.result_type(values_left, values_right)
         combined = jax.lax.dynamic_update_slice(
             jnp.pad(
-                values_left.astype(dtype),
-                ((0, gap + values_right.shape[0]),) + ((0, 0),) * trailing,
+                first.astype(dtype),
+                ((0, second_base - first.shape[0] + second.shape[0]),)
+                + ((0, 0),) * trailing,
             ),
-            values_right.astype(dtype),
-            (n_left + gap,) + (0,) * trailing,
+            second.astype(dtype),
+            (second_base,) + (0,) * trailing,
         )
     else:
         combined = jnp.concatenate([values_left, values_right], axis=0)
@@ -498,8 +509,8 @@ def _jax_concat_2d_jagged_gather(
     else:
         source: Any = jnp.where(
             is_left,
-            pos_left_off + intra_offset,
-            n_left + gap + pos_right_off + (intra_offset - pos_left_len),
+            left_base + pos_left_off + intra_offset,
+            right_base + pos_right_off + (intra_offset - pos_left_len),
         )
         out = _gather_rows(combined, jnp.clip(source, 0, combined.shape[0] - 1), valid)
 
