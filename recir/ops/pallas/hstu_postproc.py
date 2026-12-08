@@ -450,6 +450,16 @@ def _proj_bwd_kernel(
         db_acc[...] = jnp.zeros_like(db_acc)
         dwo_acc[...] = jnp.zeros_like(dwo_acc)
 
+    # Rows past the end of the last tile are unspecified: zeroed, they add
+    # nothing to the weight and bias gradients.
+    @pl.when((step + 1) * rows > total_rows)
+    def _zero_tail() -> None:
+        past = jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) >= (
+            total_rows - step * rows
+        )
+        for ref in (g_ref, x_ref, u_ref):
+            ref[...] = jnp.where(past, jnp.zeros((), ref.dtype), ref[...])
+
     w = w_ref[...].astype(jnp.float32)
     b = b_ref[...].astype(jnp.float32)
     multipliers = (
@@ -460,10 +470,7 @@ def _proj_bwd_kernel(
     sub = rows // chunks
     for c in range(chunks):
         part = slice(c * sub, (c + 1) * sub)
-        valid = (
-            jax.lax.broadcasted_iota(jnp.int32, (sub, 1), 0) + step * rows + c * sub
-        ) < total_rows
-        g = jnp.where(valid, g_ref[part, :], jnp.zeros((), g_ref.dtype))
+        g = g_ref[part, :]
         x = x_ref[part, :].astype(jnp.float32)
         u = u_ref[part, :].astype(jnp.float32)
         centered, rstd = _statistics(x, eps)
@@ -478,9 +485,8 @@ def _proj_bwd_kernel(
         )
         g_t = g.T
         for i, p in enumerate((silu_u, x, silu_u * normed)):
-            # The prologue output as the forward multiplied it, rows past the
-            # end zeroed so that they add nothing to the weight gradient.
-            y = jnp.where(valid, p * masks[i], 0.0).astype(x_ref.dtype)
+            # The prologue output as the forward multiplied it.
+            y = (p * masks[i]).astype(x_ref.dtype)
             dwo_acc[:, i * dim : (i + 1) * dim] += jnp.dot(
                 g_t, y, preferred_element_type=jnp.float32
             )
@@ -505,10 +511,8 @@ def _proj_bwd_kernel(
         dx = g_x + (rstd * (1.0 / dim)) * ((a * dim - sum_a) - xhat * sum_ax)
         dx_ref[part, :] = dx.astype(dx_ref.dtype)
         du_ref[part, :] = du.astype(du_ref.dtype)
-        dw_acc[...] += jnp.sum(
-            jnp.where(valid, g_normed * xhat, 0.0), axis=0, keepdims=True
-        )
-        db_acc[...] += jnp.sum(jnp.where(valid, g_normed, 0.0), axis=0, keepdims=True)
+        dw_acc[...] += jnp.sum(g_normed * xhat, axis=0, keepdims=True)
+        db_acc[...] += jnp.sum(g_normed, axis=0, keepdims=True)
 
     @pl.when(step == pl.num_programs(0) - 1)
     def _finish() -> None:
