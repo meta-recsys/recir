@@ -252,17 +252,17 @@ def install_program(
     mesh: jax.sharding.Mesh,
     axis: str,
     stacks: Tuple[str, ...],
-    layout: Any,
+    layouts: Tuple[Any, ...],
     shapes: Tuple[Tuple[int, int, int], ...],
 ) -> Any:
     """`_install` on every device of ``mesh`` (one host's devices), for dicts of
     ``stacks``: one program for all of them. Takes (windows, packed install inputs
     (`pack_views`), the previous install's evicted rows) and returns (windows,
     evicted rows); evicted rows are 1-D packed FP16 rows, so neither transfer is
-    retiled on the host. ``shapes``: (cap, prev cap, width) per stack. The windows
-    keep ``layout``."""
+    retiled on the host. ``shapes``: (cap, prev cap, width) per stack. Each window
+    keeps its stack's layout (``layouts``)."""
     batch = jax.sharding.PartitionSpec(axis)
-    window = Format(layout, jax.sharding.NamedSharding(mesh, batch))
+    sharding = jax.sharding.NamedSharding(mesh, batch)
     by_stack = dict(zip(stacks, shapes))
 
     def body(windows: Any, inputs: Any, prev_out: Any) -> Tuple[Any, Any]:
@@ -288,7 +288,10 @@ def install_program(
             body, mesh=mesh, in_specs=batch, out_specs=batch, check_vma=False
         ),
         donate_argnums=(0,),
-        out_shardings=({s: window for s in stacks}, None),
+        out_shardings=(
+            {s: Format(layout, sharding) for s, layout in zip(stacks, layouts)},
+            None,
+        ),
     )
 
 
