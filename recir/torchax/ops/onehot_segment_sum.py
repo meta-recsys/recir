@@ -40,6 +40,10 @@ _GROUP_BYTES = 4 << 20
 _MAX_SEGMENTS = 4096
 # Above this it outgrows the gather (2002 rows: 1.21 vs 1.22 ms per 325k rows).
 _MAX_GATHER_SEGMENTS = 512
+# A window of segments for each run of rows: 520 segments starting at the run's
+# smallest id rounded down to 8 span 512 consecutive ids.
+_WINDOW_ROWS = 512
+_WINDOW_SEGMENTS = 520
 
 
 def onehot_segment_sum_enabled(num_segments: int) -> bool:
@@ -82,10 +86,10 @@ def _bf16_terms(x: Any) -> tuple[Any, ...]:
 
 
 def _accumulate_block(
-    ids_ref: Any, out_ref: Any, part: Any, first: Any, high: Any, rest: Any, exact: Any
+    ids: Any, out_ref: Any, part: Any, first: Any, high: Any, rest: Any, exact: Any
 ) -> None:
-    segment = jax.lax.broadcasted_iota(jnp.int32, (part.size, _BLOCK_ROWS), 0)
-    onehot = (segment + first == ids_ref[...]).astype(jnp.bfloat16)
+    segment = jax.lax.broadcasted_iota(jnp.int32, (part.size, ids.shape[1]), 0)
+    onehot = (segment + first == ids).astype(jnp.bfloat16)
 
     def add(*terms: Any) -> None:
         total = out_ref[part, :]
@@ -136,7 +140,7 @@ def _segment_sum_kernel(
         first = (group * per_group + block) * block_segments
         accumulate = functools.partial(
             _accumulate_block,
-            ids_ref,
+            ids_ref[...],
             out_ref,
             pl.ds(block * block_segments, block_segments),
             first,
@@ -196,6 +200,115 @@ def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
             ),
         )(ids, values)
     return out[:num_segments]
+
+
+def _window_sum_kernel(
+    first_ref: Any,
+    count_ref: Any,
+    ids_ref: Any,
+    values_ref: Any,
+    out_ref: Any,
+    *,
+    num_rows: int,
+) -> None:
+    step = pl.program_id(0)
+
+    @pl.when(step == 0)
+    def _init() -> None:
+        out_ref[...] = jnp.zeros_like(out_ref)
+
+    row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
+    x = jnp.where(row < num_rows - step * _BLOCK_ROWS, values_ref[...], 0)
+    high, rest, exact = x, None, None
+    if x.dtype != jnp.bfloat16:
+        finite = jnp.isfinite(x)
+        high = jnp.where(finite, _truncate_to_bf16(x), x)
+        rest = jnp.where(finite, x - high, 0.0)
+        exact = jnp.max(jnp.abs(rest)) == 0
+        high = high.astype(jnp.bfloat16)
+    runs = _BLOCK_ROWS // _WINDOW_ROWS
+    for run in range(runs):
+        rows = slice(run * _WINDOW_ROWS, (run + 1) * _WINDOW_ROWS)
+        ids = ids_ref[:, rows]
+        index = step * runs + run
+
+        def window(
+            w: Any, carry: Any, ids: Any = ids, rows: slice = rows, index: Any = index
+        ) -> Any:
+            first = pl.multiple_of(first_ref[index] + w * _WINDOW_SEGMENTS, 8)
+            _accumulate_block(
+                ids,
+                out_ref,
+                pl.ds(first, _WINDOW_SEGMENTS),
+                first,
+                high[rows],
+                None if rest is None else rest[rows],
+                exact,
+            )
+            return carry
+
+        jax.lax.fori_loop(0, count_ref[index], window, 0)
+
+
+def onehot_window_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
+    """``onehot_segment_sum`` for ids that change little from row to row, such
+    as positions along sequences: each 512 rows multiply only the windows of
+    520 segments that span their ids instead of every segment. The sums differ
+    from ``onehot_segment_sum`` only in the f32 summation order, and when the
+    windows would not do much less work, it runs instead.
+
+    Ids outside ``[0, num_segments)``, negative ones included, are dropped, as
+    by ``jax.ops.segment_sum``; unlike ``onehot_segment_sum``, negative ids do
+    not count from the end. Both paths follow this."""
+    n, d = values.shape
+    rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
+    kept = segment_ids.astype(jnp.int32)
+    kept = jnp.where((kept >= 0) & (kept < num_segments), kept, num_segments)
+    ids = jnp.pad(kept, (0, rows - n), constant_values=num_segments)
+    ids = jnp.where(ids < num_segments, ids, -1)
+    runs = ids.reshape(-1, _WINDOW_ROWS)
+    low = jnp.min(jnp.where(runs < 0, num_segments, runs), axis=1) // 8 * 8
+    high = jnp.max(runs, axis=1)
+    count = jnp.where(high >= low, (high - low) // _WINDOW_SEGMENTS + 1, 0)
+    # Per one-hot entry, the windows cost up to twice the dense kernel.
+    dense = rows * pl.cdiv(num_segments, _BLOCK_SEGMENTS) * _BLOCK_SEGMENTS
+    most_windows = dense // (2 * _WINDOW_ROWS * _WINDOW_SEGMENTS)
+    window_values = values
+    if window_values.dtype != jnp.bfloat16:
+        window_values = window_values.astype(jnp.float32)
+    if n < _BLOCK_ROWS:
+        window_values = jnp.pad(window_values, ((0, _BLOCK_ROWS - n), (0, 0)))
+    out_rows = pl.cdiv(num_segments, 8) * 8 + _WINDOW_SEGMENTS
+
+    def windows() -> Any:
+        with jax.enable_x64(False):
+            out = pl.pallas_call(
+                functools.partial(_window_sum_kernel, num_rows=n),
+                name="onehot_window_segment_sum",
+                out_shape=jax.ShapeDtypeStruct((out_rows, d), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=2,
+                    grid=(rows // _BLOCK_ROWS,),
+                    in_specs=[
+                        pl.BlockSpec((1, _BLOCK_ROWS), lambda r, *_: (0, r)),
+                        pl.BlockSpec((_BLOCK_ROWS, d), lambda r, *_: (r, 0)),
+                    ],
+                    out_specs=pl.BlockSpec((out_rows, d), lambda r, *_: (0, 0)),
+                ),
+                compiler_params=pltpu.CompilerParams(
+                    dimension_semantics=("arbitrary",)
+                ),
+            )(low, count, ids.reshape(1, rows), window_values)
+        return out[:num_segments]
+
+    return jax.lax.cond(
+        jnp.sum(count) <= most_windows,
+        windows,
+        # `kept` maps every dropped id to num_segments, which
+        # `onehot_segment_sum` drops too, rather than letting a negative one
+        # count from the end.
+        lambda: onehot_segment_sum(values, kept, num_segments),
+    )
 
 
 def onehot_gather(table: Any, ids: Any) -> Any:

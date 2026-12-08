@@ -15,6 +15,7 @@ from recir.torchax.ops.onehot_segment_sum import (
     _bf16_terms,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
+    onehot_window_segment_sum,
 )
 
 
@@ -125,3 +126,65 @@ class NegativeIdTest(unittest.TestCase):
         got = _run(values, ids, 512)
 
         np.testing.assert_allclose(got, _scatter(values, ids, 512), atol=1e-5)
+
+
+def _segment_sum(values: np.ndarray, ids: np.ndarray, num_segments: int) -> np.ndarray:
+    keep = (ids >= 0) & (ids < num_segments)
+    out = np.zeros((num_segments, values.shape[1]), np.float64)
+    np.add.at(out, ids[keep], values[keep].astype(np.float64))
+    return out
+
+
+class OnehotWindowSegmentSumTest(unittest.TestCase):
+    def _assert_matches(
+        self, values: np.ndarray, ids: np.ndarray, segments: int
+    ) -> None:
+        with pltpu.force_tpu_interpret_mode():
+            out = jax.jit(onehot_window_segment_sum, static_argnums=2)(
+                jnp.asarray(values), jnp.asarray(ids, jnp.int32), segments
+            )
+        np.testing.assert_allclose(
+            np.asarray(out), _segment_sum(values, ids, segments), rtol=1e-6, atol=1e-5
+        )
+
+    def test_ids_along_sequences(self) -> None:
+        # Descending runs, like positions counted back from each sequence's end,
+        # with out-of-range ids that are dropped.
+        rng = np.random.default_rng(0)
+        ids = np.concatenate([np.arange(n)[::-1] for n in (700, 1300, 90, 2911)])
+        ids[[5, 1500, 4000]] = [-1, 1100, 5000]
+        values = rng.normal(size=(ids.shape[0], 128)).astype(np.float32)
+        self._assert_matches(values, ids, 1100)
+        self._assert_matches(values.astype(jnp.bfloat16), ids, 1100)
+
+    def test_unordered_ids_use_every_segment(self) -> None:
+        # Unordered ids take the dense fallback; its negative and too-large ids
+        # must be dropped as in the window path, not counted from the end.
+        rng = np.random.default_rng(1)
+        ids = rng.integers(0, 1100, 5001)
+        ids[[3, 700, 2500, 4999]] = [-1, -5, -1100, 1100]
+        values = rng.normal(size=(ids.shape[0], 128)).astype(np.float32)
+        self._assert_matches(values, ids, 1100)
+
+    def test_fewer_rows_than_a_block(self) -> None:
+        rng = np.random.default_rng(2)
+        ids = np.arange(300) // 3
+        values = rng.normal(size=(ids.shape[0], 256)).astype(np.float32)
+        self._assert_matches(values, ids, 100)
+
+    def test_an_infinite_value_reaches_its_segment(self) -> None:
+        # Splitting an Inf into bf16 terms must not leave Inf - Inf = NaN in the
+        # remainder; 1.1 takes the inexact path, 1.0 the exact one.
+        ids = np.arange(64) // 2
+        for finite_value in (1.0, 1.1):
+            for bad in (np.inf, -np.inf):
+                with self.subTest(finite_value=finite_value, bad=bad):
+                    values = np.full((64, 128), finite_value, np.float32)
+                    values[5] = bad
+                    with pltpu.force_tpu_interpret_mode():
+                        out = jax.jit(onehot_window_segment_sum, static_argnums=2)(
+                            jnp.asarray(values), jnp.asarray(ids, jnp.int32), 32
+                        )
+                    np.testing.assert_array_equal(
+                        np.asarray(out)[2], np.full(128, bad, np.float32)
+                    )
