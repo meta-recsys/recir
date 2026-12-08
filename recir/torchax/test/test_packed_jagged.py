@@ -48,6 +48,8 @@ from recir.torchax.ops.packed_jagged_ops import (
     _packed_bmm,
     _packed_bmm_add,
     _packed_bmm_add_backward,
+    _packed_bmm_add_cat,
+    _packed_bmm_add_cat_backward,
     _packed_bmm_backward,
     _packed_native_pair_dma_read,
     _packed_native_pair_prefix_dma_read,
@@ -1047,6 +1049,29 @@ class PackedJaggedTest(unittest.TestCase):
         self.assertFalse(
             any("dense_to_jagged" in t or "jagged_to_padded" in t for t in targets)
         )
+
+    def test_column_blocks_match_their_concatenation(self) -> None:
+        rng = np.random.default_rng(23)
+        offsets = jnp.asarray(np.array([0, 0, 3, 3, 132, 141, 141], np.int32))
+        widths = (256, 128, 256)
+        x = jnp.asarray(rng.normal(size=(173, sum(widths))), jnp.bfloat16)
+        w = jnp.asarray(rng.normal(size=(6, sum(widths), 512)), jnp.bfloat16)
+        bias = jnp.asarray(rng.normal(size=(6, 512)), jnp.float32)
+        grad = jnp.asarray(rng.normal(size=(173, 512)), jnp.float32)
+        blocks = tuple(jnp.split(x, np.cumsum(widths)[:-1], axis=1))
+        np.testing.assert_array_equal(
+            _packed_bmm_add_cat(blocks, w, bias, offsets, 128, interpret=True),
+            _packed_bmm_add(x, w, bias, offsets, 128, interpret=True),
+        )
+        *dxs, dw, db = _packed_bmm_add_cat_backward(
+            grad, blocks, w, bias, offsets, 128, interpret=True
+        )
+        want_dx, want_dw, want_db = _packed_bmm_add_backward(
+            grad, x, w, bias, offsets, 128, interpret=True
+        )
+        np.testing.assert_array_equal(jnp.concatenate(dxs, axis=1), want_dx)
+        np.testing.assert_array_equal(dw, want_dw)
+        np.testing.assert_array_equal(db, want_db)
 
     def test_pallas_group_boundaries_and_padding(self) -> None:
         rng = np.random.default_rng(19)
