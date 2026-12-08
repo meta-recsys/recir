@@ -159,6 +159,31 @@ class HstuPostprocTest(unittest.TestCase):
                         self.assertEqual(got_.shape, want.shape)
                         self.assertLess(_rel(got_, want), 1e-2)
 
+    def test_tanh_silu_moves_results_at_rounding_level(self) -> None:
+        x, u, w, b, _ = _inputs(self.ROWS, self.DIM)
+        res, wo, g = _projection_inputs(self.ROWS, self.DIM)
+        common = {"eps": _EPS, "keep_prob": 1.0, "rows": self.TILE}
+        results = {}
+        for value in ("0", "1"):
+            env = {"RECIR_HSTU_POSTPROC_TANH_SILU": value}
+            with mock.patch.dict(os.environ, env):
+                results[value] = (
+                    hstu_postproc_proj_fwd(
+                        res, x, u, w, b, wo, 7, **common, interpret=True
+                    ),
+                    *hstu_postproc_proj_bwd(
+                        g, x, u, w, b, wo, 7, **common, interpret=True
+                    ),
+                )
+        for name, tanh, logistic in zip(
+            ("out", "dx", "du", "dw", "db", "dwo"), results["1"], results["0"]
+        ):
+            with self.subTest(name):
+                self.assertLess(_rel(tanh, logistic), 1e-3)
+        with mock.patch.dict(os.environ, {"RECIR_HSTU_POSTPROC_TANH_SILU": "2"}):
+            with self.assertRaisesRegex(ValueError, "TANH_SILU"):
+                hstu_postproc_proj_fwd(res, x, u, w, b, wo, 7, **common, interpret=True)
+
     def test_keep_threshold_and_scale_match_the_hash_dropout(self) -> None:
         # recir/torchax/ops/jrandom.py: round(f32(p) * 65536), and noise / p.
         self.assertEqual(keep_threshold(0.9), 58982)
