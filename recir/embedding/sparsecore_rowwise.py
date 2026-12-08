@@ -41,6 +41,10 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recir.embedding.sparsecore_host_process import HostInputProcess
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
+from recir.ops.pallas.embeddings.activation_unstack import (
+    fused_unstack_supported,
+    summed_feature_activation,
+)
 from recir.ops.pallas.embeddings.sorted_segment_sum import (
     sorted_segment_sum,
     sorted_segment_sum_enabled,
@@ -529,6 +533,31 @@ def host_arrays(
     return csr, stats, slots, dest, send_rows, fill
 
 
+def _summed_activation(
+    stacked: Dict[str, jax.Array], specs: List[Any], world: int, num_sc: int
+) -> jax.Array:
+    """The sum of a feature's sub-table activations from the stacked lookup
+    output, as JTE's unstacking and the sum compute it; with
+    ``summed_feature_activation`` when it supports the shapes."""
+    arrays = [stacked[s.table_spec.stacked_table_spec.stack_name] for s in specs]
+    offsets = [s.id_transformation.row_offset // (world * num_sc) for s in specs]
+    rows = specs[0].output_shape[0] // (world * num_sc)
+    dim = specs[0].output_shape[-1]
+    if all(s.output_shape == specs[0].output_shape for s in specs) and (
+        fused_unstack_supported([a.shape for a in arrays], offsets, num_sc, rows, dim)
+        and all(a.dtype == jnp.float32 for a in arrays)
+    ):
+        return summed_feature_activation(arrays, offsets, num_sc, rows)
+    parts = [
+        array.reshape(num_sc, -1, array.shape[1])[:, offset : offset + rows, :dim]
+        for array, offset in zip(arrays, offsets)
+    ]
+    total = parts[0].reshape(num_sc * rows, dim)
+    for part in parts[1:]:
+        total = total + part.reshape(num_sc * rows, dim)
+    return total
+
+
 def _send_to_owners(
     send: jax.Array,
     send_rows: jax.Array,
@@ -903,7 +932,19 @@ class SparseCoreRowwiseTables:
                 ts.setting_in_stack.row_offset_in_shard,
             )
 
+        fused_unstack = os.environ.get("RECIR_SPARSECORE_FUSED_UNSTACK", "0") == "1"
+
         def fwd_local(csr: Any, ev_w: Any) -> Dict[str, jax.Array]:
+            if fused_unstack:
+                stacked = jte.tpu_sparse_dense_matmul(
+                    csr, ev_w, feature_specs=specs, perform_unstacking=False, **kw
+                )
+                return {
+                    f: _summed_activation(
+                        stacked, [specs[s] for s in subs], world, num_sc
+                    )
+                    for f, subs in sub_of.items()
+                }
             acts = jte.tpu_sparse_dense_matmul(csr, ev_w, feature_specs=specs, **kw)
             out: Dict[str, jax.Array] = {}
             for f, subs in sub_of.items():
