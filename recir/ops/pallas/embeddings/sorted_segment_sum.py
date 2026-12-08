@@ -130,7 +130,7 @@ def _kernel(
         total = acc_ref[...]
         if scale != 1.0:
             total = total * scale
-        out_ref[...] = total.astype(out_ref.dtype)
+        out_ref[...] = total.astype(out_ref.dtype).reshape(out_ref.shape)
 
 
 def sorted_segment_sum(
@@ -142,12 +142,17 @@ def sorted_segment_sum(
     out_dtype: Any = jnp.float32,
     block_segments: int = _BLOCK_SEGMENTS,
     block_rows: int = _BLOCK_ROWS,
+    lane_tiles: bool = False,
 ) -> Any:
     """``scale * zeros([num_segments, D]).at[segment_ids].add(values)``, summed
     in f32 and cast to ``out_dtype``, for non-decreasing ``segment_ids``.
 
     ``values`` is [N, D] f32. Ids at or past ``num_segments`` are dropped, like
     the scatter's default mode, and so are negative ids.
+
+    ``lane_tiles``: the sums as [num_segments, D / 128, 128], the layout in
+    which XLA's ragged all-to-all moves rows; given [num_segments, D], XLA
+    relayouts the whole array first (0.9 ms for [1015808, 256] bf16 on tpu7x).
     """
     n, d = values.shape
     if d % 128:
@@ -168,6 +173,15 @@ def sorted_segment_sum(
         bounds, n, block_rows, rows // block_rows + blocks
     )
     padded_ids = jnp.pad(ids, (0, rows - n), constant_values=-1).reshape(1, rows)
+    out_rows = blocks * block_segments
+    if lane_tiles:
+        out_shape = (out_rows, d // 128, 128)
+        out_spec = pl.BlockSpec(
+            (block_segments, d // 128, 128), lambda k, b, c, f: (b[k], 0, 0)
+        )
+    else:
+        out_shape = (out_rows, d)
+        out_spec = pl.BlockSpec((block_segments, d), lambda k, b, c, f: (b[k], 0))
     with jax.enable_x64(False):
         out = pl.pallas_call(
             functools.partial(
@@ -178,7 +192,7 @@ def sorted_segment_sum(
                 scale=scale,
             ),
             name="sorted_segment_sum",
-            out_shape=jax.ShapeDtypeStruct((blocks * block_segments, d), out_dtype),
+            out_shape=jax.ShapeDtypeStruct(out_shape, out_dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=3,
                 grid=(block.shape[0],),
@@ -186,9 +200,7 @@ def sorted_segment_sum(
                     pl.BlockSpec((1, block_rows), lambda k, b, c, f: (0, c[k])),
                     pl.BlockSpec((block_rows, d), lambda k, b, c, f: (c[k], 0)),
                 ],
-                out_specs=pl.BlockSpec(
-                    (block_segments, d), lambda k, b, c, f: (b[k], 0)
-                ),
+                out_specs=out_spec,
                 scratch_shapes=[pltpu.VMEM((block_segments, d), jnp.float32)],
             ),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
