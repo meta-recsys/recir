@@ -6,16 +6,17 @@
 """Host-side input preparation of the SparseCore tables: the lookup's COO input and
 per-position slots, and the backward's exchange layout."""
 
+import collections
 import os
 import threading
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import unittest
 import unittest.mock
 from types import SimpleNamespace
-from typing import Any, List, NamedTuple, Tuple
+from typing import Any, cast, List, NamedTuple, Tuple
 from unittest import mock
 from unittest.mock import patch
 
@@ -25,12 +26,15 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding import sparsecore_rowwise
 from recir.embedding.sparsecore_rowwise import (
+    _coo_inputs,
     _device_inputs,
+    _exchange_jobs,
     _exchange_layout,
     _ExchangeInputs,
     _GATHER_BLOCK,
     _HostInputs,
     _owner_sizes,
+    _request_ids,
     _SEGMENT_ROWS,
     _send_to_owners,
     _sort_pair,
@@ -42,7 +46,11 @@ from recir.embedding.sparsecore_rowwise import (
     _unique_inverse,
     SparseCoreRowwiseTables,
     SparseCoreTable,
+    uvm_ahead,
+    uvm_rows,
+    uvm_window_stacks,
 )
+from recir.embedding.uvm_server import Staged, WindowConfig
 
 _NUM_SC = 2
 _WORLD = 4
@@ -71,10 +79,11 @@ class DeviceInputsTest(unittest.TestCase):
             )
 
             rebuilt = np.full(2 * padded, -1)
-            for (samples, values), sub in zip(coo, subs):
+            for (samples, values, order), sub in zip(coo, subs):
                 self.assertTrue(np.all(np.diff(samples) > 0))
                 self.assertTrue(np.all(rebuilt[samples] == -1))
                 rebuilt[samples] = values + sub.start
+                np.testing.assert_array_equal(sorted_uniq[order], values + sub.start)
             self.assertTrue(np.array_equal(rebuilt[d * padded + slots[d]], ids[d]))
             self.assertTrue(np.array_equal(sorted_uniq[inv], ids[d]))
             per_sc = np.bincount(
@@ -177,8 +186,14 @@ class ExchangeLayoutTest(unittest.TestCase):
         parts, features = self._parts(sub)
         cap = 8
 
-        dest, send_rows, fill = _exchange_layout(parts, _LAYOUT, _WORLD, _NUM_SC, cap)
+        dest, send_rows, fill, slots_of_ids = _exchange_layout(
+            parts, _LAYOUT, _WORLD, _NUM_SC, cap
+        )
 
+        np.testing.assert_array_equal(
+            np.concatenate([s[inv] for s, (_, inv, _) in zip(slots_of_ids, parts)]),
+            dest,
+        )
         per_device = _LAYOUT[0] * _NUM_SC
         flat_rows = send_rows.reshape(-1)
         self.assertEqual(dest.size, sum(len(ids) for ids in features))
@@ -256,6 +271,77 @@ class SplitTableTest(unittest.TestCase):
                 self.assertLessEqual(sub.rows, _SUB_TABLE_MAX_ROWS)
                 device_rows = -(-sub.rows // world) + 8 * _NUM_SC
                 self.assertLessEqual(device_rows * dim * 4, 16 * 2**30)
+
+
+class RequestIdsTest(unittest.TestCase):
+    """Window stacks look rows up by request: each COO id becomes its row's index
+    in the device's flat send buffer, in JTE's id form."""
+
+    def test_each_id_becomes_its_rows_request_index(self) -> None:
+        layout = (500, 0, 0)  # window stacks are unrotated
+        sub = _SubTable("t@0", "t", 0, 4000)
+        subs = {"f": [sub], "g": [sub]}
+        rng = np.random.default_rng(0)
+        host_ids = {
+            "f": rng.integers(0, 4000, 2 * 37),
+            "g": rng.integers(0, 4000, 2 * 9),
+        }
+        sizes = {"f": (37, 48), "g": (9, 16)}
+        cap = 64
+        exchange = ({"t@0": ["f", "g"]}, {"t@0": cap}, {"t@0": layout})
+        with ThreadPoolExecutor(2) as pool:
+            indices, values, _, _, per_device = _coo_inputs(
+                host_ids, sizes, subs, 2, _NUM_SC, pool
+            )
+        layouts = [
+            _exchange_layout(*job)
+            for job in _exchange_jobs(per_device, exchange, subs, _WORLD, _NUM_SC, 2)
+        ]
+        original = {k: v.copy() for k, v in values.items()}
+
+        _request_ids(
+            values, per_device, layouts, exchange, subs, ["t@0"], 2, _WORLD, _NUM_SC
+        )
+
+        shards = _WORLD * _NUM_SC
+        for f in ("f", "g"):
+            name = f"{f}@t@0"
+            ids, new = original[name], values[name]
+            # JTE partitions both alike, by id % shards.
+            np.testing.assert_array_equal(new % shards, ids % shards)
+            device = indices[name][:, 0] // sizes[f][1]
+            request = new // shards - 1
+            send_rows = np.stack([o[1].reshape(-1) for o in layouts])
+            phys = ((ids % shards) * layout[0]) + ids // shards
+            per_device_rows = layout[0] * _NUM_SC
+            np.testing.assert_array_equal(
+                (request // cap) * per_device_rows + send_rows[device, request], phys
+            )
+
+
+class UvmEnvTest(unittest.TestCase):
+    def test_window_stacks_are_those_of_the_named_tables(self) -> None:
+        stacks = ["post@0", "post@1", "viewer@0"]
+        with patch.dict(
+            os.environ, {"RECIR_UVM": "window", "RECIR_UVM_TABLES": "post"}
+        ):
+            self.assertEqual(["post@0", "post@1"], uvm_window_stacks(stacks))
+        with patch.dict(os.environ, {"RECIR_UVM": ""}):
+            self.assertEqual([], uvm_window_stacks(stacks))
+
+    def test_rows_per_table_override_the_default(self) -> None:
+        with patch.dict(os.environ, {"RECIR_UVM_WINDOW_ROWS": "1000,viewer:30"}):
+            self.assertEqual(1000, uvm_rows("RECIR_UVM_WINDOW_ROWS", "post@0", 8))
+            self.assertEqual(32, uvm_rows("RECIR_UVM_WINDOW_ROWS", "viewer@0", 8))
+        self.assertEqual(16, uvm_rows("RECIR_UVM_UNSET_ROWS", "post@0", 9))
+
+    def test_plans_are_one_or_two_steps_ahead(self) -> None:
+        with patch.dict(os.environ, {"RECIR_UVM_AHEAD": "2"}):
+            self.assertEqual(2, uvm_ahead())
+        for bad in ("0", "3"):
+            with patch.dict(os.environ, {"RECIR_UVM_AHEAD": bad}):
+                with self.assertRaisesRegex(ValueError, "RECIR_UVM_AHEAD"):
+                    uvm_ahead()
 
 
 class SendToOwnersTest(unittest.TestCase):
@@ -343,7 +429,7 @@ class IdOrderBlocksTest(unittest.TestCase):
         sc._world, sc._num_sc, sc._programs = world, self._SC, {}
         sc._tables = {"t": SparseCoreTable("t", self._N, self._D, ("f",), 0.1)}
         sc._subs, sc._layout = {"t": self._SUBS}, self.layout
-        sc._host_blocks = {}
+        sc._host_blocks, sc._uvm_stacks = {}, []
         sharding = NamedSharding(sc._mesh, P("x"))
         sc.ev_w, sc.momentum = {}, {}
         for sub in self._SUBS:
@@ -416,6 +502,9 @@ class PrefetchTest(unittest.TestCase):
         sc._exchange_fill, sc._lookups = 0.0, 0
         sc._prefetcher, sc._prefetched, sc._prefetch_end = None, [], None
         sc._prefetch_lock = threading.Lock()
+        sc._prefetch_cond = threading.Condition(sc._prefetch_lock)
+        sc._program_lock, sc._step_base = threading.RLock(), None
+        sc._uvm_stacks = []
         sc._host_process_enabled, sc._host_process_count = False, 1
         sc._host_processes, sc._prefetches = [], 0
         sc.ev_w = {"t@0": "weights"}
@@ -631,3 +720,48 @@ class BackwardFailureTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "without a preceding lookup"):
             sc.backward(jnp.zeros((4, 4)), 0)
+
+
+class UvmPlanTest(unittest.TestCase):
+    """`_uvm_plan` with two window stacks whose rows have different widths."""
+
+    def test_each_stack_uses_its_own_row_width(self) -> None:
+        devices = jax.devices()[:8]
+        widths = {"a": 4, "b": 8}
+        sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
+        sc._mesh, sc._axis, sc._world, sc._hosts = (
+            Mesh(np.array(devices), "x"),
+            "x",
+            8,
+            1,
+        )
+        sc._uvm_stacks = list(widths)
+        sc._uvm_configs = [
+            WindowConfig(16, 1, 16, 8, widths[s], group, cap=8, prev_cap=16)
+            for group, s in enumerate(widths)
+            for _ in devices
+        ]
+        sc._uvm_io_cpus, sc._uvm_mesh = None, None
+        sc._uvm_stats = collections.defaultdict(float)
+        written: List[np.ndarray] = []
+
+        def plan(step: int, requests: Any, back: Any) -> Any:
+            written.extend(back)
+            staged = [
+                Staged(np.zeros(64, np.uint32), np.full(2, -1, np.int32), 0, 0, 8, 16)
+                for _ in requests
+            ]
+            return staged, {}
+
+        sc._uvm_server = cast(Any, SimpleNamespace(plan=plan))
+        evicted = [
+            (np.arange(8 * widths[s], dtype=np.uint32), 3)
+            for s in widths
+            for _ in devices
+        ]
+
+        out = sc._uvm_plan(1, [np.full(2, -1, np.int32)] * 16, evicted)
+
+        self.assertEqual([w.shape for w in written], [(3, 4)] * 8 + [(3, 8)] * 8)
+        self.assertEqual(out["a"][3], (8, 16, 4))
+        self.assertEqual(out["b"][3], (8, 16, 8))
