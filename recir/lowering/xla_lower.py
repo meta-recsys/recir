@@ -2266,6 +2266,80 @@ def _matmul_per_split_piece(gm: torch.fx.GraphModule) -> int:
     return rewritten
 
 
+def _matmul_cat_pieces(mm: torch.fx.Node) -> Optional[List[torch.fx.Node]]:
+    """The pieces if ``mm`` multiplies by a concatenation of matrices along their
+    columns and re-reading ``mm``'s left operand once per extra piece costs less
+    than writing and reading the concatenation."""
+    if mm.target is not torch.ops.aten.mm.default:
+        return None
+    a, cat = mm.args
+    if not isinstance(a, torch.fx.Node) or not isinstance(cat, torch.fx.Node):
+        return None
+    if cat.target is not torch.ops.aten.cat.default:
+        return None
+    pieces = cat.args[0]
+    dim = cat.args[1] if len(cat.args) > 1 else cat.kwargs.get("dim", 0)
+    if not isinstance(pieces, (list, tuple)) or len(pieces) < 2:
+        return None
+    if not isinstance(dim, int) or dim % 2 != 1:
+        return None
+    vals = [p.meta.get("val") if isinstance(p, torch.fx.Node) else None for p in pieces]
+    if not all(
+        isinstance(v, torch.Tensor)
+        and isinstance(v.shape[1], int)
+        and v.shape[1] % 128 == 0
+        for v in vals
+    ):
+        return None
+    a_val, cat_val = a.meta.get("val"), cat.meta.get("val")
+    if not isinstance(a_val, torch.Tensor) or not isinstance(cat_val, torch.Tensor):
+        return None
+    a_size, cat_size = a_val.numel(), cat_val.numel()
+    if not isinstance(a_size, int) or not isinstance(cat_size, int):
+        return None
+    if (len(pieces) - 1) * a_size >= 2 * cat_size:
+        return None
+    return cast(List[torch.fx.Node], list(pieces))
+
+
+def _matmul_per_cat_piece(gm: torch.fx.GraphModule) -> int:
+    """Rewrite ``mm(a, cat(pieces, dim=1))`` into ``cat([mm(a, p) for p in
+    pieces], dim=1)``. Returns the number of matmuls rewritten.
+
+    Autograd turns a split matmul output into such a ``cat`` in the backward, and
+    the weight gradient ``mm(x.t(), cat)`` contracts over the batch rows. XLA TPU
+    fuses the ``cat`` into that matmul's operand, which then runs at ~40% of the
+    MXU rate, vs ~70% for one contiguous matmul per piece.
+    """
+    aten = torch.ops.aten
+    rewritten = 0
+    for mm in list(gm.graph.nodes):
+        if mm.op != "call_function":
+            continue
+        pieces = _matmul_cat_pieces(mm)
+        if pieces is None:
+            continue
+        a, cat = cast(Tuple[torch.fx.Node, torch.fx.Node], mm.args)
+        products = []
+        with gm.graph.inserting_before(mm):
+            for piece in pieces:
+                product = gm.graph.call_function(aten.mm.default, (a, piece))
+                product.meta["val"] = aten.mm.default(a.meta["val"], piece.meta["val"])
+                products.append(product)
+            out = gm.graph.call_function(aten.cat.default, (products, 1))
+        out.meta.update(mm.meta)
+        out.meta.pop("tensor_meta", None)
+        out.meta["val"] = aten.cat.default([p.meta["val"] for p in products], 1)
+        mm.replace_all_uses_with(out)
+        gm.graph.erase_node(mm)
+        if not cat.users:
+            gm.graph.erase_node(cat)
+        rewritten += 1
+    if rewritten:
+        gm.recompile()
+    return rewritten
+
+
 def partial_lower_xla(
     gm: torch.fx.GraphModule,
     backend_type: BackendType = BackendType.XLA_SHARD_MAP,
@@ -2297,15 +2371,23 @@ def partial_lower_xla(
     # ``partial_lower_xla``;
     # ``propagate_batch_input_meta`` is idempotent (skips already-tagged
     # nodes) so re-running is free for the surgery-tagged callers.
-    propagate_batch_input_meta(gm)
-    propagate_fsdp_sharded_meta(gm)
-    if os.environ.get("RECIR_LATE_BACKWARD_DISPATCH", "0") == "1":
-        _defer_late_graph_breaks(gm)
+    # Ahead of the propagation: both rewrites add nodes, and only the ones
+    # replacing a user-visible value inherit its meta, so the per-piece
+    # matmuls and slices in between would carry no tag to propagate from.
     if os.environ.get("RECIR_MATMUL_PER_SPLIT_PIECE", "0") == "1":
         logger.info(
             "partial_lower_xla: %d matmul splits rewritten to a matmul per piece",
             _matmul_per_split_piece(gm),
         )
+    if os.environ.get("RECIR_MATMUL_PER_CAT_PIECE", "0") == "1":
+        logger.info(
+            "partial_lower_xla: %d matmuls over concatenated columns rewritten to a matmul per piece",
+            _matmul_per_cat_piece(gm),
+        )
+    propagate_batch_input_meta(gm)
+    propagate_fsdp_sharded_meta(gm)
+    if os.environ.get("RECIR_LATE_BACKWARD_DISPATCH", "0") == "1":
+        _defer_late_graph_breaks(gm)
     gspmd_fsdp_axis_size = getattr(gm, "meta", {}).get("gspmd_fsdp_axis_size")
 
     def _module_factory(sub_gm: torch.fx.GraphModule) -> _XLAModule:
