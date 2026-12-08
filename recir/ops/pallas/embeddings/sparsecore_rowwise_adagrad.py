@@ -146,7 +146,10 @@ def _row_runs(
     run index % 16 per entry, first entry of each run). -1 rows form no run."""
     n = rows.shape[0]
     key = jnp.where(rows >= 0, rows, jnp.iinfo(jnp.int32).max)
-    sorted_rows, positions = jax.lax.sort_key_val(key, jnp.arange(n, dtype=jnp.int32))
+    # Unstable on (row, position) gives the stable order, faster.
+    sorted_rows, positions = jax.lax.sort(
+        (key, jnp.arange(n, dtype=jnp.int32)), num_keys=2, is_stable=False
+    )
     num_valid = jnp.sum(rows >= 0, dtype=jnp.int32)
     starts = (jnp.arange(n, dtype=jnp.int32) < num_valid) & jnp.concatenate(
         (jnp.ones((1,), jnp.bool_), sorted_rows[1:] != sorted_rows[:-1])
