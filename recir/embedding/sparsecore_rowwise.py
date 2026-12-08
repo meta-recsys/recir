@@ -40,7 +40,9 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental import pallas as pl
 from jax.experimental.layout import Format
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding.sparsecore_host_process import HostInputProcess
 from recir.embedding.uvm_server import cpu_set, host_rows, WindowConfig, WindowServer
@@ -682,7 +684,7 @@ def _send_to_owners(
     """Each owner's [cap, dim] block of the send buffer, received as [world * cap,
     dim] in sender order. Ragged, only an owner's rows travel: they come first in
     its block (``send_rows`` is -1 after them), and the rest of the receiver's
-    block stays zero, as the padded transfer leaves it. Ragged, ``send`` may be
+    block is unspecified; the received rows of -1 are never read. Ragged, ``send`` may be
     [world * cap, dim / 128, 128] (`sorted_segment_sum`'s ``lane_tiles``); the
     result then has its shape."""
     if not ragged:
@@ -693,13 +695,31 @@ def _send_to_owners(
     me = jax.lax.axis_index(axis).astype(jnp.int32)
     return jax.lax.ragged_all_to_all(
         send,
-        jnp.zeros_like(send),
+        _unwritten_like(send),
         jnp.arange(world, dtype=jnp.int32) * cap,
         sizes,
         jnp.full((world,), me * cap, jnp.int32),
         recv_sizes,
         axis_name=axis,
     )
+
+
+def _unwritten_like(x: jax.Array) -> jax.Array:
+    """An array of ``x``'s shape and dtype whose contents are unspecified, for a
+    buffer whose unwritten entries are never read: zeroing a ragged all-to-all's
+    receive buffer is a full write of it. ``x`` is an operand only so that two
+    such buffers are not merged into one."""
+
+    def unwritten(x: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            lambda x_ref, out_ref: None,
+            name="unwritten_buffer",
+            out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        )(x)
+
+    return jax.lax.platform_dependent(x, tpu=unwritten, default=jnp.zeros_like)
 
 
 def _owner_sizes(
