@@ -149,6 +149,17 @@ def _same_edge_ids(
     )
 
 
+def _preproc_lookahead() -> int:
+    """How many steps ahead of the graph the preprocessing runs.
+
+    The same ``RECIR_PREPROC_LOOKAHEAD`` that
+    ``recir/fb/examples/fm_v3_common/dispatchers.py::preproc_lookahead`` sizes
+    the preprocessing queue from; read here rather than imported, which would
+    point this module at an example.
+    """
+    return max(1, int(os.environ.get("RECIR_PREPROC_LOOKAHEAD", "1")))
+
+
 def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
 
@@ -405,7 +416,8 @@ class SparseCoreRowwiseTables:
         self._host_blocks: Dict[Tuple[str, str], np.ndarray] = {}
         self._pool = ThreadPoolExecutor(2 * self._local_devices)
         # Host inputs started by `prefetch`, with the ids they are built from;
-        # `prefetch` runs on another thread than `lookup`.
+        # `prefetch` runs on another thread than `lookup`. Bounded by
+        # `_preproc_lookahead`.
         self._prefetcher: Optional[ThreadPoolExecutor] = None
         self._prefetched: List[
             Tuple[
@@ -857,10 +869,14 @@ class SparseCoreRowwiseTables:
                 self._host_inputs, host_ids, sizes, specs, exchange
             )
             # An entry holds its ids, so their memory cannot be reused by other
-            # ids while it can still match a lookup. Two cover the step being
-            # looked up and the next one.
+            # ids while it can still match a lookup. The entries that can still
+            # match are the step being looked up and every step the producer
+            # has run ahead of it.
+            # Never fewer than the three this has always kept, and one per
+            # step the producer may run ahead when that is more.
+            keep = max(2, _preproc_lookahead())
             self._prefetched = [
-                *self._prefetched[-1:],
+                *self._prefetched[-keep:],
                 (host_ids, _edge_ids(host_ids), future),
             ]
 
