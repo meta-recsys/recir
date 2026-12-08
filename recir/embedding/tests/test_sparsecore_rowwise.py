@@ -25,8 +25,12 @@ from recir.embedding.sparsecore_rowwise import (
     _device_inputs,
     _exchange_layout,
     _ExchangeInputs,
+    _GATHER_BLOCK,
     _HostInputs,
+    _SEGMENT_ROWS,
+    _sort_pair,
     _split_table,
+    _stack_rows,
     _SUB_TABLE_MAX_ROWS,
     _SubTable,
     _take_rows,
@@ -105,6 +109,52 @@ class TakeRowsTest(unittest.TestCase):
             got = jax.jit(_take_rows)(table, index)
             self.assertEqual(got.shape, (n, 3))
             self.assertTrue(np.array_equal(got, np.asarray(table)[np.asarray(index)]))
+
+
+class StackRowsTest(unittest.TestCase):
+    def test_parts_start_on_whole_tiles(self) -> None:
+        parts = [jnp.full((n, 2), k + 1.0) for k, n in enumerate((5, 16, 3))]
+        got = np.asarray(jax.jit(_stack_rows, static_argnums=1)(parts, -1.0))
+        self.assertEqual(got.shape, (_GATHER_BLOCK, 2))
+        expected = np.full((_GATHER_BLOCK, 2), -1.0)
+        expected[0:5], expected[8:24], expected[24:27] = 1.0, 2.0, 3.0
+        self.assertTrue(np.array_equal(got, expected))
+
+
+class SortPairTest(unittest.TestCase):
+    """Each stack's valid entries must come out as the stack sorted on its own, the
+    second stack's from a whole block of segment-sum rows."""
+
+    def _check(self, d1: np.ndarray, d2: np.ndarray, w1: int, w2: int) -> None:
+        a = _stack_rows([jnp.asarray(d1)], w1)
+        b = _stack_rows([jnp.asarray(d2)], w2)
+        rows, ids = jax.jit(_sort_pair, static_argnums=(2, 3))(a, b, w1, w2)
+        rows = np.asarray(rows)
+        self.assertEqual(rows.shape, (a.shape[0] + _SEGMENT_ROWS,))
+        self.assertTrue(np.all((rows >= 0) & (rows < a.shape[0])))
+        for k, (d, w, i) in enumerate(((a, w1, ids[0]), (b, w2, ids[1]))):
+            d, i = np.asarray(d), np.asarray(i)
+            self.assertTrue(np.all(np.diff(i) >= 0))
+            order = np.argsort(d, kind="stable")
+            order = order[d[order] < w]
+            where = np.nonzero((i >= 0) & (i < w))[0]
+            self.assertTrue(np.array_equal(rows[where], order))
+            self.assertTrue(np.array_equal(i[where], d[order]))
+            if where.size:
+                self.assertTrue(np.array_equal(where, where[0] + np.arange(where.size)))
+                self.assertEqual(where[0] % _SEGMENT_ROWS, 0)
+                if k == 0:
+                    self.assertEqual(where[0], 0)
+
+    def test_each_stack_sorts_as_on_its_own(self) -> None:
+        rng = np.random.default_rng(0)
+        w1, w2 = 300, 200
+        for n, first in ((1500, 700), (1500, 512), (1100, 0), (900, 900), (7, 3)):
+            owner = rng.permutation(np.r_[np.zeros(first), np.ones(n - first)])
+            owner[(owner == 1) & (rng.random(n) < 0.05)] = 2  # in neither stack
+            d1 = np.where(owner == 0, rng.integers(0, w1, n), w1).astype(np.int32)
+            d2 = np.where(owner == 1, rng.integers(0, w2, n), w2).astype(np.int32)
+            self._check(d1, d2, w1, w2)
 
 
 class ExchangeLayoutTest(unittest.TestCase):
