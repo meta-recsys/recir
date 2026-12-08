@@ -55,6 +55,7 @@ from recir.torchax.ops.packed_jagged_ops import (
     _packed_position_add,
     _packed_position_add_backward,
     _packed_weight_grad_aligned,
+    _recir_gather_rows_sum,
     select_concat_split_right,
 )
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -733,6 +734,16 @@ class PackedJaggedTest(unittest.TestCase):
             np.testing.assert_array_equal(
                 np.asarray(actual).view(np.uint32), expected.view(np.uint32)
             )
+
+    def test_gather_rows_sum_keeps_the_index_shape(self) -> None:
+        rng = np.random.default_rng(0)
+        tables = [jnp.asarray(rng.normal(size=(s, 130)), jnp.float32) for s in (7, 30)]
+        indices = [jnp.asarray(rng.integers(0, t.shape[0], (4, 5))) for t in tables]
+        out = _recir_gather_rows_sum(tables, indices)
+        np.testing.assert_array_equal(
+            np.asarray(out),
+            np.asarray(tables[0][indices[0]] + tables[1][indices[1]]),
+        )
 
     def test_packed_position_values_and_gradients(self) -> None:
         offsets = torch.tensor([0, 0, 3, 9])

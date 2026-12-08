@@ -581,11 +581,18 @@ def compile_gspmd_step(
         raise ValueError(
             f"Invalid RECIR_SPLIT_CONCAT_ROW_SUMS: {split_concat_row_sums!r}"
         )
+    fuse_embedding_sums = os.environ.get("RECIR_FUSE_EMBEDDING_SUMS", "0")
+    if fuse_embedding_sums not in ("0", "1"):
+        raise ValueError(f"Invalid RECIR_FUSE_EMBEDDING_SUMS: {fuse_embedding_sums!r}")
     optimize_passes = XLAGSPMDBackend.default_optimize_passes()
     if split_concat_row_sums == "1":
         from recir.passes.concat_row_sums import split_concat_row_sums as split_row_sums
 
         optimize_passes = (*optimize_passes, split_row_sums)
+    if fuse_embedding_sums == "1":
+        from recir.passes.embedding_sums import fuse_embedding_sums as fuse_sums
+
+        optimize_passes = (*optimize_passes, fuse_sums)
     step_fn: Callable[..., Any] = train_step_fn or recir_train_step
     parallel_mode = GSPMDParallel(
         "replicate",

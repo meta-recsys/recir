@@ -1556,6 +1556,36 @@ def _shard_position(
         )
 
 
+@op(torch.ops.recir.gather_rows_sum.default)
+def _recir_gather_rows_sum(tables: Any, indices: Any) -> Any:
+    """Each device sums the rows of its batch shard of the indices; the tables
+    are replicated, as for ``aten.embedding``."""
+    tables, indices = tuple(tables), tuple(indices)
+    k, width = len(tables), tables[0].shape[1]
+
+    def per_device(*args: Any) -> Any:
+        ids = args[k:]
+        rows = gather_rows_sum(args[:k], [i.reshape(-1) for i in ids])
+        return rows.reshape(*ids[0].shape, width)
+
+    devices = len(jax.devices())
+    if devices <= 1 or _DP_AXIS in jax.sharding.get_abstract_mesh().manual_axes:
+        return per_device(*tables, *indices)
+    if indices[0].shape[0] % devices:
+        total = tables[0][indices[0]]
+        for table, index in zip(tables[1:], indices[1:]):
+            total = total + table[index]
+        return total
+    batch = P(_DP_AXIS, *([None] * (indices[0].ndim - 1)))
+    return jax.shard_map(
+        per_device,
+        mesh=Mesh(jax.devices(), (_DP_AXIS,)),
+        in_specs=(*([P()] * k), *([batch] * k)),
+        out_specs=P(*batch, None),
+        check_vma=False,
+    )(*tables, *indices)
+
+
 @op(torch.ops.recir.packed_position_add.default)
 def _recir_packed_position_add(
     values: Any,
