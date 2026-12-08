@@ -10,7 +10,9 @@ Interpret mode does not emulate the hardware PRNG's bits, so the dropout mask
 itself is checked on TPU; here dropout only has to run.
 """
 
+import os
 import unittest
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -77,16 +79,74 @@ class HstuPostprocTest(unittest.TestCase):
 
     def test_dropout_runs(self) -> None:
         x, u, w, b, g = _inputs(self.ROWS, self.DIM)
-        y = hstu_postproc_fwd(
-            x, u, w, b, 7, eps=_EPS, keep_prob=0.9, rows=self.TILE, interpret=True
-        )
-        grads = hstu_postproc_bwd(
-            g, x, u, w, b, 7, eps=_EPS, keep_prob=0.9, rows=self.TILE, interpret=True
-        )
-        self.assertEqual(y.shape, (self.ROWS, 3 * self.DIM))
-        self.assertEqual([t.shape for t in grads[:2]], [x.shape, u.shape])
+        for bits in ("32", "16"):
+            with (
+                self.subTest(bits=bits),
+                mock.patch.dict(os.environ, {"RECIR_DROPOUT_MASK_BITS": bits}),
+            ):
+                y = hstu_postproc_fwd(
+                    x,
+                    u,
+                    w,
+                    b,
+                    7,
+                    eps=_EPS,
+                    keep_prob=0.9,
+                    rows=self.TILE,
+                    interpret=True,
+                )
+                grads = hstu_postproc_bwd(
+                    g,
+                    x,
+                    u,
+                    w,
+                    b,
+                    7,
+                    eps=_EPS,
+                    keep_prob=0.9,
+                    rows=self.TILE,
+                    interpret=True,
+                )
+                self.assertEqual(y.shape, (self.ROWS, 3 * self.DIM))
+                self.assertEqual([t.shape for t in grads[:2]], [x.shape, u.shape])
 
     def test_keep_threshold_and_scale_match_the_hash_dropout(self) -> None:
         # recir/torchax/ops/jrandom.py: round(f32(p) * 65536), and noise / p.
         self.assertEqual(keep_threshold(0.9), 58982)
         self.assertEqual(keep_scale(0.9), float(np.float32(1) / np.float32(0.9)))
+
+    @unittest.skipUnless(
+        jax.devices()[0].platform == "tpu",
+        "the masks come from pltpu.prng_random_bits, which interpret mode "
+        "does not reproduce bit for bit",
+    )
+    def test_paired_masks_are_pairwise_independent(self) -> None:
+        """Masks 0 and 1 are the two 16-bit halves of one PRNG word, drawn at
+        the same element position, and they gate ``silu(u)[r, c]`` and
+        ``x[r, c]`` -- the gate and the residual feature of one unit. Dropping
+        them together more often than ``p**2`` is the correlation the dropout
+        exists to avoid, and no shape assertion can see it."""
+        rows, dim, keep_prob = 2048, 512, 0.9
+        k = jax.random.split(jax.random.PRNGKey(1), 4)
+        # Offset away from zero: a kept element must not be mistaken for a
+        # dropped one, and the mask is only observable as an exact zero.
+        x = (jax.random.normal(k[0], (rows, dim)) * 0.05 + 1.0).astype(jnp.bfloat16)
+        u = (jax.random.normal(k[1], (rows, dim)) + 2.0).astype(jnp.bfloat16)
+        w = (1 + 0.1 * jax.random.normal(k[2], (dim,))).astype(jnp.bfloat16)
+        b = (0.1 * jax.random.normal(k[3], (dim,))).astype(jnp.bfloat16)
+        with mock.patch.dict(os.environ, {"RECIR_DROPOUT_MASK_BITS": "16"}):
+            y = hstu_postproc_fwd(
+                x, u, w, b, 7, eps=_EPS, keep_prob=keep_prob, rows=self.TILE
+            )
+        kept = [
+            np.asarray(y[:, i * dim : (i + 1) * dim], np.float32) != 0 for i in range(3)
+        ]
+        n = rows * dim
+        # ~1e6 samples: the standard error of a rate is under 5e-4.
+        for i, mask in enumerate(kept):
+            with self.subTest(marginal=i):
+                self.assertAlmostEqual(mask.mean(), keep_prob, delta=3e-3)
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            with self.subTest(pair=(i, j)):
+                joint = float((kept[i] & kept[j]).sum()) / n
+                self.assertAlmostEqual(joint, keep_prob**2, delta=3e-3)
