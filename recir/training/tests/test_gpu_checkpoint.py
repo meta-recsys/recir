@@ -6,7 +6,8 @@
 
 # pyre-strict
 
-"""Checkpoint layout of every row-block placement on two emulated nodes."""
+"""RecIR's GPU checkpoint adapter: the checkpoint layout of every row-block
+placement on two emulated nodes, and its refusal of MPZCH state."""
 
 import os
 import tempfile
@@ -44,6 +45,13 @@ from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
 from torchrec.distributed.types import ShardingType
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.modules.hash_mc_evictions import (
+    HashZchEvictionConfig,
+    HashZchEvictionPolicyName,
+)
+from torchrec.modules.hash_mc_modules import HashZchManagedCollisionModule
+from torchrec.modules.mc_embedding_modules import ManagedCollisionEmbeddingBagCollection
+from torchrec.modules.mc_modules import ManagedCollisionCollection
 
 
 _WORLD_SIZE: int = 4
@@ -440,3 +448,42 @@ class GPUCheckpointRowBlockTest(MultiProcessTestBase):
                 world_size=_WORLD_SIZE,
                 store_path=os.path.join(directory, "store"),
             )
+
+
+class MPZCHCheckpointRefusalTest(unittest.TestCase):
+    """The adapter refuses MPZCH state, each rank's own, which it would save
+    as if replicated."""
+
+    def setUp(self) -> None:
+        table = EmbeddingBagConfig(
+            name="table", embedding_dim=4, num_embeddings=16, feature_names=["feature"]
+        )
+        mc_module = HashZchManagedCollisionModule(
+            zch_size=16,
+            device=torch.device("cpu"),
+            total_num_buckets=4,
+            eviction_policy_name=HashZchEvictionPolicyName.SINGLE_TTL_EVICTION,
+            eviction_config=HashZchEvictionConfig(features=["feature"], single_ttl=1),
+        )
+        self.model = ManagedCollisionEmbeddingBagCollection(
+            EmbeddingBagCollection(tables=[table], device=torch.device("cpu")),
+            ManagedCollisionCollection({"table": mc_module}, [table]),
+        )
+        plan = EmbeddingShardingPlan(
+            sharding_map={
+                "_embedding_module.embedding_bags.table.weight": (
+                    EmbeddingShardingType.ROW_WISE
+                )
+            }
+        )
+        RecirCheckpointAdapter(
+            self.model, self.model, plan, torch.device("cpu"), world_size=1, rank=0
+        )
+
+    def test_save_raises(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "MPZCH"):
+            self.model.state_dict()
+
+    def test_load_raises(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "MPZCH"):
+            self.model.load_state_dict({}, strict=False)

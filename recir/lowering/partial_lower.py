@@ -405,6 +405,12 @@ _INDUCTOR_INCOMPATIBLE_OPS: set[torch._ops.OpOverload] = {
     torch.ops.aten._foreach_add.Scalar,
 }
 
+# MPZCH ops run Python kernels on module state; they are matched by name so that
+# lowering does not depend on their libraries. Nothing around them is worth
+# fusing, and lowered, a remap's declared update of its identity shard would be
+# functionalized, which can copy the shard every step.
+_MODULE_STATE_OP_PREFIX: str = "recir::mpzch_"
+
 _INDUCTOR_COMPATIBLE_OPS: set[torch._ops.OpOverload] = {
     torch.ops.aten._local_scalar_dense.default,
     torch.ops.aten.native_dropout.default,
@@ -428,6 +434,8 @@ def _is_inductor_compatible(node: torch.fx.Node) -> Tuple[bool, str]:
 
     if isinstance(node.target, torch._ops.OpOverload):
         target = node.target
+        if target.name().startswith(_MODULE_STATE_OP_PREFIX):
+            return False, f"{target} runs on module state"
         if "_c10d_functional" in target.name():
             return True, ""
         if not has_meta_kernel(target):

@@ -6,6 +6,7 @@
 
 import math
 import operator
+import sys
 from contextlib import contextmanager
 from enum import Enum
 from functools import cached_property
@@ -2053,6 +2054,27 @@ def _validate_embedding_plan(
     return rank, group_placements
 
 
+def managed_collision_state_fqns(model: nn.Module) -> Set[str]:
+    """The FQNs of the parameters and buffers of ``model``'s TorchRec
+    managed-collision modules, such as MPZCH identities and TTL metadata."""
+    # Read without depending on TorchRec: a model can hold managed-collision
+    # modules only once their module has loaded.
+    mc_modules = sys.modules.get("torchrec.modules.mc_modules")
+    if mc_modules is None:
+        return set()
+    fqns: Set[str] = set()
+    for prefix, module in model.named_modules(remove_duplicate=False):
+        if isinstance(module, mc_modules.ManagedCollisionModule):
+            fqns.update(
+                f"{prefix}.{name}" if prefix else name
+                for name, _ in (
+                    *module.named_parameters(remove_duplicate=False),
+                    *module.named_buffers(remove_duplicate=False),
+                )
+            )
+    return fqns
+
+
 def shard_params_by_plan(
     model: nn.Module,
     params_buffers: Dict[str, torch.Tensor],
@@ -2072,6 +2094,12 @@ def shard_params_by_plan(
         table for table-wise; other ranks keep an empty local placeholder.
       - Dense params: ``Shard(0)`` in ``FULLY_SHARD`` mode when selected by
         ``dense_shard_param_fqns``; otherwise they remain replicated.
+
+    Replicated parameters and buffers take the first rank's values, as DDP's
+    do. The state of TorchRec managed-collision modules, such as MPZCH's, keeps
+    each rank's own values, or stays on `meta`: the sparse transform rebuilds it
+    for each rank's rows after sharding, as DMP leaves sharded managed-collision
+    collections out of its DDP.
 
     ``embedding_plan`` is the sole source of embedding FQNs, sharding types,
     table owners, and storage locations. When a meta-device embedding is
@@ -2141,9 +2169,10 @@ def shard_params_by_plan(
     if mesh.size() > 1 and torch.distributed.is_initialized():
         process_group = mesh.get_group()
         source_rank = int(mesh.mesh.flatten()[0].item())
+        rank_local_keys = managed_collision_state_fqns(model)
         with torch.no_grad():
             for key, value in params_buffers.items():
-                if key not in sharded_keys:
+                if key not in sharded_keys and key not in rank_local_keys:
                     # NCCL requires staging CPU buffers on the mesh device.
                     broadcast_value = (
                         value

@@ -45,6 +45,11 @@ from recir.distributed.sharding_plan import (
 )
 from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable, nobag_tbe_offsets
 from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
+from recir.ops.fake.managed_collision import (
+    localize_mpzch_table,
+    LocalMPZCHTable,
+    mpzch_table_fqns,
+)
 from recir.pipeline import mark_pipeline_region
 from recir.pipeline_strategies import PipelineRegion
 from recir.region_transforms.base import RegionTransform
@@ -53,7 +58,10 @@ from recir.region_transforms.sparse_collectives import (
     materialize_splits,
     split_lists,
 )
-from recir.region_transforms.sparse_embedding import _embedding_bag_mode
+from recir.region_transforms.sparse_embedding import (
+    _embedding_bag_mode,
+    _is_mpzch_remap,
+)
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.distributed import ProcessGroup
@@ -171,6 +179,8 @@ class _CompiledGroup:
     is_pooled: bool
     # The ranks holding the group's rows, each a `row_block` of every table.
     ranks: range
+    # For a group of MPZCH tables, each feature's bucket count.
+    mpzch_buckets: tuple[int, ...] | None = None
 
 
 def _as_float(value: object, name: str) -> float:
@@ -348,29 +358,45 @@ def _dependency_closure(
 
 
 def _exchange_routing_counts(
-    send_counts: torch.Tensor, group_name: str
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exchange a pooled group's ``(bags, ids)`` send counts in one all-to-all.
+    send_counts: torch.Tensor, group_name: str, *, per_feature: bool = False
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Exchange a pooled group's routing counts in one all-to-all.
 
-    Returns the batch size each rank sends this rank, on the device, then, from
-    one device-to-host copy, the IDs this rank sends each rank and the bags and
-    IDs it receives from each rank.
+    ``send_counts`` holds, for each rank, the batch size this rank sends it and
+    either its total ID count (``per_feature=False``) or its ID count per
+    feature (``per_feature=True``). Returns the batch size each rank sends this
+    rank, on the device, then, from one device-to-host copy, the IDs this rank
+    sends each rank, the bags and IDs it receives from each rank, and, when
+    ``per_feature`` is set, the IDs it receives of each feature.
     """
-    world_size = send_counts.shape[0]
-    splits = [2] * world_size
+    world_size, columns = send_counts.shape
+    splits = [columns] * world_size
     received = torch.ops._c10d_functional.wait_tensor(
         torch.ops._c10d_functional.all_to_all_single(
             send_counts.reshape(-1), splits, splits, group_name
         )
-    ).view(world_size, 2)
+    ).view(world_size, columns)
     received_bags = received[:, 0]
     # Citrine C6: one batched D2H copy supplies every routing stage.
-    ids_sent, bags_received, ids_received = (
-        torch.cat((send_counts[:, 1], received_bags, received[:, 1]))
-        .to(device="cpu", copy=True)
-        .split(world_size)
+    if not per_feature:
+        ids_sent, bags_received, ids_received = (
+            torch.cat((send_counts[:, 1], received_bags, received[:, 1]))
+            .to(device="cpu", copy=True)
+            .split(world_size)
+        )
+        return received_bags, ids_sent, bags_received, ids_received, None
+    host_counts = torch.cat(
+        (
+            send_counts[:, 1:].sum(dim=1),
+            received_bags,
+            received[:, 1:].sum(dim=1),
+            received[:, 1:].sum(dim=0),
+        )
+    ).to(device="cpu", copy=True)
+    ids_sent, bags_received, ids_received, feature_ids_received = host_counts.split(
+        [world_size, world_size, world_size, columns - 1]
     )
-    return received_bags, ids_sent, bags_received, ids_received
+    return received_bags, ids_sent, bags_received, ids_received, feature_ids_received
 
 
 def _rows_by_local_rank(bags_received: Sequence[int], local_size: int) -> list[int]:
@@ -387,8 +413,9 @@ def route_row_block_pooled_indices(
     ranks: range,
     group_name: str,
     world_size: int,
+    buckets: tuple[int, ...] | None = None,
 ) -> tuple[
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
     tuple[torch.Tensor, ...],
     tuple[torch.Tensor, ...],
 ]:
@@ -403,9 +430,15 @@ def route_row_block_pooled_indices(
     device-to-host copy gives every split of the group's routing, forward and
     backward. Ranks outside ``ranks`` receive no bags.
 
+    With ``buckets``, each feature's MPZCH bucket count, raw IDs go unchanged
+    to the owner of bucket ``ID % buckets`` among ``ranks``, as TorchRec's
+    MPZCH input distribution with ``input_hash_size=0`` sends them, for that
+    rank to remap.
+
     Returns this rank's feature-major IDs and offsets, sources ordered by
-    (local rank, node), and the bags it received from each rank, on the host,
-    then the route-start and route-continue pipeline boundaries.
+    (local rank, node), and, on the host, the bags it received from each rank
+    and the IDs it received of each feature, then the route-start and
+    route-continue pipeline boundaries.
     """
     feature_count = len(num_embeddings)
     local_size = len(ranks)
@@ -413,9 +446,18 @@ def route_row_block_pooled_indices(
     if local_size > 1:
         # Citrine C3: build the static block sizes directly on their device.
         block_sizes = torch.tensor(
-            [row_wise_block_rows(rows, local_size) for rows in num_embeddings],
+            (
+                [row_wise_block_rows(rows, local_size) for rows in num_embeddings]
+                if buckets is None
+                else [0] * feature_count
+            ),
             dtype=indices.dtype,
             device=indices.device,
+        )
+        total_num_blocks = (
+            None
+            if buckets is None
+            else torch.tensor(buckets, dtype=indices.dtype, device=indices.device)
         )
         # Like TorchRec's pooled input distribution, pooled bags need no
         # unbucketize permutation.
@@ -427,17 +469,33 @@ def route_row_block_pooled_indices(
             block_sizes=block_sizes,
             my_size=local_size,
             max_B=batch_size,
+            total_num_blocks=total_num_blocks,
+            keep_orig_idx=buckets is not None,
         )
     # Bucket `b` goes to rank `ranks.start + b`, every bucket with all bags.
-    ids_per_rank = lengths.view(local_size, feature_count * batch_size).sum(dim=1)
-    send_counts = torch.nn.functional.pad(
-        torch.stack(
+    if buckets is None:
+        ids_per_rank = lengths.view(local_size, feature_count * batch_size).sum(dim=1)
+        counts = torch.stack(
             (ids_per_rank.new_full((local_size,), batch_size), ids_per_rank), dim=1
-        ),
+        )
+    else:
+        ids_per_feature = lengths.view(local_size, feature_count, batch_size).sum(dim=2)
+        counts = torch.cat(
+            (ids_per_feature.new_full((local_size, 1), batch_size), ids_per_feature),
+            dim=1,
+        )
+    send_counts = torch.nn.functional.pad(
+        counts,
         (0, 0, ranks.start, world_size - ranks.stop),
     )
-    received_bags, ids_sent_cpu, bags_received_cpu, ids_received_cpu = (
-        _exchange_routing_counts(send_counts, group_name)
+    (
+        received_bags,
+        ids_sent_cpu,
+        bags_received_cpu,
+        ids_received_cpu,
+        feature_ids_received_cpu,
+    ) = _exchange_routing_counts(
+        send_counts, group_name, per_feature=buckets is not None
     )
     ids_sent = ids_sent_cpu.tolist()
     ids_received = ids_received_cpu.tolist()
@@ -468,11 +526,30 @@ def route_row_block_pooled_indices(
     local_offsets = torch.cat((local_lengths.new_zeros((1,)), local_lengths)).cumsum(
         dim=0
     )
+    start_boundary: tuple[torch.Tensor, ...] = (
+        pending_lengths,
+        indices,
+        ids_sent_cpu,
+        bags_received_cpu,
+        ids_received_cpu,
+    )
+    if feature_ids_received_cpu is not None:
+        start_boundary = (*start_boundary, feature_ids_received_cpu)
     return (
-        (local_indices, local_offsets, bags_received_cpu),
-        (pending_lengths, indices, ids_sent_cpu, bags_received_cpu, ids_received_cpu),
+        (local_indices, local_offsets, bags_received_cpu, feature_ids_received_cpu),
+        start_boundary,
         (pending_indices, received_lengths),
     )
+
+
+def _received_feature_counts(
+    local_indices: torch.Tensor, feature_ids_received: torch.Tensor
+) -> list[int]:
+    """Each feature's count of the feature-major IDs that
+    ``route_row_block_pooled_indices`` returns, from its host counts."""
+    counts = feature_ids_received.tolist()
+    declare_split_invariants(counts, local_indices.shape[0])
+    return counts
 
 
 def return_row_block_pooled_embeddings(
@@ -659,6 +736,37 @@ def _bag_source(offsets: fx.Node) -> fx.Node:
         if split.target.name() == "recir_torchrec::kjt_split_per_feature_with_offsets":
             return split
     return offsets
+
+
+def _mpzch_remap(ids: fx.Node) -> fx.Node | None:
+    """``ids`` if a ``recir::mpzch_remap`` call returns them."""
+    return ids if _is_mpzch_remap(ids) else None
+
+
+def _site_lookup(site: _LookupSite) -> fx.Node:
+    """The lookup node of ``site``: its output, or the pooled lookup whose
+    output it is."""
+    output = site.output
+    return (
+        cast(fx.Node, output.args[0]) if output.target is operator.getitem else output
+    )
+
+
+def _site_remaps(sites: Sequence[_LookupSite]) -> list[fx.Node] | None:
+    """The remap of each lookup's IDs if the lookups are of MPZCH tables, which
+    read the remaps' rows and nothing else does."""
+    remaps = [_mpzch_remap(site.indices) for site in sites]
+    if remaps[0] is None:
+        return None
+    for site, remap in zip(sites, remaps, strict=True):
+        if remap is None:
+            raise RuntimeError("A TBE group mixed MPZCH and other lookups.")
+        if remap.users.keys() - {_site_lookup(site)}:
+            raise NotImplementedError(
+                f"RecIR's TBE group remaps the IDs of MPZCH table {site.fqn!r}, so "
+                "nothing but its lookup may read its remap."
+            )
+    return cast(list[fx.Node], remaps)
 
 
 def _raise_on_split_tables(groups: Iterable[Sequence[_LookupSite]]) -> None:
@@ -969,6 +1077,10 @@ class TBESparseEmbeddingTransform(RegionTransform):
     as the plan's ``table_row_wise_group_size`` defines nodes; the transform
     creates and caches this rank's intra-node and cross-node subgroups on
     demand.
+
+    The MPZCH tables of one MC-EBC patched by ``patch_mc_ebc_for_tracing``
+    share one group, which takes their raw IDs, routed to the owners of their
+    buckets, and remaps them before its lookup.
     """
 
     def __init__(
@@ -1023,6 +1135,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self._forward_root_fqn: str | None = None
         self._segments_per_feature: int = segments_per_feature
         self._use_index_dedup: bool = use_index_dedup
+        self._mpzch: dict[str, LocalMPZCHTable] = {}
         for fqn in self._source_fqns:
             self._row_ranks(fqn)
         self._intra_group_name: str | None = None
@@ -1123,6 +1236,36 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self._table_states = {
             fqn: self._capture_table_state(module, fqn) for fqn in self._source_fqns
         }
+        self._localize_mpzch_modules(module)
+
+    def _localize_mpzch_modules(self, module: nn.Module) -> None:
+        """Rebuild each MPZCH module for this rank's row block of its table."""
+        for fqn in mpzch_table_fqns(module):
+            if (
+                fqn not in self._table_states
+                or self._sharding_type(fqn) is not EmbeddingShardingType.ROW_WISE
+            ):
+                raise NotImplementedError(
+                    f"MPZCH table {fqn!r} must be a TBE table row-wise over every "
+                    "rank: its rows and its remap state shard together by bucket."
+                )
+            # A reset would write `init_fn` values past the cache, to the backing
+            # storage.
+            if self._table_states[fqn].location == "UVM_CACHING":
+                raise NotImplementedError(
+                    f"MPZCH table {fqn!r} cannot be UVM_CACHING yet: cache settings "
+                    "that match DMP's come in a later diff."
+                )
+            start, rows = row_block(
+                self.num_embeddings_map[fqn], self._row_ranks(fqn), self._rank()
+            )
+            self._mpzch[fqn] = localize_mpzch_table(
+                module,
+                fqn,
+                range(start, start + rows),
+                self._table_states[fqn].parameter.device,
+                self.world_size,
+            )
 
     def _optimizer_entry(
         self,
@@ -1254,17 +1397,22 @@ class TBESparseEmbeddingTransform(RegionTransform):
         sites: Sequence[_LookupSite],
     ) -> None:
         grouped: dict[tuple[object, ...], list[_LookupSite]] = {}
+        # By the KJT split of an MC-EBC call, the keys of its MPZCH lookups.
+        mpzch_keys: dict[object, set[tuple[object, ...]]] = {}
         for site in sites:
             state = self._table_states[site.fqn]
             parameter = state.parameter
             sharding_type = self._sharding_type(site.fqn)
+            bag_source = None if site.offsets is None else _bag_source(site.offsets)
+            is_mpzch = _mpzch_remap(site.indices) is not None
             key = (
+                is_mpzch,
                 sharding_type,
                 self._row_ranks(site.fqn),
                 site.pooling
                 if sharding_type == EmbeddingShardingType.TABLE_WISE
                 else site.pooling != "none",
-                None if site.offsets is None else _bag_source(site.offsets),
+                bag_source,
                 parameter.device,
                 parameter.dtype,
                 int(parameter.shape[1]),
@@ -1275,7 +1423,19 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 id(state.settings.learning_rate_tensor),
             )
             grouped.setdefault(key, []).append(site)
+            if is_mpzch:
+                mpzch_keys.setdefault(bag_source, set()).add(key)
         _raise_on_split_tables(grouped.values())
+        for keys in mpzch_keys.values():
+            if len(keys) > 1:
+                tables = sorted(site.fqn for key in keys for site in grouped[key])
+                # Each group would reset its own tables' rows before its own
+                # lookup, out of DMP's table order.
+                raise NotImplementedError(
+                    f"MPZCH tables {tables} of one MC-EBC must share one TBE group: "
+                    "they need equal dimensions, dtypes, storage locations and "
+                    "optimizer settings."
+                )
         module = self.mod
         if module is None:
             raise RuntimeError("prepare_after_shard must set the source module.")
@@ -1336,19 +1496,23 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites,
             is_pooled,
         )
+        # The group remaps instead. Mutating state, the remaps would survive
+        # dead code elimination.
+        replaced_remaps = [
+            (_site_lookup(site), remap)
+            for site in sites
+            if (remap := _mpzch_remap(site.indices)) is not None
+        ]
         self._replace_group_outputs(
             gm,
             grouped_output,
             insertion_target,
             sites,
         )
-        self._compiled_groups.append(
-            self._build_compiled_group(
-                sites,
-                self._table_states[sites[0].fqn].parameter.device,
-                is_pooled,
-            )
-        )
+        for lookup, remap in replaced_remaps:
+            gm.graph.erase_node(lookup)
+            gm.graph.erase_node(remap)
+        self._compiled_groups.append(self._build_compiled_group(sites, local_tbe))
 
     def _create_local_tbe_group(
         self,
@@ -1361,12 +1525,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         first_state = self._table_states[table_fqns[0]]
         source_weights = tuple(self._tbe_source_weight(fqn) for fqn in table_fqns)
         tables = tuple(
-            LocalTBETable(
-                name=fqn,
-                local_rows=int(source_weight.shape[0]),
-                embedding_dim=int(self._table_states[fqn].parameter.shape[1]),
-                location=self._table_states[fqn].location,
-            )
+            self._local_tbe_table(fqn, int(source_weight.shape[0]))
             for fqn, source_weight in zip(table_fqns, source_weights)
         )
         with unset_fake_temporarily():
@@ -1384,6 +1543,19 @@ class TBESparseEmbeddingTransform(RegionTransform):
             )
             local_tbe.load_table_weights(source_weights)
         return table_fqns, local_tbe
+
+    def _local_tbe_table(self, fqn: str, local_rows: int) -> LocalTBETable:
+        state = self._table_states[fqn]
+        mpzch = self._mpzch.get(fqn)
+        return LocalTBETable(
+            name=fqn,
+            local_rows=local_rows,
+            embedding_dim=int(state.parameter.shape[1]),
+            location=state.location,
+            init_fn=None if mpzch is None else mpzch.init_fn,
+            remap=None if mpzch is None else mpzch.remap,
+            buckets=None if mpzch is None else mpzch.buckets,
+        )
 
     def _owns_table(self, fqn: str) -> bool:
         # Ranks outside a table's placement, and empty row blocks, hold no rows.
@@ -1417,19 +1589,33 @@ class TBESparseEmbeddingTransform(RegionTransform):
             raise RuntimeError("TBE feature inputs must be available before the group.")
         if is_pooled and any(site.offsets is None for site in sites):
             raise RuntimeError("Pooled TBE lookup site is missing offsets.")
+        indices = tuple(site.indices for site in sites)
+        kwargs: dict[str, Any] = {}
+        # Grouping keeps MPZCH and other lookups apart.
+        if (remaps := _site_remaps(sites)) is not None:
+            # The group takes each table's raw IDs and MPZCH state.
+            indices = tuple(
+                cast(fx.Node, _node_argument(remap, "values")) for remap in remaps
+            )
+            kwargs["identities"] = tuple(
+                _node_argument(remap, "identities") for remap in remaps
+            )
+            kwargs["metadata"] = tuple(
+                _node_argument(remap, "metadata") for remap in remaps
+            )
         with gm.graph.inserting_before(insertion_target):
             if is_pooled:
                 grouped_output = gm.graph.call_module(
                     graph_name,
                     args=(
-                        tuple(site.indices for site in sites),
+                        indices,
                         tuple(cast(fx.Node, site.offsets) for site in sites),
                     ),
+                    kwargs=kwargs,
                 )
             else:
                 grouped_output = gm.graph.call_module(
-                    graph_name,
-                    args=(tuple(site.indices for site in sites),),
+                    graph_name, args=(indices,), kwargs=kwargs
                 )
         return insertion_target, grouped_output
 
@@ -1479,10 +1665,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         return output
 
     def _build_compiled_group(
-        self,
-        sites: Sequence[_LookupSite],
-        device: torch.device,
-        is_pooled: bool,
+        self, sites: Sequence[_LookupSite], group: LocalTBEGroup
     ) -> _CompiledGroup:
         return _CompiledGroup(
             sites=tuple(
@@ -1493,11 +1676,12 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 )
                 for site in sites
             ),
-            device=device,
+            device=self._table_states[sites[0].fqn].parameter.device,
             hash_size_cumsum=self._dedup_hash_size_cumsum(sites),
             hash_size_offset=self._dedup_hash_size_offset(sites),
-            is_pooled=is_pooled,
+            is_pooled=group.pooling_mode != "none",
             ranks=self._row_ranks(sites[0].fqn),
+            mpzch_buckets=group.mpzch_buckets,
         )
 
     def _dedup_hash_size_cumsum(
@@ -1868,10 +2052,24 @@ class TBESparseEmbeddingTransform(RegionTransform):
     ) -> None:
         """Route a pooled group at its own lookup, the same way on every rank:
         a rank that holds none of the group's rows looks up, on its placeholder
-        tables, the zero bags it receives."""
+        tables, the zero bags it receives. A group of MPZCH tables routes its
+        raw IDs ahead of its remap instead, so that each rank remaps the IDs of
+        its own buckets."""
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
+        # An MPZCH group looks up the rows that its remap returns.
+        entry_node, route_ids = forward, packed_indices
+        if group.mpzch_buckets is not None:
+            if (
+                packed_indices.target
+                is not torch.ops.recir.mpzch_prepare_lookup.default
+            ):
+                raise RuntimeError("Expected an MPZCH group to look up remapped rows.")
+            entry_node, route_ids = (
+                packed_indices,
+                cast(fx.Node, _node_argument(packed_indices, "raw_indices")),
+            )
         source_lengths, _ = _inline_before(
-            gm, forward, _lengths_from_offsets, (packed_offsets,)
+            gm, entry_node, _lengths_from_offsets, (packed_offsets,)
         )
         if not isinstance(source_lengths, fx.Node):
             raise RuntimeError("Expected pooled lengths to be an FX node.")
@@ -1880,15 +2078,16 @@ class TBESparseEmbeddingTransform(RegionTransform):
         # every ID until a bag-aware reverse mapping is available.
         route_output, route_nodes = _inline_before(
             gm,
-            forward,
+            entry_node,
             partial(
                 route_row_block_pooled_indices,
                 num_embeddings=tuple(site.global_rows for site in group.sites),
                 ranks=group.ranks,
                 group_name=self.group_name,
                 world_size=self.world_size,
+                buckets=group.mpzch_buckets,
             ),
-            (packed_indices, source_lengths),
+            (route_ids, source_lengths),
         )
         output, start_boundary, continue_boundary = route_output
         start_nodes = _dependency_closure(start_boundary, route_nodes)
@@ -1899,22 +2098,37 @@ class TBESparseEmbeddingTransform(RegionTransform):
         preprocess_nodes = {
             node
             for node in _dependency_closure(
-                (packed_indices, source_lengths), graph_nodes - route_nodes
+                (route_ids, source_lengths), graph_nodes - route_nodes
             )
             if node.op not in ("placeholder", "get_attr")
         }
         mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
         mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
         mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
-        received_indices, local_offsets, received_bags = output
-        lookup_nodes = self._replace_forward_inputs(
-            gm,
-            forward,
-            packed_indices,
-            packed_offsets,
-            received_indices,
-            local_offsets,
-        )
+        received_indices, local_offsets, received_bags, feature_ids_received = output
+        if entry_node is forward:
+            lookup_nodes = self._replace_forward_inputs(
+                gm,
+                forward,
+                packed_indices,
+                packed_offsets,
+                received_indices,
+                local_offsets,
+            )
+        else:
+            if not isinstance(feature_ids_received, fx.Node):
+                raise RuntimeError("Expected routed MPZCH feature counts node.")
+            lookup_nodes = self._remap_received_ids(
+                gm, entry_node, received_indices, feature_ids_received
+            )
+            lookup_nodes |= self._replace_forward_inputs(
+                gm,
+                forward,
+                packed_indices,
+                packed_offsets,
+                packed_indices,
+                local_offsets,
+            )
         lookup_nodes.update(
             self._return_pooled_group_output(
                 gm,
@@ -1924,7 +2138,12 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 group,
             )
         )
-        mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
+        # MPZCH remaps mutate state and reset evicted rows, so leave their
+        # lookup nodes unassigned to stay in the final compute stage after the
+        # previous batch's update rather than entering semi-sync's earlier
+        # read-only lookup stage.
+        if entry_node is forward:
+            mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
         self._route_pooled_group_backward(
             gm,
             forward,
@@ -1932,6 +2151,27 @@ class TBESparseEmbeddingTransform(RegionTransform):
             received_bags,
             group,
         )
+
+    def _remap_received_ids(
+        self,
+        gm: fx.GraphModule,
+        remap: fx.Node,
+        received_indices: fx.Node,
+        feature_ids_received: fx.Node,
+    ) -> set[fx.Node]:
+        """Make an MPZCH group's ``remap`` take the raw IDs this rank received
+        and each feature's count of them. Returns the nodes that run with the
+        lookup, after the previous batch's update."""
+        counts, count_nodes = _inline_before(
+            gm,
+            remap,
+            _received_feature_counts,
+            (received_indices, feature_ids_received),
+        )
+        _set_node_argument(remap, "raw_indices", received_indices)
+        _set_node_argument(remap, "feature_id_counts", list(counts))
+        _refresh_value(remap)
+        return count_nodes | {remap}
 
     def _return_pooled_group_output(
         self,

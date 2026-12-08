@@ -469,6 +469,50 @@ def _fake_tbe_backward_update(
     return grad_output.new_empty((0,))
 
 
+@torch.library.custom_op(
+    "recir::mpzch_prepare_lookup",
+    mutates_args=("identities", "metadata", "state_token"),
+)
+def mpzch_prepare_lookup(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+    metadata: list[torch.Tensor],
+    state_token: torch.Tensor,
+    tbe_state: list[torch.Tensor],
+) -> torch.Tensor:
+    """Remap the raw IDs of a group of MPZCH tables, one feature per table, to
+    local rows, updating each table's ``identities`` and TTL ``metadata``, and
+    reset the rows whose IDs the remaps evicted.
+
+    Mutating ``state_token`` orders the resets before the group's lookup, which
+    takes the token too.
+    """
+    group = _get_tbe_group(handle)
+    state = dict(zip(group._recir_tbe_state_names, tbe_state, strict=True))
+    with stateless._reparametrize_module(group.tbe, state):
+        rows = group._prepare_mpzch_lookup_impl(
+            raw_indices, feature_id_counts, identities, metadata
+        )
+    state_token.add_(1)
+    return rows
+
+
+@mpzch_prepare_lookup.register_fake
+def _fake_mpzch_prepare_lookup(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+    metadata: list[torch.Tensor],
+    state_token: torch.Tensor,
+    tbe_state: list[torch.Tensor],
+) -> torch.Tensor:
+    del handle, state_token, tbe_state, feature_id_counts, identities, metadata
+    return raw_indices.new_empty(raw_indices.shape, dtype=torch.int64)
+
+
 class TBEFunction(torch.autograd.Function):
     """Expose separate graph nodes while retaining TBE's native autograd state."""
 
