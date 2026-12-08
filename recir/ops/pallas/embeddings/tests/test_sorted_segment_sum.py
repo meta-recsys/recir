@@ -73,6 +73,30 @@ class SortedSegmentSumTest(unittest.TestCase):
             np.asarray(out.astype(jnp.float32)), expected, rtol=2**-8, atol=1e-6
         )
 
+    def test_lane_tiles_hold_the_same_sums(self) -> None:
+        rng = np.random.default_rng(2)
+        n, num_segments = 640, 384
+        ids = jnp.asarray(_sorted_ids(rng, n, num_segments))
+        values = jnp.asarray(rng.normal(size=(n, 256)).astype(np.float32))
+        kwargs = {
+            "scale": 0.5,
+            "out_dtype": jnp.bfloat16,
+            "block_segments": 128,
+            "block_rows": 128,
+        }
+
+        with pltpu.force_tpu_interpret_mode():
+            rows = sorted_segment_sum(values, ids, num_segments, **kwargs)
+            tiles = sorted_segment_sum(
+                values, ids, num_segments, lane_tiles=True, **kwargs
+            )
+
+        self.assertEqual(tiles.shape, (num_segments, 2, 128))
+        np.testing.assert_array_equal(
+            np.asarray(tiles.reshape(num_segments, 256).astype(jnp.float32)),
+            np.asarray(rows.astype(jnp.float32)),
+        )
+
     def test_only_dropped_ids_give_zeros(self) -> None:
         values = np.ones((300, 128), np.float32)
         ids = np.full(300, 256, np.int32)
