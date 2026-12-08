@@ -4,6 +4,9 @@
 # This source code is licensed under the BSD-3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
+"""The one-hot gather and segment sums against a gather and a scatter-add, in
+TPU interpret mode on CPU."""
+
 import unittest
 from unittest import mock
 
@@ -13,6 +16,7 @@ import numpy as np
 from jax.experimental.pallas import tpu as pltpu
 from recir.torchax.ops.onehot_segment_sum import (
     _bf16_terms,
+    onehot_gather,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
     onehot_window_segment_sum,
@@ -188,3 +192,21 @@ class OnehotWindowSegmentSumTest(unittest.TestCase):
                     np.testing.assert_array_equal(
                         np.asarray(out)[2], np.full(128, bad, np.float32)
                     )
+
+
+class OnehotGatherTest(unittest.TestCase):
+    def test_rows_match_the_table(self) -> None:
+        # 224 columns are written as rows, 2 transposed; negative ids count from
+        # the end and ids out of range give NaN rows, as jnp.take does.
+        rng = np.random.default_rng(3)
+        for segments, width in ((300, 224), (300, 2)):
+            with self.subTest(width=width):
+                table = rng.normal(size=(segments, width)).astype(np.float32)
+                ids = rng.integers(-segments - 5, segments + 5, 2100)
+                with pltpu.force_tpu_interpret_mode():
+                    out = jax.jit(onehot_gather)(
+                        jnp.asarray(table), jnp.asarray(ids, jnp.int32)
+                    )
+                inside = (ids >= -segments) & (ids < segments)
+                expected = np.where(inside[:, None], table[ids % segments], np.nan)
+                np.testing.assert_array_equal(np.asarray(out), expected)
