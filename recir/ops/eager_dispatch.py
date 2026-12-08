@@ -70,7 +70,9 @@ _FWD_REGISTRY: Dict[int, Callable[..., Tuple[torch.Tensor, ...]]] = {}
 _BWD_REGISTRY: Dict[int, Callable[[torch.Tensor, int], None]] = {}
 # Callables that see a dispatch's outputs once a lookahead worker has computed
 # them, before the dispatch's graph break runs; keyed like the registries.
-_OUTPUT_OBSERVERS: Dict[int, List[Callable[[Sequence[torch.Tensor]], None]]] = {}
+_OUTPUT_OBSERVERS: Dict[
+    int, List[Callable[[Optional[Sequence[torch.Tensor]], Optional[int]], None]]
+] = {}
 
 # ``itertools.count().__next__`` is atomic under the GIL; combined with a
 # ``threading.Lock`` around registry writes this lets concurrent compiles
@@ -118,19 +120,30 @@ def dispatch_output_sources(
 
 
 def observe_dispatch_outputs(
-    dispatch_id: int, observer: Callable[[Sequence[torch.Tensor]], None]
+    dispatch_id: int,
+    observer: Callable[[Optional[Sequence[torch.Tensor]], Optional[int]], None],
 ) -> None:
     """Hand ``observer`` the outputs that ``notify_dispatch_outputs`` reports for
-    dispatch ``dispatch_id``."""
+    dispatch ``dispatch_id`` and the step they are for (None if unknown); or None
+    and the first step that ``notify_dispatch_end`` says has none."""
     with _registry_lock:
         _OUTPUT_OBSERVERS.setdefault(dispatch_id, []).append(observer)
 
 
-def notify_dispatch_outputs(dispatch_id: int, outputs: Sequence[torch.Tensor]) -> None:
-    """Report the flat outputs of dispatch ``dispatch_id`` for a coming step, so
-    that work depending on them can start before its graph break."""
+def notify_dispatch_outputs(
+    dispatch_id: int, outputs: Sequence[torch.Tensor], step: Optional[int] = None
+) -> None:
+    """Report the flat outputs of dispatch ``dispatch_id`` for coming step
+    ``step``, so that work depending on them can start before its graph break."""
     for observer in _OUTPUT_OBSERVERS.get(dispatch_id, ()):
-        observer(outputs)
+        observer(outputs, step)
+
+
+def notify_dispatch_end(dispatch_id: int, step: int) -> None:
+    """Report that no step from ``step`` on will have outputs of dispatch
+    ``dispatch_id`` reported: the data ends before it."""
+    for observer in _OUTPUT_OBSERVERS.get(dispatch_id, ()):
+        observer(None, step)
 
 
 # Pin the backward dispatch against eliminate_dead_code. Its result is consumed
