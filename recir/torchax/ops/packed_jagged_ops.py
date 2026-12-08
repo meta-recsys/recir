@@ -16,7 +16,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.megablox import common
 from jax.sharding import Mesh, PartitionSpec as P
-from recir.ops.pallas.row_gather import gather_rows_sum
+from recir.ops.pallas.row_gather import gather_rows_sum, masked_add_rows
 from recir.torchax.ops import mappings
 from recir.torchax.ops.decorators import op
 from recir.torchax.ops.jagged_ops import (
@@ -1434,9 +1434,7 @@ def _packed_position_add(
     pi, ti, valid = _packed_position_indices(
         values, position_indices, time_indices, offsets, max_len
     )
-    embedding = gather_rows_sum((time, position), (ti, pi)).astype(values.dtype)
-    out = jnp.where(valid[:, None], values + embedding, 0)
-    return jnp.where(out == 0, jnp.zeros_like(out), out)
+    return masked_add_rows(values, valid, (time, position), (ti, pi))
 
 
 def _packed_position_add_backward(

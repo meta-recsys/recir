@@ -12,7 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.pallas import tpu as pltpu
-from recir.ops.pallas.row_gather import _tpu_rows_sum, _xla_rows_sum, gather_rows_sum
+from recir.ops.pallas.row_gather import (
+    _tpu_rows_sum,
+    _xla_masked_add,
+    _xla_rows_sum,
+    gather_rows_sum,
+)
 
 
 class GatherRowsSumTest(unittest.TestCase):
@@ -40,6 +45,29 @@ class GatherRowsSumTest(unittest.TestCase):
 
     def test_fewer_rows_than_a_block(self) -> None:
         self._assert_exact((5,), 128, 3)
+
+    def test_masked_add_matches_xla(self) -> None:
+        rng = np.random.default_rng(7)
+        tables = tuple(
+            jnp.asarray(rng.normal(size=(s, 256)), jnp.float32) for s in (13, 40)
+        )
+        ids = tuple(jnp.asarray(rng.integers(0, s, 1500), jnp.int32) for s in (13, 40))
+        valid = jnp.asarray(rng.random(1500) < 0.8)
+        for dtype in (jnp.bfloat16, jnp.float32):
+            values = jnp.asarray(rng.normal(size=(1500, 256)), dtype)
+            # Rows that cancel exactly, to check that -0.0 comes out as +0.0.
+            values = values.at[:7].set(-_xla_rows_sum(tables, ids)[:7].astype(dtype))
+            with pltpu.force_tpu_interpret_mode():
+                got = jax.jit(_tpu_rows_sum)(tables, ids, values, valid)
+            want = _xla_masked_add(values, valid, _xla_rows_sum(tables, ids))
+            np.testing.assert_array_equal(
+                np.asarray(
+                    got.view(jnp.uint16 if dtype == jnp.bfloat16 else jnp.uint32)
+                ),
+                np.asarray(
+                    want.view(jnp.uint16 if dtype == jnp.bfloat16 else jnp.uint32)
+                ),
+            )
 
     def test_falls_back_off_tpu(self) -> None:
         table = jnp.arange(12.0, dtype=jnp.float32).reshape(3, 4)
