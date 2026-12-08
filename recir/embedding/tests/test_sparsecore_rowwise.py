@@ -413,7 +413,7 @@ class PrefetchTest(unittest.TestCase):
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
         sc._local_devices, sc._num_sc, sc._limits = 2, _NUM_SC, (8, 8)
         sc._exchange_fill, sc._lookups = 0.0, 0
-        sc._prefetcher, sc._prefetched = None, []
+        sc._prefetcher, sc._prefetched, sc._prefetch_end = None, [], None
         sc._prefetch_lock = threading.Lock()
         sc._host_process_enabled, sc._host_process = False, None
         sc.ev_w = {"t@0": "weights"}
@@ -505,7 +505,25 @@ class PrefetchTest(unittest.TestCase):
         for start in (0, 2, 4, 6):
             self.sc.prefetch({"f": self.ids[start : start + 8]})
 
-        self.assertEqual([2, 4, 6], [ids["f"][0] for ids, _, _ in self.sc._prefetched])
+        self.assertEqual([2, 4, 6], [ids["f"][0] for ids, *_ in self.sc._prefetched])
+
+    def test_numbered_prefetches_are_kept_until_their_lookup(self) -> None:
+        for step, start in enumerate((0, 2, 4, 6, 8), start=1):
+            self.sc.prefetch({"f": self.ids[start : start + 8]}, step=step)
+
+        self.assertEqual([1, 2, 3, 4, 5], [e[3] for e in self.sc._prefetched])
+        acts = self.sc.lookup({"f": self.ids[2:10]})
+
+        self.assertEqual(["csr2"], acts)
+        # Step 1's ids can match no later lookup.
+        self.assertEqual([3, 4, 5], [e[3] for e in self.sc._prefetched])
+
+    def test_the_earliest_end_of_the_data_stands(self) -> None:
+        self.sc.end_prefetch(12)
+        self.sc.end_prefetch(10)
+        self.sc.end_prefetch(11)
+
+        self.assertEqual(10, self.sc._prefetch_end)
 
     def test_prefetch_waits_for_a_lookup_to_build_the_program(self) -> None:
         self.sc._programs = {}
