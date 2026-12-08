@@ -62,7 +62,7 @@ class DropoutPRNGTransform(RegionTransform):
         # an unrewritable one must fail, not look like a graph with no dropout.
         self._reject_unrewritable(gm)
 
-        targets = _bernoulli_targets()
+        targets = _bernoulli_targets() + (torch.ops.recir.dropout_seed_marker.default,)
         draws = [
             n
             for n in gm.graph.nodes
@@ -74,7 +74,10 @@ class DropoutPRNGTransform(RegionTransform):
 
         counter = self._find_counter(gm)
         for site, node in enumerate(draws):
-            self._rewrite(gm, node, counter, site)
+            if node.target == torch.ops.recir.dropout_seed_marker.default:
+                self._rewrite_seed(gm, node, counter, site)
+            else:
+                self._rewrite(gm, node, counter, site)
         rebuild_graph(gm)
         logger.info(
             "DropoutPRNGTransform: keyed %d dropout draw(s) off %s (base_seed=%d)",
@@ -123,6 +126,29 @@ class DropoutPRNGTransform(RegionTransform):
             f"Register the counter buffer on the model, or disable dropout. "
             f"Tagged placeholders: {fqns}"
         )
+
+    def _rewrite_seed(
+        self,
+        gm: fx.GraphModule,
+        node: fx.Node,
+        counter: fx.Node,
+        site: int,
+    ) -> None:
+        """Replace a seed marker with the seed of this site and step."""
+        with gm.graph.inserting_after(node):
+            seed = gm.graph.call_function(
+                torch.ops.recir.dropout_seed.default,
+                args=(counter, site, self._base_seed),
+            )
+        val = node.meta.get("val")
+        if val is not None:
+            with val.fake_mode:
+                seed.meta["val"] = torch.empty_like(val)
+        for key, value in node.meta.items():
+            if key not in ("val", "xla_graph_break"):
+                seed.meta.setdefault(key, value)
+        node.replace_all_uses_with(seed)
+        gm.graph.erase_node(node)
 
     def _rewrite(
         self,

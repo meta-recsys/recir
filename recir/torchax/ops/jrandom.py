@@ -215,3 +215,19 @@ def _jstochastic_round_fp16(value: Any, counter: Any, seed: Any) -> Any:
     return cast(jax.Array, jnp.where(use_neighbor, neighbor, nearest_f32)).astype(
         jnp.float16
     )
+
+
+@op(torch.ops.recir.dropout_seed)  # pyre-ignore[56]
+def _jdropout_seed(counter: Any, site: Any, base_seed: Any) -> Any:
+    """The hash dropout key of this site and step, as an int32 seed."""
+    key = _hash32(_hash32(jnp.uint32(base_seed % (1 << 32))) ^ _fold_counter(counter))
+    key = _hash32(key ^ jnp.uint32(site))
+    return jax.lax.bitcast_convert_type(key, jnp.int32)
+
+
+@op(torch.ops.recir.dropout_seed_marker)  # pyre-ignore[56]
+def _jdropout_seed_marker(anchor: Any) -> Any:
+    raise RuntimeError(
+        "recir::dropout_seed_marker reached lowering: DropoutPRNGTransform must "
+        "rewrite it to recir::dropout_seed, or every step would draw the same mask"
+    )
