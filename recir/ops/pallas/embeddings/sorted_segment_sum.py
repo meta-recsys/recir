@@ -70,7 +70,10 @@ def _work_items(
     ends = jnp.cumsum(count)
     step = jnp.arange(max_items, dtype=jnp.int32)
     block = jnp.minimum(
-        jnp.searchsorted(ends, step, side="right").astype(jnp.int32), lo.shape[0] - 1
+        jnp.searchsorted(ends, step, side="right", method="compare_all").astype(
+            jnp.int32
+        ),
+        lo.shape[0] - 1,
     )
     offset = step - (ends - count)[block]
     chunk = jnp.clip(first_chunk[block] + offset, 0, pl.cdiv(num_rows, block_rows) - 1)
@@ -158,6 +161,7 @@ def sorted_segment_sum(
             jnp.arange(blocks + 1, dtype=jnp.int32) * block_segments, num_segments
         ),
         side="left",
+        method="scan_unrolled",
     ).astype(jnp.int32)
     # Each block's chunks overlap the next block's by at most one.
     block, chunk, flags = _work_items(
