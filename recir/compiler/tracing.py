@@ -267,7 +267,13 @@ def _discover_for_region_transforms(
         if shape_env is not None
         else nullcontext()
     )
-    with _enable_compile(), ignore_fresh_symbols:
+    # Discovery runs the step eagerly, without the trace's decompositions, and
+    # shares the trace's ShapeEnv: a guard it adds would specialize the traced
+    # graph. It only needs to see which modules run.
+    suppress_guards = (
+        shape_env.suppress_guards() if shape_env is not None else nullcontext()
+    )
+    with _enable_compile(), ignore_fresh_symbols, suppress_guards:
         called_modules = _discover_called_modules(
             mod,
             discovery_mode,
