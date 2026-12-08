@@ -144,7 +144,7 @@ def sorted_segment_sum(
     in f32 and cast to ``out_dtype``, for non-decreasing ``segment_ids``.
 
     ``values`` is [N, D] f32. Ids at or past ``num_segments`` are dropped, like
-    the scatter's default mode; negative ids are not allowed.
+    the scatter's default mode, and so are negative ids.
     """
     n, d = values.shape
     if d % 128:
