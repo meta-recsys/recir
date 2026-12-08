@@ -26,6 +26,7 @@ donates them and returns them in the layout they arrived in.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import logging
@@ -34,13 +35,21 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.experimental.layout import Format
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding.sparsecore_host_process import HostInputProcess
+from recir.embedding.uvm_server import cpu_set, host_rows, WindowConfig, WindowServer
+from recir.embedding.uvm_window import (
+    bucket,
+    device_order,
+    install_program,
+    to_host_fp16,
+)
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
 from recir.ops.pallas.embeddings.activation_unstack import (
     fused_unstack_supported,
@@ -305,9 +314,10 @@ def _device_inputs(
     num_sc: int,
     subs: Sequence[_SubTable],
     slots: np.ndarray,
-) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray]:
-    """Device ``d``'s ids -> (per sub-table, its COO (samples, sub-table ids);
-    the sorted unique ids; each position's index into them).
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray, np.ndarray]], np.ndarray, np.ndarray]:
+    """Device ``d``'s ids -> (per sub-table, its COO (samples, sub-table ids,
+    each entry's index into the sorted unique ids); the sorted unique ids; each
+    position's index into them).
 
     Fills row ``d`` of ``slots`` (each position's sample). Unique id k goes to sample
     (k % num_sc) * per_sc + k // num_sc, so the unique ids spread evenly over the
@@ -326,11 +336,14 @@ def _device_inputs(
         slots[d] = (inv & (num_sc - 1)) * per_sc + (inv >> (num_sc.bit_length() - 1))
     else:
         slots[d] = (inv % num_sc) * per_sc + inv // num_sc
+    order = np.concatenate(
+        [np.arange(c, sorted_uniq.size, num_sc) for c in range(num_sc)]
+    )
     out = []
     for sub in subs:
         inside = (uniq >= sub.start) & (uniq < sub.start + sub.rows)
         s, v = samples[inside], (uniq[inside] - sub.start).astype(np.int32)
-        out.append((s + d * padded, v))
+        out.append((s + d * padded, v, order[inside]))
     return out, sorted_uniq, inv
 
 
@@ -340,10 +353,11 @@ def _exchange_layout(
     world: int,
     num_sc: int,
     cap: int,
-) -> Tuple[np.ndarray, np.ndarray, float]:
+) -> Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]:
     """One device's exchange layout for one stack: (each position's send-buffer
     slot, world * cap meaning none; the owner-local rows to send, [world, cap] with
-    -1 padding; the fullest owner's fill of its cap).
+    -1 padding; the fullest owner's fill of its cap; per feature, the slot of each
+    of its sorted unique ids).
 
     ``parts``: per feature of the stack, in stack order, (sorted unique ids, each
     position's index into them, the stack's sub-table). Positions of one row,
@@ -380,6 +394,7 @@ def _exchange_layout(
     slot_of_row = owner * cap + j
     dest = np.empty(sum(p[1].size for p in parts), np.int32)
     pos, cand = 0, 0
+    slots_of_ids = []
     for (sorted_uniq, inv, _), inside, c in zip(parts, insides, cands):
         # Each unique id's slot, then one gather per position: cheaper than
         # composing the maps per position.
@@ -387,7 +402,8 @@ def _exchange_layout(
         slot_of_id[inside] = slot_of_row[row_of[cand : cand + c.size]]
         dest[pos : pos + inv.size] = slot_of_id[inv]
         pos, cand = pos + inv.size, cand + c.size
-    return dest, send_rows, fill
+        slots_of_ids.append(slot_of_id)
+    return dest, send_rows, fill, slots_of_ids
 
 
 def _coo_inputs(
@@ -464,7 +480,7 @@ def _exchange_jobs(
 
 def _join_exchange(
     stacks: Sequence[str],
-    layouts: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+    layouts: Sequence[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]],
     local: int,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], float]:
     """Each stack's per-device exchange layouts (stack-major) joined: each stack's
@@ -504,6 +520,77 @@ def _preprocess(
     return jax.tree.map(lambda x: _int32(np.asarray(x)), csr), stats
 
 
+def uvm_window_stacks(stacks: Sequence[str]) -> List[str]:
+    """The stacks whose rows are in host memory with RECIR_UVM=window: those of
+    the tables in RECIR_UVM_TABLES (comma-separated, default nonpooled_post_id)."""
+    if os.environ.get("RECIR_UVM", "") != "window":
+        return []
+    tables = os.environ.get("RECIR_UVM_TABLES", "nonpooled_post_id").split(",")
+    return [s for s in stacks if s.rsplit("@", 1)[0] in tables]
+
+
+def uvm_ahead() -> int:
+    """RECIR_UVM_AHEAD: steps between a window plan's request and its install. The
+    window server holds the evicted rows of one install not yet written back, so
+    only 1 and 2 are possible."""
+    ahead = int(os.environ.get("RECIR_UVM_AHEAD", "1"))
+    if ahead not in (1, 2):
+        raise ValueError(
+            f"RECIR_UVM_AHEAD={ahead}: window plans are 1 or 2 steps ahead"
+        )
+    return ahead
+
+
+def uvm_rows(env: str, stack: str, default: int) -> int:
+    """Rows per shard for ``stack`` from ``$env``: ``N`` for every table, or a
+    comma-separated list of ``N`` and ``table:N`` overrides; a multiple of 8."""
+    rows = default
+    for part in os.environ.get(env, "").split(","):
+        name, _, n = part.rpartition(":")
+        if n and (not name or name == stack.rsplit("@", 1)[0]):
+            rows = int(n)
+    return _round_up(rows, 8)
+
+
+def _request_ids(
+    values: Dict[str, np.ndarray],
+    per_device: Dict[str, List[Any]],
+    layouts: Sequence[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]],
+    exchange: Any,
+    subs: Mapping[str, Sequence[_SubTable]],
+    window_stacks: Sequence[str],
+    local: int,
+    world: int,
+    num_sc: int,
+) -> None:
+    """For window stacks, replace each COO id with ``(request + 1) * shards +
+    shard``: JTE then partitions it as the id and its local id is one more than the
+    row's index in the device's flat ``send_rows`` (owner * cap + j), which the
+    lookup maps to the owner's window slot. (JTE pads with local id 0.)"""
+    stack_features, caps, layout = exchange
+    shards = world * num_sc
+    stacks = list(stack_features)
+    for stack in window_stacks:
+        shard_size, rotation, offset = layout[stack]
+        assert rotation == 0 and offset == 0, (stack, layout[stack])
+        si = stacks.index(stack)
+        for pi, f in enumerate(stack_features[stack]):
+            i = next(k for k, x in enumerate(subs[f]) if x.stack == stack)
+            parts = []
+            for d in range(local):
+                _, v, order = per_device[f][d][0][i]
+                slot = layouts[si * local + d][3][pi][order]
+                assert slot.size == 0 or int(slot.max()) < world * caps[stack]
+                parts.append(
+                    ((slot.astype(np.int64) + 1) * shards + v % shards).astype(np.int32)
+                )
+            name = f"{f}@{stack}"
+            values[name] = np.concatenate(parts) if parts else values[name]
+            assert (
+                values[name].size == 0 or int(values[name].max()) < subs[f][i].rows
+            ), f"[uvm] request ids of {name} exceed its {subs[f][i].rows} rows"
+
+
 def host_arrays(
     host_ids: Dict[str, np.ndarray],
     sizes: Dict[str, Tuple[int, int]],
@@ -513,13 +600,15 @@ def host_arrays(
     local: int,
     world: int,
     num_sc: int,
+    window_stacks: Sequence[str],
     pool: ThreadPoolExecutor,
     jte_embedding: Any,
 ) -> Tuple[
     Any, Any, Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray], float
 ]:
     """A step's host inputs as numpy arrays: (the CSR input, its stats, the
-    slots, and the exchange's slots, rows to send and fill)."""
+    slots, and the exchange's slots, rows to send and fill). The ids of
+    ``window_stacks`` become request indices (`_request_ids`)."""
     indices, values, shapes, slots, per_device = _coo_inputs(
         host_ids, sizes, subs, local, num_sc, pool
     )
@@ -527,6 +616,18 @@ def host_arrays(
         pool.submit(_exchange_layout, *job)
         for job in _exchange_jobs(per_device, exchange, subs, world, num_sc, local)
     ]
+    if window_stacks:
+        _request_ids(
+            values,
+            per_device,
+            [f.result() for f in layouts],
+            exchange,
+            subs,
+            window_stacks,
+            local,
+            world,
+            num_sc,
+        )
     csr, stats = _preprocess(
         jte_embedding, indices, values, shapes, specs, local, world, num_sc
     )
@@ -722,17 +823,79 @@ class SparseCoreRowwiseTables:
         )
         self._host_processes: List[HostInputProcess] = []
         self._prefetches: int = 0
+        # Signalled on each prefetch, and at the end of the data.
+        self._prefetch_cond = threading.Condition(self._prefetch_lock)
+        # Producer step minus lookup count, once a prefetched lookup told it.
+        self._step_base: Optional[int] = None
+        # `prefetch` builds programs too, for window stacks.
+        self._program_lock = threading.RLock()
         self.ev_w: Dict[str, Any] = {}
         self.momentum: Dict[str, jax.Array] = {}
+        # Window stacks (RECIR_UVM=window): their rows live in host memory, shared
+        # with a planner process (`uvm_server`), and each step's lookups read an
+        # HBM window that the step's install fills (`uvm_window`).
+        self._uvm_stacks: List[str] = uvm_window_stacks(
+            [sub.stack for subs in self._subs.values() for sub in subs]
+        )
+        # Per window stack: window rows per shard and install inputs' rows.
+        self._uvm_wsc: Dict[str, int] = {}
+        self._uvm_caps: Dict[str, int] = {}
+        # Per (stack, local device), in that order: its window's config and the
+        # host rows' memfd (until the server has them); host rows per stack.
+        self._uvm_pairs: List[Tuple[str, int]] = []
+        self._uvm_configs: List[WindowConfig] = []
+        self._uvm_fds: List[int] = []
+        self._uvm_hosts: Dict[str, List[np.ndarray]] = {}
+        self._uvm_server: Optional[WindowServer] = None
+        self._uvm_mesh: Optional[Mesh] = None
+        # Per window stack: its table's (SparseCore) layout.
+        self._uvm_layout: Dict[str, Any] = {}
+        # Window plans by step, and the ids each is for.
+        self._uvm_plans: Dict[int, Future[Any]] = {}
+        self._uvm_req_ids: Dict[int, Dict[str, np.ndarray]] = {}
+        # Per window stack, the last install's reply: each requested row's slot.
+        self._uvm_replies: Dict[str, jax.Array] = {}
+        # Per install not yet followed by a plan request: its evicted rows (on
+        # device) and counts, per pair. Each request carries the oldest, whose
+        # rows the window server then writes back.
+        self._uvm_evicted: Deque[List[Tuple[jax.Array, int]]] = collections.deque()
+        # Per window stack, the last install's evicted rows, per local device: the
+        # next install reads the rows it fills again before their write-back.
+        self._uvm_prev_out: Dict[str, List[jax.Array]] = {}
+        # Steps between a plan request and its install: with 2, the window server
+        # plans step k + 2 while the devices run step k.
+        self._uvm_ahead = int(os.environ.get("RECIR_UVM_AHEAD", "1"))
+        self._uvm_wait = float(os.environ.get("RECIR_UVM_NEXT_TIMEOUT", "300"))
+        self._uvm_requests: Dict[Tuple[int, ...], Any] = {}
+        # CPUs for the io thread (RECIR_UVM_IO_CPUS, e.g. idle CPUs on the socket
+        # of the threads it hands the GIL to).
+        io_cpus = os.environ.get("RECIR_UVM_IO_CPUS")
+        self._uvm_io_cpus: Optional[set[int]] = cpu_set(io_cpus) if io_cpus else None
+        self._uvm_stats: Dict[str, float] = collections.defaultdict(float)
+        # Transfers to and from the devices and the window server, one step at a
+        # time.
+        self._uvm_exec: Optional[ThreadPoolExecutor] = None
+        if self._uvm_stacks:
+            self._uvm_ahead = uvm_ahead()
+            self._uvm_exec = ThreadPoolExecutor(1, thread_name_prefix="uvm-io")
+            logger.info("[uvm] window stacks %s", self._uvm_stacks)
+
+    @property
+    def needs_prefetch(self) -> bool:
+        """Whether lookups need their ids prefetched: window stacks plan each step's
+        window from the ids of the steps ahead (RECIR_UVM=window)."""
+        return bool(getattr(self, "_uvm_stacks", ()))
 
     @property
     def feature_names(self) -> List[str]:
         return list(self._feature_table)
 
-    def _table_spec(self, sub: _SubTable, initializer: Any) -> Any:
+    def _table_spec(
+        self, sub: _SubTable, initializer: Any, rows: Optional[int] = None
+    ) -> Any:
         t = self._tables[sub.table]
         return self._jte_spec.TableSpec(
-            vocabulary_size=sub.rows,
+            vocabulary_size=rows or sub.rows,
             embedding_dim=t.embedding_dim,
             initializer=initializer,
             optimizer=self._jte_spec.SGDOptimizerSpec(learning_rate=1.0),
@@ -743,9 +906,13 @@ class SparseCoreRowwiseTables:
         )
 
     def _feature_specs(
-        self, global_sizes: Dict[str, int], initializers: Dict[str, Any]
+        self,
+        global_sizes: Dict[str, int],
+        initializers: Dict[str, Any],
+        window: bool = False,
     ) -> Dict[str, Any]:
-        """One JTE feature per (feature, sub-table); one stack per sub-table."""
+        """One JTE feature per (feature, sub-table); one stack per sub-table. With
+        ``window``, window stacks have their HBM windows' rows (the lookup's specs)."""
         # Every position is one id in each of its table's stacks; each per-SparseCore
         # partition segment is padded to 8. JTE's default buffer is sized for
         # max_ids_per_partition in every partition, ~10x this at 128 devices.
@@ -755,7 +922,13 @@ class SparseCoreRowwiseTables:
             t = self._feature_table[f]
             per_device[t] = per_device.get(t, 0) + n // self._world
         table_specs = {
-            sub.stack: self._table_spec(sub, initializers.get(sub.stack, _zeros_f32))
+            sub.stack: self._table_spec(
+                sub,
+                initializers.get(sub.stack, _zeros_f32),
+                num_scs * self._uvm_wsc[sub.stack]
+                if window and sub.stack in self._uvm_wsc
+                else None,
+            )
             for subs in self._subs.values()
             for sub in subs
         }
@@ -880,6 +1053,17 @@ class SparseCoreRowwiseTables:
         }
         for table, weights in host_weights.items():
             self._load_host_weights(table, weights, global_sizes)
+        for stack in self._uvm_stacks:
+            self._uvm_init_stack(stack)
+        if self._uvm_configs:
+            self._uvm_server = WindowServer(
+                self._uvm_configs,
+                self._uvm_fds,
+                int(os.environ.get("RECIR_UVM_THREADS", "16")),
+            )
+            for fd in self._uvm_fds:
+                os.close(fd)
+            self._uvm_fds = []
         logger.info(
             "[sparsecore] tables=%s stacks=%s",
             {t: [(s.start, s.rows) for s in subs] for t, subs in self._subs.items()},
@@ -888,6 +1072,377 @@ class SparseCoreRowwiseTables:
                 for s, v in self.ev_w.items()
             },
         )
+
+    def _local_order(self) -> List[Any]:
+        """This host's devices in local-device order (`_global`'s block order)."""
+        sharding = NamedSharding(self._mesh, P(self._axis))
+        start = {}
+        for d, idx in sharding.addressable_devices_indices_map((self._world,)).items():
+            assert idx is not None
+            start[d] = idx[0].start or 0
+        return sorted(start, key=start.__getitem__)
+
+    def _uvm_init_stack(self, stack: str) -> None:
+        """Copy each local device's rows of ``stack`` to host memory (packed FP16)
+        and replace the table with an empty HBM window."""
+        sub = next(x for subs in self._subs.values() for x in subs if x.stack == stack)
+        assert self._tables[sub.table].fp16, f"[uvm] {stack}: host rows are FP16"
+        shard_size, rotation, offset = self._layout[stack]
+        assert rotation == 0 and offset == 0, (stack, self._layout[stack])
+        table = self.ev_w[stack].table
+        rows, dim = table.shape[0] // self._world, table.shape[1]
+        w_sc = min(uvm_rows("RECIR_UVM_WINDOW_ROWS", stack, 262144), shard_size)
+        # Install inputs of one size every step: a new size compiles the install
+        # program again, and stalls every host while one host compiles.
+        cap = uvm_rows(
+            "RECIR_UVM_INSTALL_CAP", stack, max(8192, _round_up(w_sc // 4, 4096))
+        )
+        # Fills of rows the previous install evicted (plans two steps ahead): a few
+        # percent of the fills.
+        prev_cap = bucket(
+            uvm_rows("RECIR_UVM_PREV_CAP", stack, max(1024, cap // 16)), 16
+        )
+        self._uvm_caps[stack] = cap
+        t0 = time.perf_counter()
+        shards = device_order(table, self._local_order())
+        shared = [host_rows(rows, dim // 2) for _ in shards]
+        with ThreadPoolExecutor(len(shards)) as pool:
+            hosts = list(pool.map(to_host_fp16, shards, [a for _, a in shared]))
+        group = self._uvm_stacks.index(stack)
+        for d, (fd, _) in enumerate(shared):
+            self._uvm_pairs.append((stack, d))
+            self._uvm_configs.append(
+                WindowConfig(
+                    rows, self._num_sc, shard_size, w_sc, dim // 2, group, cap, prev_cap
+                )
+            )
+            self._uvm_fds.append(fd)
+        self._uvm_hosts[stack] = hosts
+        self._uvm_wsc[stack] = w_sc
+        # In the table's (SparseCore) layout: the lookup, the Adagrad kernel and the
+        # installs then use it without relayouts.
+        self._uvm_layout[stack] = table.format.layout
+        del table, shards
+        self.ev_w[stack] = self.ev_w[stack]._replace(
+            table=jax.jit(
+                lambda: jnp.zeros(
+                    (self._world * self._num_sc * w_sc, dim), jnp.float32
+                ),
+                out_shardings=Format(
+                    self._uvm_layout[stack],
+                    NamedSharding(self._mesh, P(self._axis, None)),
+                ),
+            )()
+        )
+        logger.info(
+            "[uvm] %s: %d rows/device to host memory (%.1f GB/host) in %.1f s; window %d rows/shard (%.2f GiB/device)",
+            stack,
+            rows,
+            sum(h.nbytes for h in hosts) / 1e9,
+            time.perf_counter() - t0,
+            w_sc,
+            self._num_sc * w_sc * dim * 4 / 2**30,
+        )
+
+    def _uvm_local_mesh(self) -> Mesh:
+        """This host's devices, for the window installs."""
+        if self._uvm_mesh is None:
+            self._uvm_mesh = Mesh(np.array(self._local_order()), (self._axis,))
+        return self._uvm_mesh
+
+    def _uvm_request(
+        self,
+        step: int,
+        inputs: _HostInputs,
+        sizes: Dict[str, Tuple[int, int]],
+        ids: Dict[str, np.ndarray],
+    ) -> None:
+        """Send step ``step``'s window-stack rows to their owners and plan the
+        owners' windows on the io thread (`_uvm_plan`). ``ids``: the step's host
+        ids, which its lookup checks."""
+        self._uvm_req_ids[step] = ids
+        caps = self._program(sizes)[3][1]
+        stacks = tuple(self._uvm_stacks)
+        key = tuple(caps[s] for s in stacks)
+        request = self._uvm_requests.get(key)
+        if request is None:
+            world, axis = self._world, self._axis
+
+            def to_owners(rows: Dict[str, jax.Array]) -> Dict[str, jax.Array]:
+                return {
+                    s: jax.lax.all_to_all(
+                        r.reshape(world, caps[s]), axis, 0, 0
+                    ).reshape(-1)
+                    for s, r in rows.items()
+                }
+
+            request = self._uvm_requests[key] = jax.jit(
+                jax.shard_map(
+                    to_owners,
+                    mesh=self._mesh,
+                    in_specs=P(axis),
+                    out_specs=P(axis),
+                    check_vma=False,
+                )
+            )
+        send_rows = inputs.exchange.result().send_rows
+        received = request({s: send_rows[s] for s in stacks})
+        devices = self._local_order()
+        recv = []
+        for stack in stacks:
+            received[stack].copy_to_host_async()
+            recv += device_order(received[stack], devices)
+        evicted = self._uvm_evicted.popleft() if self._uvm_evicted else None
+        assert self._uvm_exec is not None
+        self._uvm_plans[step] = self._uvm_exec.submit(
+            self._uvm_plan, step, recv, evicted
+        )
+
+    def _uvm_plan(
+        self,
+        step: int,
+        recv: List[jax.Array],
+        evicted: Optional[List[Tuple[jax.Array, int]]],
+    ) -> Dict[str, Any]:
+        """IO thread: hand the window server the requests of ``step`` and the last
+        install's evicted rows, per (stack, local device); put the install inputs
+        it returns on their devices and the replies in a global array per stack."""
+        assert self._uvm_server is not None
+        if self._uvm_io_cpus and os.sched_getaffinity(0) != self._uvm_io_cpus:
+            # Also after the trainer moves its threads at the end of the first step.
+            os.sched_setaffinity(0, self._uvm_io_cpus)
+        t0 = time.perf_counter()
+        requests = [np.asarray(x) for x in recv]
+        # Per (stack, local device), as the configs: each stack's own row width.
+        written = (
+            None
+            if evicted is None
+            else [
+                np.asarray(x).reshape(-1, config.width)[:n]
+                for (x, n), config in zip(evicted, self._uvm_configs)
+            ]
+        )
+        t1 = time.perf_counter()
+        staged, stats = self._uvm_server.plan(step, requests, written)
+        t2 = time.perf_counter()
+        devices = self._local_order()
+        local = len(devices)
+        sharding = NamedSharding(self._uvm_local_mesh(), P(self._axis))
+        out = {}
+        for k, stack in enumerate(self._uvm_stacks):
+            mine = staged[k * local : (k + 1) * local]
+            # One call: a single batched transfer rather than one per device.
+            parts = jax.device_put([x.packed for x in mine], list(devices))
+            packed = jax.make_array_from_single_device_arrays(
+                (local * parts[0].shape[0],), sharding, parts
+            )
+            reply = self._global(np.concatenate([x.reply for x in mine]))
+            width = self._uvm_configs[k * local].width
+            shape = (mine[0].cap, mine[0].prev_cap, width)
+            out[stack] = (packed, [x.evicts for x in mine], reply, shape)
+        st = self._uvm_stats
+        st["d2h_ms"] += 1e3 * (t1 - t0)
+        st["server_ms"] += 1e3 * (t2 - t1)
+        st["h2d_ms"] += 1e3 * (time.perf_counter() - t2)
+        for name, v in stats.items():
+            st[name] += v
+        st["fills"] += sum(x.fills for x in staged)
+        st["evicts"] += sum(x.evicts for x in staged)
+        st["plans"] += 1
+        return out
+
+    def _uvm_install(self, step: int) -> None:
+        """Apply step ``step``'s plan to the windows (after the previous backward's
+        update, by the windows' data dependence); the next plan writes back the
+        rows that leave them."""
+        planned = self._uvm_plans.pop(step).result()
+        devices = self._local_order()
+        mesh = self._uvm_local_mesh()
+        local_sharding = NamedSharding(mesh, P(self._axis, None))
+        flat_sharding = NamedSharding(mesh, P(self._axis))
+        windows, prev_out, tables = {}, {}, {}
+        for stack in planned:
+            table = self.ev_w[stack].table
+            tables[stack] = (table.shape, table.sharding)
+            shards = device_order(table, devices)
+            windows[stack] = jax.make_array_from_single_device_arrays(
+                (len(devices) * shards[0].shape[0],) + table.shape[1:],
+                local_sharding,
+                shards,
+            )
+            prev = self._uvm_prev(stack, devices)
+            prev_out[stack] = jax.make_array_from_single_device_arrays(
+                (len(devices) * prev[0].shape[0],), flat_sharding, prev
+            )
+            del table, shards
+        new, out = install_program(
+            mesh,
+            self._axis,
+            tuple(planned),
+            tuple(self._uvm_layout[s] for s in planned),
+            tuple(v[3] for v in planned.values()),
+        )(windows, {s: v[0] for s, v in planned.items()}, prev_out)
+        del windows
+        evicted = []
+        self._uvm_replies = {}
+        for stack, (_, counts, reply, _) in planned.items():
+            shape, sharding = tables[stack]
+            self.ev_w[stack] = self.ev_w[stack]._replace(
+                table=jax.make_array_from_single_device_arrays(
+                    shape, sharding, device_order(new[stack], devices)
+                )
+            )
+            if any(counts):
+                out[stack].copy_to_host_async()
+            outs = device_order(out[stack], devices)
+            self._uvm_prev_out[stack] = outs
+            evicted += list(zip(outs, counts))
+            self._uvm_replies[stack] = reply
+        self._uvm_evicted.append(evicted)
+
+    def _uvm_prev(self, stack: str, devices: List[Any]) -> List[jax.Array]:
+        """The last install's evicted rows of ``stack`` per device (zeros of the
+        install size before the first)."""
+        prev = self._uvm_prev_out.get(stack)
+        if prev is None:
+            config = self._uvm_configs[self._uvm_stacks.index(stack) * len(devices)]
+            size = self._uvm_caps[stack] * config.width
+            prev = [jax.device_put(np.zeros((size,), np.uint32), d) for d in devices]
+        return prev
+
+    def _uvm_check_ids(self, step: int, host_ids: Dict[str, np.ndarray]) -> None:
+        """Step ``step``'s plan must be for this lookup's ids: a plan for another
+        batch's ids gives slots that do not match its CSR."""
+        planned = self._uvm_req_ids.pop(step)
+        if _same_arrays(planned, host_ids):
+            return
+        if planned.keys() == host_ids.keys() and all(
+            np.array_equal(planned[f], host_ids[f]) for f in planned
+        ):
+            return
+        with self._prefetch_lock:
+            steps = [e[3] for e in self._prefetched]
+        raise RuntimeError(
+            f"[uvm] lookup {step}: its window plan was made for another batch's ids "
+            f"(prefetched steps {steps}, step base {self._step_base})"
+        )
+
+    def _uvm_next_inputs(
+        self, offset: int
+    ) -> Optional[
+        Tuple[_HostInputs, Dict[str, Tuple[int, int]], Dict[str, np.ndarray]]
+    ]:
+        """The prefetched host inputs, sizes and ids of the step ``offset`` after the
+        current one, once the producer has prefetched them; None when the data ends
+        before that step. Every host must plan the same steps (their requests are
+        collectives), so a step that does not come in RECIR_UVM_NEXT_TIMEOUT
+        seconds is an error rather than skipped."""
+        t0 = time.perf_counter()
+        deadline = time.monotonic() + self._uvm_wait
+        with self._prefetch_cond:
+            while True:
+                entry = self._uvm_entry(offset)
+                if entry is not None:
+                    break
+                end = self._prefetch_end
+                if end is not None and (
+                    self._step_base is None
+                    or self._lookups + offset + self._step_base >= end
+                ):
+                    return None
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError(
+                        f"[uvm] no host inputs of the step {offset} after lookup "
+                        f"{self._lookups} in {self._uvm_wait:.0f} s: window stacks "
+                        "need the preprocessing pipeline running at least "
+                        "RECIR_UVM_AHEAD steps ahead (RECIR_PREPROC_LOOKAHEAD)"
+                    )
+                self._prefetch_cond.wait(left)
+        ids, _, future, _ = entry
+        self._uvm_stats["next_producer_ms"] += 1e3 * (time.perf_counter() - t0)
+        return future.result(), self._sizes(ids), ids
+
+    def _uvm_entry(self, offset: int) -> Any:
+        """The prefetch entry of the step ``offset`` after the current one: by its
+        step when the producer reports steps, else by position. The caller holds
+        the prefetch lock."""
+        if self._step_base is not None:
+            want = self._lookups + offset + self._step_base
+            for entry in self._prefetched:
+                if entry[3] == want:
+                    return entry
+            if any(e[3] is not None and e[3] > want for e in self._prefetched):
+                raise RuntimeError(
+                    f"[uvm] the producer skipped step {want}, whose plan lookup "
+                    f"{self._lookups} needs: its queue was full (raise the "
+                    "preprocessing pipeline's capacity), or the step's padding "
+                    "bucket had no compiled graph yet, so it is preprocessed inline "
+                    "(compile every bucket's graph before the lookahead starts)"
+                )
+            return None
+        return self._prefetched[offset - 1] if len(self._prefetched) >= offset else None
+
+    def _uvm_before_lookup(
+        self,
+        inputs: _HostInputs,
+        sizes: Dict[str, Tuple[int, int]],
+        host_ids: Dict[str, np.ndarray],
+    ) -> Dict[str, jax.Array]:
+        """Install this step's window plan, after requesting it and those of the
+        next ``ahead - 1`` steps if they were not yet; returns its replies."""
+        step = self._lookups
+        t0 = time.perf_counter()
+        for j in range(step, step + self._uvm_ahead):
+            if j in self._uvm_plans:
+                continue
+            later = (
+                (inputs, sizes, host_ids)
+                if j == step
+                else self._uvm_next_inputs(j - step)
+            )
+            if later is None:
+                break
+            self._uvm_request(j, *later)
+        self._uvm_check_ids(step, host_ids)
+        self._uvm_install(step)
+        self._uvm_stats["install_wait_ms"] += 1e3 * (time.perf_counter() - t0)
+        return self._uvm_replies
+
+    def _uvm_after_lookup(self) -> None:
+        """Request the plan of the step ``ahead`` after this one: after the
+        forward, so that waiting for its inputs does not hold the forward back."""
+        step = self._lookups
+        st = self._uvm_stats
+        t0 = time.perf_counter()
+        following = self._uvm_next_inputs(self._uvm_ahead)
+        t1 = time.perf_counter()
+        if following is not None:
+            self._uvm_request(step + self._uvm_ahead, *following)
+        st["next_wait_ms"] += 1e3 * (t1 - t0)
+        st["request_ms"] += 1e3 * (time.perf_counter() - t1)
+        if step % 100 and step > 3:
+            return
+        n = max(1.0, st["plans"])
+        logger.info(
+            "[uvm] lookup %d: per step (mean over %d): install wait %.1f ms, next inputs wait %.1f ms (producer %.1f), request %.1f ms; io thread: d2h %.1f ms, server %.1f ms (write-back %.1f, plan %.1f, stage %.1f), h2d %.1f ms; rows/host: fills %.0f (%.0f from the previous install), evicts %.0f",
+            step,
+            int(st["plans"]),
+            st["install_wait_ms"] / n,
+            st["next_wait_ms"] / n,
+            st["next_producer_ms"] / n,
+            st["request_ms"] / n,
+            st["d2h_ms"] / n,
+            st["server_ms"] / n,
+            st["server_write_back_ms"] / n,
+            st["server_plan_ms"] / n,
+            st["server_stage_ms"] / n,
+            st["h2d_ms"] / n,
+            st["fills"] / n,
+            st["server_prev_fills"] / n,
+            st["evicts"] / n,
+        )
+        self._uvm_stats = collections.defaultdict(float)
 
     def _load_host_weights(
         self, table: str, weights: np.ndarray, global_sizes: Dict[str, int]
@@ -918,13 +1473,22 @@ class SparseCoreRowwiseTables:
                 out_shardings=fmt,
             )(ev, jnp.asarray(phys, jnp.int32), jnp.asarray(values))
 
-    def _program(self, sizes: Dict[str, Tuple[int, int]]) -> Any:  # noqa: C901
+    def _program(self, sizes: Dict[str, Tuple[int, int]]) -> Any:
+        with self._program_lock:
+            return self._build_program(sizes)
+
+    def _build_program(self, sizes: Dict[str, Tuple[int, int]]) -> Any:  # noqa: C901
         """``sizes``: per feature, (positions, positions padded to JTE's per-device multiple)."""
         key = tuple(sorted(sizes.items()))
         if key in self._programs:
             return self._programs[key]
-        specs = self._feature_specs(
-            {f: padded * self._world for f, (_, padded) in sizes.items()}, {}
+        global_sizes = {f: padded * self._world for f, (_, padded) in sizes.items()}
+        specs = self._feature_specs(global_sizes, {})
+        # The lookup reads window stacks from their HBM windows.
+        lookup_specs = (
+            self._feature_specs(global_sizes, {}, window=True)
+            if self._uvm_stacks
+            else specs
         )
         mesh, axis, world, num_sc = self._mesh, self._axis, self._world, self._num_sc
         jte = self._jte_embedding
@@ -946,18 +1510,47 @@ class SparseCoreRowwiseTables:
 
         fused_unstack = os.environ.get("RECIR_SPARSECORE_FUSED_UNSTACK", "0") == "1"
 
+        def remap_local(
+            ids: Dict[str, jax.Array], replies: Dict[str, jax.Array]
+        ) -> Dict[str, jax.Array]:
+            """Window stacks: each CSR id is a request index plus one
+            (`_request_ids`); the owners' replies say which window slot holds it.
+            Its own program, so that libtpu offloads the gather (see _take_rows)."""
+            out = {}
+            for stack, reply in replies.items():
+                cap = caps[stack]
+                n = world * cap
+                back = jax.lax.all_to_all(
+                    reply.reshape(world, cap), axis, 0, 0
+                ).reshape(-1)
+                e = ids[stack]
+                valid = (e >= 1) & (e <= n)
+                # Other ids (JTE pads with 0) read distinct entries: SparseCore
+                # serializes reads of one entry.
+                spread = jnp.arange(e.shape[0], dtype=jnp.int32) & (
+                    (1 << (n.bit_length() - 1)) - 1
+                )
+                out[stack] = jnp.where(valid, back[jnp.where(valid, e - 1, spread)], e)
+            return out
+
         def fwd_local(csr: Any, ev_w: Any) -> Dict[str, jax.Array]:
             if fused_unstack:
                 stacked = jte.tpu_sparse_dense_matmul(
-                    csr, ev_w, feature_specs=specs, perform_unstacking=False, **kw
+                    csr,
+                    ev_w,
+                    feature_specs=lookup_specs,
+                    perform_unstacking=False,
+                    **kw,
                 )
                 return {
                     f: _summed_activation(
-                        stacked, [specs[s] for s in subs], world, num_sc
+                        stacked, [lookup_specs[s] for s in subs], world, num_sc
                     )
                     for f, subs in sub_of.items()
                 }
-            acts = jte.tpu_sparse_dense_matmul(csr, ev_w, feature_specs=specs, **kw)
+            acts = jte.tpu_sparse_dense_matmul(
+                csr, ev_w, feature_specs=lookup_specs, **kw
+            )
             out: Dict[str, jax.Array] = {}
             for f, subs in sub_of.items():
                 total = acts[subs[0]]
@@ -992,10 +1585,31 @@ class SparseCoreRowwiseTables:
             ),
             out_shardings=NamedSharding(mesh, P(axis, None)),
         )
+        remap = jax.jit(
+            jax.shard_map(
+                remap_local,
+                mesh=mesh,
+                in_specs=(batch, batch),
+                out_specs=batch,
+                check_vma=False,
+            )
+        )
 
         def fwd(
-            csr: Any, ev_w: Any, slots: Dict[str, jax.Array]
+            csr: Any,
+            ev_w: Any,
+            slots: Dict[str, jax.Array],
+            replies: Optional[Dict[str, jax.Array]] = None,
         ) -> Dict[str, jax.Array]:
+            """``replies``: each window stack's install reply."""
+            if replies:
+                m = csr.sparse_dense_matmul_input
+                ids = remap({s: m.lhs_embedding_ids[s] for s in replies}, replies)
+                csr = csr.replace(
+                    sparse_dense_matmul_input=m._replace(
+                        lhs_embedding_ids={**m.lhs_embedding_ids, **ids}
+                    )
+                )
             return expand(lookup_unique(csr, ev_w), slots)
 
         stack_features = {
@@ -1043,6 +1657,7 @@ class SparseCoreRowwiseTables:
             table: jax.Array,
             mom: jax.Array,
             rounding_key: Optional[jax.Array],
+            reply: Optional[jax.Array],
         ) -> Any:
             cap, dim = caps[stack], g.shape[1]
             if sorted_segment_sum_enabled():
@@ -1062,6 +1677,13 @@ class SparseCoreRowwiseTables:
             recv_rows = jax.lax.all_to_all(
                 send_rows.reshape(world, cap), axis, 0, 0
             ).reshape(-1)
+            table_rows = None
+            if reply is not None:
+                # The window row of each received row: its shard's slot `reply`.
+                shard_size, w_sc = layout[stack][0], self._uvm_wsc[stack]
+                table_rows = jnp.where(
+                    recv_rows >= 0, (recv_rows // shard_size) * w_sc + reply, -1
+                )
             return rowwise_adagrad_update(
                 recv_rows,
                 recv.astype(jnp.float32),
@@ -1070,6 +1692,7 @@ class SparseCoreRowwiseTables:
                 lr,
                 self._eps,
                 rounding_key,
+                table_rows=table_rows,
             )
 
         fp16_stacks = {
@@ -1126,6 +1749,7 @@ class SparseCoreRowwiseTables:
             counter: jax.Array,
             ev_w: Any,
             mom: Any,
+            replies: Dict[str, jax.Array],
         ) -> Any:
             new_w, new_m = dict(ev_w), dict(mom)
             device = jax.lax.axis_index(axis).astype(jnp.int32)
@@ -1157,6 +1781,7 @@ class SparseCoreRowwiseTables:
                     ev_w[stack].table,
                     mom[stack],
                     rounding_key,
+                    replies.get(stack),
                 )
                 new_w[stack], new_m[stack] = ev_w[stack]._replace(table=w), m
                 previous = stack
@@ -1176,7 +1801,7 @@ class SparseCoreRowwiseTables:
             jax.shard_map(
                 exchange_local,
                 mesh=mesh,
-                in_specs=(batch, batch, batch, P(), P(), batch, batch),
+                in_specs=(batch, batch, batch, P(), P(), batch, batch, batch),
                 out_specs=batch,
                 check_vma=False,
             ),
@@ -1185,9 +1810,13 @@ class SparseCoreRowwiseTables:
         )
 
         def bwd(
-            grads: Dict[str, jax.Array], dest: Dict[str, jax.Array], *rest: Any
+            grads: Dict[str, jax.Array],
+            dest: Dict[str, jax.Array],
+            *rest: Any,
+            replies: Optional[Dict[str, jax.Array]] = None,
         ) -> Any:
-            return exchange(*sort(grads, dest), *rest)
+            """``replies``: each window stack's install reply."""
+            return exchange(*sort(grads, dest), *rest, replies or {})
 
         self._programs[key] = (specs, fwd, bwd, (stack_features, caps, layout))
         return self._programs[key]
@@ -1213,14 +1842,17 @@ class SparseCoreRowwiseTables:
     ) -> None:
         """Start building ``lookup``'s host inputs for ``host_ids`` on a worker;
         the ``lookup`` of the same arrays then waits for them rather than
-        building them itself. Does nothing for sizes no lookup has seen yet.
-        ``step``: the producer's step for ``host_ids``, if it numbers them; its
-        steps come in order.
+        building them itself. Does nothing for sizes no lookup has seen yet,
+        unless there are window stacks, whose plans need every step's inputs
+        early. ``step``: the producer's step for ``host_ids``, if it numbers them;
+        its steps come in order.
         """
         sizes = self._sizes(host_ids)
         program = self._programs.get(tuple(sorted(sizes.items())))
         if program is None:
-            return
+            if not self._uvm_stacks:
+                return
+            program = self._program(sizes)
         specs, _, _, exchange = program
         with self._prefetch_lock:
             if self._prefetcher is None:
@@ -1252,6 +1884,7 @@ class SparseCoreRowwiseTables:
                 *self._prefetched[-keep:],
                 (host_ids, _edge_ids(host_ids), future, step),
             ]
+            self._prefetch_cond.notify_all()
 
     def end_prefetch(self, step: int) -> None:
         """The producer has no data for ``step`` and later steps: no ``prefetch``
@@ -1259,10 +1892,13 @@ class SparseCoreRowwiseTables:
         with self._prefetch_lock:
             if self._prefetch_end is None or step < self._prefetch_end:
                 self._prefetch_end = step
+            self._prefetch_cond.notify_all()
 
     def _take_prefetched(
         self, host_ids: Dict[str, np.ndarray]
-    ) -> Optional[_HostInputs]:
+    ) -> Tuple[Optional[_HostInputs], Optional[int]]:
+        """``host_ids``' prefetched host inputs and the producer's step for them;
+        None for either if not prefetched or not numbered."""
         with self._prefetch_lock:
             match = next(
                 (
@@ -1273,14 +1909,14 @@ class SparseCoreRowwiseTables:
                 None,
             )
             if match is None:
-                return None
+                return None, None
             _, _, future, step = self._prefetched.pop(match)
             if step is not None:
                 # Entries of this step or earlier ones can no longer match.
                 self._prefetched = [
                     e for e in self._prefetched if e[3] is None or e[3] > step
                 ]
-        return future.result()
+        return future.result(), step
 
     def lookup(self, host_ids: Dict[str, np.ndarray]) -> List[jax.Array]:
         """Forward. ``host_ids``: this host's ids per feature, flat in local-device order.
@@ -1292,10 +1928,12 @@ class SparseCoreRowwiseTables:
             raise RuntimeError("SparseCoreRowwiseTables.initialize() must run first")
         sizes = self._sizes(host_ids)
         specs, fwd, _, exchange = self._program(sizes)
-        inputs = self._take_prefetched(host_ids)
+        inputs, producer_step = self._take_prefetched(host_ids)
         if inputs is None:
             inputs = self._host_inputs(host_ids, sizes, specs, exchange)
         self._lookups += 1
+        if producer_step is not None:
+            self._step_base = producer_step - self._lookups
         if self._lookups <= 3 or self._lookups % 100 == 0:
             stats = inputs.stats
             logger.info(
@@ -1313,7 +1951,12 @@ class SparseCoreRowwiseTables:
             )
         self._step_inputs = (sizes, inputs.exchange)
         self._pending = {}
-        acts = fwd(inputs.csr, self.ev_w, inputs.slots)
+        if not self._uvm_stacks:
+            acts = fwd(inputs.csr, self.ev_w, inputs.slots)
+            return [acts[f] for f in host_ids]
+        replies = self._uvm_before_lookup(inputs, sizes, host_ids)
+        acts = fwd(inputs.csr, self.ev_w, inputs.slots, replies)
+        self._uvm_after_lookup()
         return [acts[f] for f in host_ids]
 
     def _feature_subs(
@@ -1350,6 +1993,18 @@ class SparseCoreRowwiseTables:
             exchange_inputs = self._collector.submit(
                 self._exchange_inputs, list(exchange[0]), layouts
             )
+        if self._uvm_stacks:
+            _request_ids(
+                values,
+                per_device,
+                [f.result() for f in layouts],
+                exchange,
+                subs,
+                self._uvm_stacks,
+                local,
+                world,
+                num_sc,
+            )
         csr, stats = _preprocess(
             self._jte_embedding, indices, values, shapes, specs, local, world, num_sc
         )
@@ -1379,6 +2034,7 @@ class SparseCoreRowwiseTables:
                 self._local_devices,
                 self._world,
                 self._num_sc,
+                list(self._uvm_stacks),
                 self._jte_embedding.__name__,
             ),
             host_ids,
@@ -1402,7 +2058,7 @@ class SparseCoreRowwiseTables:
     def _exchange_inputs(
         self,
         stacks: List[str],
-        layouts: List[Future[Tuple[np.ndarray, np.ndarray, float]]],
+        layouts: List[Future[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]]],
     ) -> _ExchangeInputs:
         """Each stack's per-device exchange layouts (stack-major, as submitted),
         concatenated and put on device."""
@@ -1491,6 +2147,7 @@ class SparseCoreRowwiseTables:
             counter,
             self.ev_w,
             self.momentum,
+            replies=self._uvm_replies if self._uvm_stacks else None,
         )
 
     @property
@@ -1636,12 +2293,22 @@ class SparseCoreRowwiseTables:
         )
         return chunk, -(-block // chunk)
 
+    def _check_saveable(self, table: str, part: str) -> None:
+        if part != "momentum" and any(
+            s.stack in self._uvm_stacks for s in self._subs[table]
+        ):
+            raise NotImplementedError(
+                f"[uvm] {table}'s weights are in host memory (RECIR_UVM=window), "
+                "which checkpoints do not save or load yet"
+            )
+
     def export_table(self, table: str, part: str) -> np.ndarray:
         """This host's id-order blocks of ``table``'s ``part`` ("weights", or
         "momentum" as one column): rows ``[first * block, (first + n) * block)``
         of the table padded to a multiple of the device count, for this host's n
         devices starting at mesh position ``first``. FP16 tables' weights come out
         as FP16; padding rows are zero."""
+        self._check_saveable(table, part)
         t = self._tables[table]
         momentum = part == "momentum"
         dim = 1 if momentum else t.embedding_dim
@@ -1691,6 +2358,7 @@ class SparseCoreRowwiseTables:
     def import_table(self, table: str, part: str, values: np.ndarray) -> None:
         """Inverse of :meth:`export_table`: set ``table``'s ``part`` from this
         host's id-order blocks (any float dtype; FP16 values load exactly)."""
+        self._check_saveable(table, part)
         t = self._tables[table]
         momentum = part == "momentum"
         dim = 1 if momentum else t.embedding_dim
