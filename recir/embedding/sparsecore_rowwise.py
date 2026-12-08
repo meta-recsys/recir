@@ -829,11 +829,13 @@ class SparseCoreRowwiseTables:
         return jax.make_array_from_process_local_data(sharding, local, shape)
 
     def _sizes(self, host_ids: Dict[str, np.ndarray]) -> Dict[str, Tuple[int, int]]:
-        # JTE splits each device's batch evenly over its SparseCores.
+        # JTE splits each device's batch evenly over its SparseCores. With whole
+        # 8-row tiles per SparseCore, XLA merges their activations without shifting
+        # every row.
         sizes = {}
         for f, a in host_ids.items():
             n = a.size // self._local_devices
-            sizes[f] = (n, -(-n // self._num_sc) * self._num_sc)
+            sizes[f] = (n, _round_up(n, 8 * self._num_sc))
         return sizes
 
     def prefetch(self, host_ids: Dict[str, np.ndarray]) -> None:
