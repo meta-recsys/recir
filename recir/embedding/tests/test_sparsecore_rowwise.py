@@ -17,6 +17,7 @@ import unittest.mock
 from types import SimpleNamespace
 from typing import Any, List, NamedTuple, Tuple
 from unittest import mock
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -415,7 +416,8 @@ class PrefetchTest(unittest.TestCase):
         sc._exchange_fill, sc._lookups = 0.0, 0
         sc._prefetcher, sc._prefetched, sc._prefetch_end = None, [], None
         sc._prefetch_lock = threading.Lock()
-        sc._host_process_enabled, sc._host_process = False, None
+        sc._host_process_enabled, sc._host_process_count = False, 1
+        sc._host_processes, sc._prefetches = [], 0
         sc.ev_w = {"t@0": "weights"}
         self.built: List[Tuple[str, Any]] = []
 
@@ -524,6 +526,30 @@ class PrefetchTest(unittest.TestCase):
         self.sc.end_prefetch(11)
 
         self.assertEqual(10, self.sc._prefetch_end)
+
+    def test_consecutive_prefetches_go_to_different_host_processes(self) -> None:
+        self.sc._host_process_enabled, self.sc._host_process_count = True, 2
+        used = {}
+
+        def remote(process: Any, host_ids: Any, *args: Any) -> Any:
+            used[int(host_ids["f"][0])] = process
+            return self.sc._host_inputs(host_ids, *args)
+
+        with (
+            patch.object(self.sc, "_remote_host_inputs", remote),
+            patch(
+                "recir.embedding.sparsecore_rowwise.HostInputProcess",
+                side_effect=object,
+            ),
+        ):
+            for start in (0, 2, 4):
+                self.sc.prefetch({"f": self.ids[start : start + 8]})
+            for _, _, future, _ in self.sc._prefetched:
+                future.result()
+
+        self.assertIs(used[0], used[4])
+        self.assertIsNot(used[0], used[2])
+        self.assertEqual(2, len(self.sc._host_processes))
 
     def test_prefetch_waits_for_a_lookup_to_build_the_program(self) -> None:
         self.sc._programs = {}
