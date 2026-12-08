@@ -19,6 +19,11 @@ draws the same bits as the forward without storing them. A hash of each
 element's position (``RECIR_DROPOUT_PRNG_IMPL=hash``) costs more VPU work than
 the rest of either kernel. The keep probability is ``round(keep_prob * 65536) /
 65536``, as with the hash.
+
+``hstu_postproc_proj_fwd`` and ``_bwd`` also apply the output projection,
+``res + y @ out_weight``: each row tile multiplies its prologue output in VMEM
+by the resident weight, and the backward recomputes it for the weight gradient,
+so the [n, 3 * dim] prologue output never reaches HBM.
 """
 
 from __future__ import annotations
@@ -356,6 +361,322 @@ def hstu_postproc_bwd(
         bias.reshape(1, dim),
     )
     return dx, du, dw.reshape(dim), db.reshape(dim)
+
+
+def _proj_fwd_kernel(
+    row0_ref: Any,
+    key_ref: Any,
+    res_ref: Any,
+    x_ref: Any,
+    u_ref: Any,
+    w_ref: Any,
+    b_ref: Any,
+    wo_ref: Any,
+    out_ref: Any,
+    *,
+    eps: float,
+    threshold: int,
+    scale: float,
+    dropout: bool,
+    paired: bool,
+    chunks: int,
+) -> None:
+    rows, dim = x_ref.shape
+    w = w_ref[...].astype(jnp.float32)
+    b = b_ref[...].astype(jnp.float32)
+    multipliers = (
+        _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired)
+        if dropout
+        else None
+    )
+    sub = rows // chunks
+    for c in range(chunks):
+        part = slice(c * sub, (c + 1) * sub)
+        x = x_ref[part, :].astype(jnp.float32)
+        u = u_ref[part, :].astype(jnp.float32)
+        centered, rstd = _statistics(x, eps)
+        normed = centered * rstd * w + b
+        silu_u = u * _sigmoid(u)
+        pieces = (silu_u, x, silu_u * normed)
+        if multipliers is not None:
+            pieces = tuple(p * m[part, :] for p, m in zip(pieces, multipliers))
+        # Accumulated through the matmuls' accumulator operand rather than
+        # summed after them: the MXU keeps the partial products.
+        product = jnp.zeros((sub, wo_ref.shape[1]), jnp.float32)
+        for i, p in enumerate(pieces):
+            product += jnp.dot(
+                p.astype(x_ref.dtype),
+                wo_ref[i * dim : (i + 1) * dim, :],
+                preferred_element_type=jnp.float32,
+            )
+        out_ref[part, :] = (
+            product.astype(out_ref.dtype).astype(jnp.float32)
+            + res_ref[part, :].astype(jnp.float32)
+        ).astype(out_ref.dtype)
+
+
+def _proj_bwd_kernel(
+    row0_ref: Any,
+    key_ref: Any,
+    g_ref: Any,
+    x_ref: Any,
+    u_ref: Any,
+    w_ref: Any,
+    b_ref: Any,
+    wo_ref: Any,
+    dx_ref: Any,
+    du_ref: Any,
+    dw_ref: Any,
+    db_ref: Any,
+    dwo_ref: Any,
+    dw_acc: Any,
+    db_acc: Any,
+    dwo_acc: Any,
+    *,
+    eps: float,
+    threshold: int,
+    scale: float,
+    dropout: bool,
+    paired: bool,
+    total_rows: int,
+    chunks: int,
+) -> None:
+    rows, dim = x_ref.shape
+    step = pl.program_id(0)
+
+    @pl.when(step == 0)
+    def _init() -> None:
+        dw_acc[...] = jnp.zeros_like(dw_acc)
+        db_acc[...] = jnp.zeros_like(db_acc)
+        dwo_acc[...] = jnp.zeros_like(dwo_acc)
+
+    w = w_ref[...].astype(jnp.float32)
+    b = b_ref[...].astype(jnp.float32)
+    multipliers = (
+        _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired)
+        if dropout
+        else None
+    )
+    sub = rows // chunks
+    for c in range(chunks):
+        part = slice(c * sub, (c + 1) * sub)
+        valid = (
+            jax.lax.broadcasted_iota(jnp.int32, (sub, 1), 0) + step * rows + c * sub
+        ) < total_rows
+        g = jnp.where(valid, g_ref[part, :], jnp.zeros((), g_ref.dtype))
+        x = x_ref[part, :].astype(jnp.float32)
+        u = u_ref[part, :].astype(jnp.float32)
+        centered, rstd = _statistics(x, eps)
+        xhat = centered * rstd
+        normed = xhat * w + b
+        sig = _sigmoid(u)
+        silu_u = u * sig
+        masks = (
+            [jnp.ones((), jnp.float32)] * 3
+            if multipliers is None
+            else [m[part, :] for m in multipliers]
+        )
+        g_t = g.T
+        for i, p in enumerate((silu_u, x, silu_u * normed)):
+            # The prologue output as the forward multiplied it, rows past the
+            # end zeroed so that they add nothing to the weight gradient.
+            y = jnp.where(valid, p * masks[i], 0.0).astype(x_ref.dtype)
+            dwo_acc[:, i * dim : (i + 1) * dim] += jnp.dot(
+                g_t, y, preferred_element_type=jnp.float32
+            )
+        g_silu, g_x, g_prod = (
+            jax.lax.dot_general(
+                g,
+                wo_ref[i * dim : (i + 1) * dim, :],
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            .astype(g_ref.dtype)
+            .astype(jnp.float32)
+            * masks[i]
+            for i in range(3)
+        )
+        total = g_silu + g_prod * normed
+        du = (total * sig) * (u * (1 - sig) + 1)
+        g_normed = g_prod * silu_u
+        a = g_normed * w
+        sum_a = jnp.sum(a, axis=-1, keepdims=True)
+        sum_ax = jnp.sum(a * xhat, axis=-1, keepdims=True)
+        dx = g_x + (rstd * (1.0 / dim)) * ((a * dim - sum_a) - xhat * sum_ax)
+        dx_ref[part, :] = dx.astype(dx_ref.dtype)
+        du_ref[part, :] = du.astype(du_ref.dtype)
+        dw_acc[...] += jnp.sum(
+            jnp.where(valid, g_normed * xhat, 0.0), axis=0, keepdims=True
+        )
+        db_acc[...] += jnp.sum(jnp.where(valid, g_normed, 0.0), axis=0, keepdims=True)
+
+    @pl.when(step == pl.num_programs(0) - 1)
+    def _finish() -> None:
+        dw_ref[...] = dw_acc[...]
+        db_ref[...] = db_acc[...]
+        dwo_ref[...] = dwo_acc[...]
+
+
+def _check_proj(x: Any, u: Any, out_weight: Any, rows: int, chunks: int) -> None:
+    _check(x, u)
+    dim = x.shape[1]
+    if (
+        out_weight.ndim != 2
+        or out_weight.shape[0] != 3 * dim
+        or out_weight.shape[1] % _LANES
+        or rows % (8 * chunks)
+    ):
+        raise ValueError(
+            f"unsupported projection out_weight={out_weight.shape} for dim {dim}, "
+            f"rows={rows}, chunks={chunks}"
+        )
+
+
+@_in_32bit_index_mode
+def hstu_postproc_proj_fwd(
+    res: Any,
+    x: Any,
+    u: Any,
+    weight: Any,
+    bias: Any,
+    out_weight: Any,
+    key: Any,
+    *,
+    eps: float,
+    keep_prob: float,
+    row0: Any = 0,
+    rows: int = _ROWS,
+    chunks: int = 2,
+    interpret: bool = False,
+) -> Any:
+    """``res + hstu_postproc_fwd(x, u, ...) @ out_weight``, [n, out_dim], with the
+    same dropout masks as ``hstu_postproc_fwd`` for the same ``key``, ``row0`` and
+    ``rows``."""
+    _check_proj(x, u, out_weight, rows, chunks)
+    n, dim = x.shape
+    out_dim = out_weight.shape[1]
+    kernel = functools.partial(
+        _proj_fwd_kernel,
+        eps=eps,
+        threshold=keep_threshold(keep_prob),
+        scale=keep_scale(keep_prob),
+        dropout=keep_prob < 1.0,
+        paired=_paired_masks(),
+        chunks=chunks,
+    )
+    return pl.pallas_call(
+        kernel,
+        name="hstu_postproc_proj_fwd",
+        out_shape=jax.ShapeDtypeStruct((n, out_dim), res.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(pl.cdiv(n, rows),),
+            in_specs=[
+                _row_spec(rows, out_dim),
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+                pl.BlockSpec((3 * dim, out_dim), lambda i, *_: (0, 0)),
+            ],
+            out_specs=_row_spec(rows, out_dim),
+        ),
+        compiler_params=_params(pltpu.PARALLEL),
+        interpret=_interpret_mode(interpret),
+    )(
+        *_scalars(row0, key),
+        res,
+        x,
+        u,
+        weight.reshape(1, dim),
+        bias.reshape(1, dim),
+        out_weight.astype(x.dtype),
+    )
+
+
+@_in_32bit_index_mode
+def hstu_postproc_proj_bwd(
+    grad: Any,
+    x: Any,
+    u: Any,
+    weight: Any,
+    bias: Any,
+    out_weight: Any,
+    key: Any,
+    *,
+    eps: float,
+    keep_prob: float,
+    row0: Any = 0,
+    rows: int = _ROWS,
+    chunks: int = 2,
+    interpret: bool = False,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """``(dx, du, dweight, dbias, dout_weight)`` for the gradient of
+    ``hstu_postproc_proj_fwd``'s output; the last three are f32 sums over the rows
+    of this call. ``key``, ``row0`` and ``rows`` must be the forward's."""
+    _check_proj(x, u, out_weight, rows, chunks)
+    n, dim = x.shape
+    out_dim = out_weight.shape[1]
+    kernel = functools.partial(
+        _proj_bwd_kernel,
+        eps=eps,
+        threshold=keep_threshold(keep_prob),
+        scale=keep_scale(keep_prob),
+        dropout=keep_prob < 1.0,
+        paired=_paired_masks(),
+        total_rows=n,
+        chunks=chunks,
+    )
+    weight_spec = pl.BlockSpec((3 * dim, out_dim), lambda i, *_: (0, 0))
+    # The weight gradient is accumulated transposed: one transpose of each
+    # gradient chunk instead of one of each of its three prologue pieces.
+    weight_grad_spec = pl.BlockSpec((out_dim, 3 * dim), lambda i, *_: (0, 0))
+    dx, du, dw, db, dwo_t = pl.pallas_call(
+        kernel,
+        name="hstu_postproc_proj_bwd",
+        out_shape=(
+            jax.ShapeDtypeStruct((n, dim), x.dtype),
+            jax.ShapeDtypeStruct((n, dim), u.dtype),
+            jax.ShapeDtypeStruct((1, dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, dim), jnp.float32),
+            jax.ShapeDtypeStruct((out_dim, 3 * dim), jnp.float32),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(pl.cdiv(n, rows),),
+            in_specs=[
+                _row_spec(rows, out_dim),
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+                weight_spec,
+            ],
+            out_specs=[
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+                weight_grad_spec,
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((1, dim), jnp.float32),
+                pltpu.VMEM((1, dim), jnp.float32),
+                pltpu.VMEM((out_dim, 3 * dim), jnp.float32),
+            ],
+        ),
+        compiler_params=_params(pltpu.ARBITRARY),
+        interpret=_interpret_mode(interpret),
+    )(
+        *_scalars(row0, key),
+        grad,
+        x,
+        u,
+        weight.reshape(1, dim),
+        bias.reshape(1, dim),
+        out_weight.astype(x.dtype),
+    )
+    return dx, du, dw.reshape(dim), db.reshape(dim), dwo_t.T
 
 
 def hstu_postproc_reference(
