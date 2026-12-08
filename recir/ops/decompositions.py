@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any, Dict, List, Optional, Set
 
 import torch
+from torch._decomp import get_decompositions
 from torch._decomp.decompositions import native_layer_norm_backward
 
 aten: torch._ops._OpNamespace = torch.ops.aten
@@ -157,6 +158,9 @@ SPMD_DECOMP_TABLE: Dict[Any, Any] = {
     ),
     aten._fused_adam_.default: _fused_adam_decomp,
     aten.native_layer_norm_backward.default: native_layer_norm_backward,
+    # The C++ kernel reads concrete sizes, which pins a symbolic batch
+    # dimension to its trace-time value.
+    **get_decompositions([aten.constant_pad_nd.default]),
 }
 
 
