@@ -454,6 +454,8 @@ def install_graph_break_dispatch(  # noqa: C901
                 bwd_call.meta = dict(marker.meta)
                 bwd_call.meta["xla_graph_break"] = True
                 bwd_call.meta["device_resident"] = device_resident
+                # Nothing in the graph reads its result before its users do.
+                bwd_call.meta["late_graph_break"] = True
             marker.replace_all_uses_with(bwd_call)
             gm.graph.erase_node(marker)
 

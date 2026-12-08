@@ -7,13 +7,18 @@
 # pyre-ignore-all-errors
 
 import copy
+import operator
 import unittest
 
 import torch
 import torch.nn as nn
 from functorch import make_fx
 from recir.backends.types import BackendType
-from recir.lowering.xla_lower import _XLAModule, partial_lower_xla
+from recir.lowering.xla_lower import (
+    _defer_late_graph_breaks,
+    _XLAModule,
+    partial_lower_xla,
+)
 
 
 class SimpleModel(nn.Module):
@@ -560,3 +565,177 @@ class TestPartialLowerXLA(unittest.TestCase):
                 1,
                 f"relu missing from {sub_gm_name}",
             )
+
+
+def _backward_dispatch(grad: torch.Tensor) -> torch.Tensor:
+    return grad
+
+
+class DeferLateGraphBreaksTest(unittest.TestCase):
+    def _order(self, writes_grad: bool, uses_result: bool) -> list:
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        grad = graph.call_function(torch.ops.aten.relu.default, (x,))
+        dispatch = graph.call_function(_backward_dispatch, (grad,))
+        dispatch.meta["xla_graph_break"] = True
+        dispatch.meta["late_graph_break"] = True
+        if writes_grad:
+            graph.call_function(torch.ops.aten.add_.Tensor, (grad, 1.0))
+        outputs = [graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0))]
+        if uses_result:
+            outputs.append(graph.call_function(torch.ops.aten.neg.default, (dispatch,)))
+        graph.output(tuple(outputs))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        _defer_late_graph_breaks(gm)
+        gm.graph.lint()
+        return [node.target for node in gm.graph.nodes if node.op == "call_function"]
+
+    def test_moves_before_the_output(self) -> None:
+        self.assertEqual(
+            self._order(writes_grad=False, uses_result=False),
+            [
+                torch.ops.aten.relu.default,
+                torch.ops.aten.mul.Tensor,
+                _backward_dispatch,
+            ],
+        )
+
+    def test_moves_before_its_first_user(self) -> None:
+        self.assertEqual(
+            self._order(writes_grad=False, uses_result=True),
+            [
+                torch.ops.aten.relu.default,
+                torch.ops.aten.mul.Tensor,
+                _backward_dispatch,
+                torch.ops.aten.neg.default,
+            ],
+        )
+
+    def test_stays_before_a_write_to_its_input(self) -> None:
+        self.assertEqual(
+            self._order(writes_grad=True, uses_result=False),
+            [
+                torch.ops.aten.relu.default,
+                _backward_dispatch,
+                torch.ops.aten.add_.Tensor,
+                torch.ops.aten.mul.Tensor,
+            ],
+        )
+
+    def _optimizer_graph(self) -> torch.fx.GraphModule:
+        """A graph shaped like the real step: the dispatch takes a view of the
+        sparse embedding gradient, the dense gradients are all-reduced in
+        place, and the optimizer writes parameters and state in place."""
+        graph = torch.fx.Graph()
+        sparse_act = graph.placeholder("sparse_act")
+        dense_grad = graph.placeholder("dense_grad")
+        param = graph.placeholder("param")
+        exp_avg = graph.placeholder("exp_avg")
+
+        sparse_grad = graph.call_function(torch.ops.aten.relu.default, (sparse_act,))
+        view = graph.call_function(torch.ops.aten.view.default, (sparse_grad, [-1]))
+        dispatch = graph.call_function(_backward_dispatch, (view,))
+        dispatch.meta["xla_graph_break"] = True
+        dispatch.meta["late_graph_break"] = True
+
+        graph.call_function(torch.ops.aten.div_.Tensor, (dense_grad, 64.0))
+        graph.call_function(torch.ops.aten.mul_.Tensor, (exp_avg, 0.9))
+        graph.call_function(
+            torch.ops.aten.addcmul_.default, (exp_avg, dense_grad, dense_grad)
+        )
+        graph.call_function(
+            torch.ops.aten.addcdiv_.default, (param, dense_grad, exp_avg)
+        )
+        graph.output((param, exp_avg))
+        return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    def test_the_alias_closure_does_not_hold_back_an_optimizer_step(self) -> None:
+        """The closure must only catch writes that reach the dispatch's own
+        buffer. Nothing in the dense optimizer aliases a sparse embedding
+        gradient, so the dispatch still reaches the end of the step -- which is
+        the whole point of the flag."""
+        gm = self._optimizer_graph()
+        _defer_late_graph_breaks(gm)
+        gm.graph.lint()
+
+        order = [node.target for node in gm.graph.nodes if node.op == "call_function"]
+        self.assertEqual(order[-1], _backward_dispatch)
+        self.assertEqual(order.index(torch.ops.aten.addcdiv_.default), len(order) - 2)
+
+    def test_stays_before_a_write_through_a_split_element(self) -> None:
+        """``split`` returns views of its input, taken out with ``getitem``.
+        A write to one of them reaches the buffer the dispatch reads, so the
+        dispatch must not move past it."""
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        base = graph.call_function(torch.ops.aten.relu.default, (x,))
+        dispatch = graph.call_function(_backward_dispatch, (base,))
+        dispatch.meta["xla_graph_break"] = True
+        dispatch.meta["late_graph_break"] = True
+        pieces = graph.call_function(torch.ops.aten.split.Tensor, (base, 2))
+        first = graph.call_function(operator.getitem, (pieces, 0))
+        write = graph.call_function(torch.ops.aten.add_.Tensor, (first, 1.0))
+        graph.output((graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0)),))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        _defer_late_graph_breaks(gm)
+        gm.graph.lint()
+
+        order = {node: i for i, node in enumerate(gm.graph.nodes)}
+        self.assertLess(order[dispatch], order[write])
+
+    def test_an_earlier_dispatch_follows_a_later_one_to_the_end(self) -> None:
+        """Two dispatches with no users: the later one reaches the output, and
+        the earlier one follows it there instead of staying put because the
+        later one stood in its way. Their order is kept."""
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        first = graph.call_function(_backward_dispatch, (x,))
+        second = graph.call_function(_backward_dispatch, (x,))
+        for dispatch in (first, second):
+            dispatch.meta["xla_graph_break"] = True
+            dispatch.meta["late_graph_break"] = True
+        graph.output((graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0)),))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        _defer_late_graph_breaks(gm)
+        gm.graph.lint()
+
+        nodes = [n for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertEqual(nodes, [nodes[0], first, second])
+        self.assertIs(nodes[0].target, torch.ops.aten.mul.Tensor)
+
+    def test_stays_before_a_write_reached_through_a_view(self) -> None:
+        """The dispatch reads a view; the write is to the view's base.
+
+        A view and its base are one buffer, so this is the same hazard as
+        `test_stays_before_a_write_to_its_input` -- but the write's inputs
+        name the base and the dispatch's name the view, so a guard comparing
+        the two node sets directly sees no overlap and moves the dispatch past
+        the mutation.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        base = graph.call_function(torch.ops.aten.relu.default, (x,))
+        view = graph.call_function(torch.ops.aten.view.default, (base, [-1]))
+        dispatch = graph.call_function(_backward_dispatch, (view,))
+        dispatch.meta["xla_graph_break"] = True
+        dispatch.meta["late_graph_break"] = True
+        graph.call_function(torch.ops.aten.add_.Tensor, (base, 1.0))
+        graph.output((graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0)),))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        _defer_late_graph_breaks(gm)
+        gm.graph.lint()
+
+        order = {node: i for i, node in enumerate(gm.graph.nodes)}
+        moved_past = (
+            order[dispatch]
+            > order[
+                next(
+                    n for n in gm.graph.nodes if n.target is torch.ops.aten.add_.Tensor
+                )
+            ]
+        )
+        self.assertFalse(
+            moved_past,
+            "the dispatch was moved past an in-place write to the base of the "
+            "view it reads, so it now reads post-mutation values",
+        )
