@@ -40,6 +40,9 @@ _GROUP_BYTES = 4 << 20
 _MAX_SEGMENTS = 4096
 # Above this it outgrows the gather (2002 rows: 1.21 vs 1.22 ms per 325k rows).
 _MAX_GATHER_SEGMENTS = 512
+# Rows narrower than a lane tile (written transposed): the TensorCore gather pads
+# each to 128 lanes, and the one-hot work is per segment, not per value.
+_MAX_NARROW_GATHER_SEGMENTS = 1024
 # A window of segments for each run of rows: 520 segments starting at the run's
 # smallest id rounded down to 8 span 512 consecutive ids.
 _WINDOW_ROWS = 512
@@ -55,13 +58,15 @@ def onehot_segment_sum_enabled(num_segments: int) -> bool:
     return value == "1" and 0 < num_segments <= _MAX_SEGMENTS
 
 
-def onehot_gather_enabled(num_segments: int) -> bool:
-    """``RECIR_ONEHOT_GATHER=1``: embedding lookups into tables up to 512 rows
-    use ``onehot_gather``."""
+def onehot_gather_enabled(num_segments: int, width: int | None = None) -> bool:
+    """``RECIR_ONEHOT_GATHER=1``: embedding lookups into tables up to 512 rows,
+    or 1024 rows narrower than 128 values (``width``), use ``onehot_gather``."""
     value = os.environ.get("RECIR_ONEHOT_GATHER", "0")
     if value not in ("0", "1"):
         raise ValueError(f"Invalid RECIR_ONEHOT_GATHER: {value!r}")
-    return value == "1" and 0 < num_segments <= _MAX_GATHER_SEGMENTS
+    narrow = width is not None and width < 128
+    limit = _MAX_NARROW_GATHER_SEGMENTS if narrow else _MAX_GATHER_SEGMENTS
+    return value == "1" and 0 < num_segments <= limit
 
 
 def _truncate_to_bf16(x: Any) -> Any:
@@ -348,7 +353,8 @@ def _onehot_gather_rows(table: Any, ids: Any) -> Any:
 
 
 def onehot_gather(table: Any, ids: Any) -> Any:
-    """``table[ids]`` for a [segments, D] table of at most 512 rows and 1-D ids.
+    """``table[ids]`` for a [segments, D] table of at most 512 rows (1024 when D <
+    128) and 1-D ids.
 
     Each output row equals its table row bit for bit (a -0.0 entry reads as
     +0.0). Negative ids count from the end; ids outside ``[-segments,
