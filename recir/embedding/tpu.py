@@ -86,7 +86,10 @@ from recir.embedding.backend import (
     TablePlan,
     TableSharding,
 )
-from recir.embedding.sparsecore_rowwise import SparseCoreRowwiseTables, SparseCoreTable
+from recir.embedding.sparsecore_rowwise import (  # @dep=//recir/embedding:sparsecore_host_child
+    SparseCoreRowwiseTables,
+    SparseCoreTable,
+)
 from recir.ops.eager_dispatch import (
     dispatch_output_sources,
     install_graph_break_dispatch,
