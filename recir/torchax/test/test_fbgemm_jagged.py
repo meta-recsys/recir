@@ -18,6 +18,7 @@ Also tests the new recir::dense_to_jagged and recir::jagged_to_padded_dense
 custom ops with non-uniform offsets (Phase A shard-local implementation).
 """
 
+import contextlib
 import os
 
 # Force multiple CPU devices so the multi-device shard_map branch of the
@@ -28,6 +29,7 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 import random
 import unittest
 from typing import Any
+from unittest import mock
 
 # fbgemm_fallback registers the torch.ops.fbgemm op schemas (fbgemm_gpu is not
 # loaded in this CPU test env).
@@ -622,6 +624,55 @@ class RecirConcatJaggedEdgeCaseTest(unittest.TestCase):
             self.assertEqual(
                 eqn.params["mode"], jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS
             )
+
+    def test_empty_operand_with_lengths_reads_as_zeros(self) -> None:
+        """A split's backward passes an output without a gradient as an empty
+        operand whose lengths are still the split's: its rows are zeros. A few
+        present rows are scattered into zeros, many gathered and masked."""
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_ops import _jax_concat_2d_jagged
+
+        absent = [5, 7, 9]
+        for impl in ("gather", "sparsecore_gather", "segment_dma", "output_tile_dma"):
+            for present in ([1, 0, 2], [3, 4, 2]):
+                for empty_left in (True, False):
+                    values = np.arange(sum(present) * 4, dtype=np.float32) + 1.0
+                    values = values.reshape(-1, 4)
+                    starts = _offsets(present)
+                    parts = []
+                    for i, length in enumerate(absent):
+                        own = values[starts[i] : starts[i + 1]]
+                        zeros = np.zeros((length, 4), np.float32)
+                        parts += [zeros, own] if empty_left else [own, zeros]
+                    oracle = np.concatenate(parts, axis=0)
+                    la, lb = (absent, present) if empty_left else (present, absent)
+                    empty = np.zeros((0, 4), np.float32)
+
+                    import jax.experimental.pallas.tpu as pltpu
+
+                    dma = impl in ("segment_dma", "output_tile_dma")
+                    ctx = (
+                        pltpu.force_tpu_interpret_mode()
+                        if dma
+                        else contextlib.nullcontext()
+                    )
+                    with (
+                        mock.patch.dict(
+                            os.environ, {"RECIR_JAGGED_CONCAT_SPLIT_IMPL": impl}
+                        ),
+                        ctx,
+                    ):
+                        out = _jax_concat_2d_jagged(
+                            jnp.asarray(empty if empty_left else values),
+                            jnp.asarray(_offsets(la), jnp.int32),
+                            jnp.asarray(values if empty_left else empty),
+                            jnp.asarray(_offsets(lb), jnp.int32),
+                            oracle.shape[0],
+                        )
+
+                    with self.subTest(impl=impl, present=present, left=empty_left):
+                        np.testing.assert_array_equal(np.asarray(out), oracle)
 
 
 class RecirJaggedGradientTest(unittest.TestCase):
