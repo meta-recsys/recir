@@ -325,9 +325,14 @@ def _scatter_add_cumsum(positions: Any, updates: Any, n: int) -> Any:
 
 def _segment_dma_enabled(values: Any) -> bool:
     implementation = os.environ.get("RECIR_JAGGED_CONCAT_SPLIT_IMPL", "gather")
-    if implementation not in ("gather", "segment_dma", "output_tile_dma"):
+    if implementation not in (
+        "gather",
+        "sparsecore_gather",
+        "segment_dma",
+        "output_tile_dma",
+    ):
         raise ValueError(f"Invalid RECIR_JAGGED_CONCAT_SPLIT_IMPL: {implementation!r}")
-    return implementation != "gather" and values.dtype in (
+    return implementation not in ("gather", "sparsecore_gather") and values.dtype in (
         jnp.bfloat16,
         jnp.float32,
         jnp.int32,
@@ -335,6 +340,33 @@ def _segment_dma_enabled(values: Any) -> bool:
         jnp.int64,
         jnp.uint64,
     )
+
+
+def _sparsecore_gather() -> bool:
+    return os.environ.get("RECIR_JAGGED_CONCAT_SPLIT_IMPL") == "sparsecore_gather"
+
+
+def _gather_rows(table: Any, index: Any, valid: Any) -> Any:
+    """``table[index]`` for a 1-D index, unspecified where ``valid`` is False.
+
+    With RECIR_JAGGED_CONCAT_SPLIT_IMPL=sparsecore_gather the gather is shaped for
+    SparseCore: libtpu offloads it only with an index count that is a multiple of 8
+    (and pads it to a multiple of 512 itself), and SparseCore serializes reads of
+    one row, so the invalid and padded entries read distinct rows instead of all
+    reading the clipped last one (5 ms for 3k such entries at RankFM's sizes).
+    """
+    if not _sparsecore_gather():
+        return table[index]
+    n, rows = index.shape[0], table.shape[0]
+    spare = jnp.arange(n + (-n % 512), dtype=index.dtype)
+    if spare.shape[0] > 3 * rows:
+        spare = spare % rows
+    else:
+        # Wrapped by subtraction: TPUs emulate integer division.
+        for _ in range(-(-spare.shape[0] // rows) - 1):
+            spare = jnp.where(spare < rows, spare, spare - rows)
+    index = jnp.concatenate([jnp.where(valid, index, spare[:n]), spare[n:]])
+    return table[index][:n]
 
 
 def _jax_concat_2d_jagged(
@@ -438,24 +470,39 @@ def _jax_concat_2d_jagged_gather(
 
     # A shard may legitimately receive 0 rows, which contribute no index space.
     n_left = values_left.shape[0]
+    gap = 0
     if n_left == 0:
         combined = values_right
     elif values_right.shape[0] == 0:
         combined = values_left
+    elif _sparsecore_gather():
+        # The right rows start on a whole tile: XLA concatenates at an unaligned
+        # row by shifting every row of the second operand (2.5x slower).
+        gap = -n_left % 32
+        trailing = values_left.ndim - 1
+        dtype = jnp.result_type(values_left, values_right)
+        combined = jax.lax.dynamic_update_slice(
+            jnp.pad(
+                values_left.astype(dtype),
+                ((0, gap + values_right.shape[0]),) + ((0, 0),) * trailing,
+            ),
+            values_right.astype(dtype),
+            (n_left + gap,) + (0,) * trailing,
+        )
     else:
         combined = jnp.concatenate([values_left, values_right], axis=0)
 
+    valid = positions < combined_offsets[batch_size]
     if combined.shape[0] == 0:
         out = jnp.zeros((out_total,) + values_left.shape[1:], dtype=values_left.dtype)
     else:
         source: Any = jnp.where(
             is_left,
             pos_left_off + intra_offset,
-            n_left + pos_right_off + (intra_offset - pos_left_len),
+            n_left + gap + pos_right_off + (intra_offset - pos_left_len),
         )
-        out = combined[jnp.clip(source, 0, combined.shape[0] - 1)]
+        out = _gather_rows(combined, jnp.clip(source, 0, combined.shape[0] - 1), valid)
 
-    valid = positions < combined_offsets[batch_size]
     # pyrefly: ignore [missing-attribute, no-matching-overload]
     return jnp.where(_bcast_mask(valid, out.ndim), out, 0)
 
@@ -486,20 +533,24 @@ def _jax_split_2d_jagged_gather(
     pos_right_off = _segment_broadcast(
         offsets_right[:batch_size], offsets_left[:batch_size], seq_len_a
     )
-    left = values[jnp.clip(positions_left + pos_right_off, 0, values.shape[0] - 1)]
-    left = jnp.where(
-        _bcast_mask(positions_left < offsets_left[batch_size], left.ndim), left, 0
+    valid_left = positions_left < offsets_left[batch_size]
+    left = _gather_rows(
+        values,
+        jnp.clip(positions_left + pos_right_off, 0, values.shape[0] - 1),
+        valid_left,
     )
+    left = jnp.where(_bcast_mask(valid_left, left.ndim), left, 0)
     positions_right = jnp.arange(seq_len_b)
     pos_next_left_off = _segment_broadcast(
         offsets_left[1 : batch_size + 1], offsets_right[:batch_size], seq_len_b
     )
-    right = values[
-        jnp.clip(positions_right + pos_next_left_off, 0, values.shape[0] - 1)
-    ]
-    right = jnp.where(
-        _bcast_mask(positions_right < offsets_right[batch_size], right.ndim), right, 0
+    valid_right = positions_right < offsets_right[batch_size]
+    right = _gather_rows(
+        values,
+        jnp.clip(positions_right + pos_next_left_off, 0, values.shape[0] - 1),
+        valid_right,
     )
+    right = jnp.where(_bcast_mask(valid_right, right.ndim), right, 0)
     return left, right
 
 
