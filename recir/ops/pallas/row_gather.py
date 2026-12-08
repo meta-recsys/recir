@@ -47,6 +47,33 @@ def gather_rows_sum(tables: Sequence[Any], ids: Sequence[Any]) -> Any:
     )
 
 
+def masked_add_rows(
+    values: Any, valid: Any, tables: Sequence[Any], ids: Sequence[Any]
+) -> Any:
+    """``where(valid, values + rows.astype(values.dtype), 0)`` for ``rows =
+    gather_rows_sum(tables, ids)``, with -0.0 written as +0.0, bit for bit. The
+    add is in f32 of the rounded rows and rounded again, as XLA computes it from
+    the kernel's f32 rows. ``values`` is [N, D] and ``valid`` [N].
+    """
+    tables, ids = tuple(tables), tuple(ids)
+    if not _fits(tables, ids) or values.shape != (ids[0].shape[0], tables[0].shape[1]):
+        return _xla_masked_add(values, valid, _xla_rows_sum(tables, ids))
+    k = len(tables)
+    return jax.lax.platform_dependent(
+        values,
+        valid,
+        *tables,
+        *ids,
+        tpu=lambda v, m, *a: _tpu_rows_sum(a[:k], a[k:], values=v, valid=m),
+        default=lambda v, m, *a: _xla_masked_add(v, m, _xla_rows_sum(a[:k], a[k:])),
+    )
+
+
+def _xla_masked_add(values: Any, valid: Any, rows: Any) -> Any:
+    out = jnp.where(valid[:, None], values + rows.astype(values.dtype), 0)
+    return jnp.where(out == 0, jnp.zeros_like(out), out)
+
+
 def _fits(tables: tuple[Any, ...], ids: tuple[Any, ...]) -> bool:
     d = tables[0].shape[1]
     table_bytes = sum(
@@ -80,9 +107,13 @@ def _tiled(table: Any) -> Any:
     return table.reshape(s8 // 8, 8, c, 128).transpose(0, 2, 1, 3).reshape(-1, 128)
 
 
-def _gather_kernel(*refs: Any, k: int, c: int, d: int, block_rows: int) -> None:
+def _gather_kernel(
+    *refs: Any, k: int, c: int, d: int, block_rows: int, masked: bool
+) -> None:
     addr_refs, table_refs = refs[:k], refs[k : 2 * k]
-    out_ref, rows_ref = refs[2 * k], refs[2 * k + 1]
+    values_ref: Any = None
+    valid: Any = None
+    out_ref, rows_ref = refs[-2:]
 
     def body(i: Any, carry: Any) -> Any:
         for u in range(_UNROLL):
@@ -95,14 +126,31 @@ def _gather_kernel(*refs: Any, k: int, c: int, d: int, block_rows: int) -> None:
         return carry
 
     jax.lax.fori_loop(0, block_rows // _UNROLL, body, 0)
+    if masked:
+        values_ref, valid_ref = refs[2 * k : 2 * k + 2]
+        # The mask comes lane-dense; a row's flag is needed along its lanes.
+        flags = jnp.broadcast_to(valid_ref[...], (8, block_rows))
+        valid = jnp.transpose(flags)[:, :1] != 0
     # Lane tile j of every row: 8-row slabs, the scratch's tile j of each group.
     for j in range(c):
-        width = min(128, d - j * 128)
+        lanes = slice(j * 128, j * 128 + min(128, d - j * 128))
         part = rows_ref[:, 8 * j : 8 * j + 8, :].reshape(block_rows, 128)
-        out_ref[:, j * 128 : j * 128 + width] = part[:, :width]
+        part = part[:, : lanes.stop - lanes.start]
+        if masked:
+            values = values_ref[:, lanes]
+            embedding = part.astype(values.dtype).astype(jnp.float32)
+            part = (values.astype(jnp.float32) + embedding).astype(values.dtype)
+            part = jnp.where(valid, part, 0)
+            part = jnp.where(part == 0, jnp.zeros_like(part), part)
+        out_ref[:, lanes] = part
 
 
-def _tpu_rows_sum(tables: tuple[Any, ...], ids: tuple[Any, ...]) -> Any:
+def _tpu_rows_sum(
+    tables: tuple[Any, ...],
+    ids: tuple[Any, ...],
+    values: Any = None,
+    valid: Any = None,
+) -> Any:
     k = len(tables)
     n, d = ids[0].shape[0], tables[0].shape[1]
     c = pl.cdiv(d, 128)
@@ -117,23 +165,36 @@ def _tpu_rows_sum(tables: tuple[Any, ...], ids: tuple[Any, ...]) -> Any:
         addrs.append((index >> 3) * (8 * c) + (index & 7))
     tiled = [_tiled(t) for t in tables]
     table_bytes = sum(t.size * 4 for t in tiled)
-    # The gathered rows and the double-buffered output block.
-    block_bytes = 3 * block_rows * c * 128 * 4
+    # The gathered rows, the double-buffered output block and, when masked, the
+    # double-buffered values.
+    block_bytes = 5 * block_rows * c * 128 * 4
+    masked = values is not None
+    block = pl.BlockSpec((block_rows, d), lambda i: (i, 0))
+    extra_specs, extra = [], []
+    if masked:
+        extra_specs = [block, pl.BlockSpec((1, block_rows), lambda i: (0, i))]
+        flags = jnp.pad(valid.astype(jnp.int32), (0, rows - n)).reshape(1, rows)
+        extra = [values, flags]
     with jax.enable_x64(False):
         return pl.pallas_call(
-            functools.partial(_gather_kernel, k=k, c=c, d=d, block_rows=block_rows),
+            functools.partial(
+                _gather_kernel, k=k, c=c, d=d, block_rows=block_rows, masked=masked
+            ),
             name="gather_rows_sum",
-            out_shape=jax.ShapeDtypeStruct((n, d), jnp.float32),
+            out_shape=jax.ShapeDtypeStruct(
+                (n, d), values.dtype if masked else jnp.float32
+            ),
             grid=(rows // block_rows,),
             in_specs=[
                 pl.BlockSpec((block_rows,), lambda i: (i,), memory_space=pltpu.SMEM)
             ]
             * k
-            + [pl.BlockSpec(memory_space=pltpu.VMEM)] * k,
-            out_specs=pl.BlockSpec((block_rows, d), lambda i: (i, 0)),
+            + [pl.BlockSpec(memory_space=pltpu.VMEM)] * k
+            + extra_specs,
+            out_specs=block,
             scratch_shapes=[pltpu.VMEM((block_rows // 8, 8 * c, 128), jnp.float32)],
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel",),
                 vmem_limit_bytes=table_bytes + block_bytes + (8 << 20),
             ),
-        )(*addrs, *tiled)
+        )(*addrs, *tiled, *extra)
