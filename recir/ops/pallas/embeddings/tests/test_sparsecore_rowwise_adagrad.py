@@ -109,9 +109,10 @@ class RowRunsTest(unittest.TestCase):
             np.zeros(16),
         ):
             rows = rows.astype(np.int32)
-            unique_rows, positions, slots, run_offsets = (
+            unique_rows, unique_table_rows, positions, slots, run_offsets = (
                 np.asarray(a) for a in _row_runs(jnp.asarray(rows))
             )
+            np.testing.assert_array_equal(unique_table_rows, unique_rows)
             valid = np.sort(rows[rows >= 0])
             runs, counts = np.unique(valid, return_counts=True)
             bounds = np.concatenate(([0], np.cumsum(counts)))
@@ -123,3 +124,19 @@ class RowRunsTest(unittest.TestCase):
             np.testing.assert_array_equal(
                 slots[: len(valid)], np.repeat(np.arange(len(runs)), counts) % 16
             )
+
+    def test_each_run_takes_the_table_row_of_its_rows(self) -> None:
+        rng = np.random.default_rng(1)
+        rows = rng.integers(-1, 40, 128).astype(np.int32)
+        # A window of the table: row r's weights are at window row where[r].
+        where = rng.permutation(64).astype(np.int32)
+        table_rows = np.where(rows >= 0, where[rows], -1).astype(np.int32)
+
+        unique_rows, unique_table_rows, _, _, _ = (
+            np.asarray(a) for a in _row_runs(jnp.asarray(rows), jnp.asarray(table_rows))
+        )
+
+        runs = np.unique(rows[rows >= 0])
+        np.testing.assert_array_equal(unique_rows[: len(runs)], runs)
+        np.testing.assert_array_equal(unique_table_rows[: len(runs)], where[runs])
+        np.testing.assert_array_equal(unique_table_rows[len(runs) :], -1)
