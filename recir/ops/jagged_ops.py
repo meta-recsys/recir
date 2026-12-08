@@ -254,6 +254,11 @@ def _concat_2d_jagged_with_output_size_cpu(
     src_right = offsets_right[b] + intra - la[b]
     src_left = torch.where(valid & is_left, src_left, values_left.shape[0])
     src_right = torch.where(valid & ~is_left, src_right, values_right.shape[0])
+    # An empty side reads as zeros whatever its offsets.
+    if values_left.shape[0] == 0:
+        src_left = torch.zeros_like(src_left)
+    if values_right.shape[0] == 0:
+        src_right = torch.zeros_like(src_right)
     return safe_left.index_select(0, src_left) + safe_right.index_select(0, src_right)
 
 
@@ -389,19 +394,26 @@ def _split_2d_jagged_autograd_setup_context(
     values, offsets_left, offsets_right, seq_len_a, seq_len_b = inputs
     ctx.save_for_backward(offsets_left, offsets_right)
     ctx.values_shape = values.shape
+    ctx.set_materialize_grads(False)
 
 
 def _split_2d_jagged_autograd_backward(
     ctx: Any,
-    grad_left: torch.Tensor,
-    grad_right: torch.Tensor,
-) -> tuple[torch.Tensor, None, None, None, None]:
-    # Backward of split is concat (per-sample), NOT a flat cat.
+    grad_left: torch.Tensor | None,
+    grad_right: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, None, None, None, None]:
+    # Backward of split is concat (per-sample), NOT a flat cat. An output
+    # without a gradient becomes an empty side, which concat reads as zeros.
+    if grad_left is None and grad_right is None:
+        return None, None, None, None, None
     offsets_left, offsets_right = ctx.saved_tensors
+    present = grad_left if grad_left is not None else grad_right
+    assert present is not None
+    empty = present.new_empty((0,) + tuple(present.shape[1:]))
     grad_output = torch.ops.recir.concat_2d_jagged(
-        grad_left,
+        empty if grad_left is None else grad_left,
         offsets_left,
-        grad_right,
+        empty if grad_right is None else grad_right,
         offsets_right,
         ctx.values_shape[0],
     )

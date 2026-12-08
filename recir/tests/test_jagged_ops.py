@@ -142,6 +142,44 @@ class JaggedOpsTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(output, expected_output)
 
+    def test_concat_reads_an_empty_side_as_zeros(self) -> None:
+        offsets_left = torch.tensor([0, 1, 3])
+        offsets_right = torch.tensor([0, 2, 3])
+        right = torch.tensor([[10.0], [11.0], [12.0]])
+        left = torch.tensor([[1.0], [2.0], [3.0]])
+
+        empty_left = torch.ops.recir.concat_2d_jagged(
+            torch.empty(0, 1), offsets_left, right, offsets_right, 7
+        )
+        empty_right = torch.ops.recir.concat_2d_jagged(
+            left, offsets_left, torch.empty(0, 1), offsets_right, 7
+        )
+
+        torch.testing.assert_close(
+            empty_left,
+            torch.tensor([[0.0], [10.0], [11.0], [0.0], [0.0], [12.0], [0.0]]),
+        )
+        torch.testing.assert_close(
+            empty_right, torch.tensor([[1.0], [0.0], [0.0], [2.0], [3.0], [0.0], [0.0]])
+        )
+
+    def test_split_backward_with_one_output_unused(self) -> None:
+        offsets_left = torch.tensor([0, 1, 3])
+        offsets_right = torch.tensor([0, 2, 3])
+        # Combined rows 0, 3 and 4 are left rows; 1, 2 and 5 right rows.
+        for used, rows in ((0, [0, 3, 4]), (1, [1, 2, 5])):
+            with self.subTest(used=used):
+                values = torch.arange(6.0).unsqueeze(1).requires_grad_()
+
+                outputs = torch.ops.recir.split_2d_jagged(
+                    values, offsets_left, offsets_right, 5, 4
+                )
+                outputs[used].sum().backward()
+
+                expected = torch.zeros_like(values)
+                expected[rows] = 1.0
+                torch.testing.assert_close(values.grad, expected)
+
     def test_split_accepts_dynamic_output_sizes(self) -> None:
         def round_trip(
             left: torch.Tensor,

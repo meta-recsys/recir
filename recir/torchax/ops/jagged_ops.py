@@ -436,6 +436,27 @@ def _jax_split_2d_jagged(
     )
 
 
+def _jax_place_jagged_side(
+    values: Any, offsets: Any, other_offsets: Any, out_total: int, left: bool
+) -> Any:
+    """The concat of ``values`` with an empty other side, as a scatter of its
+    rows into zeros: a gather of every output row costs far more when the
+    rows are few."""
+    batch_size = offsets.shape[0] - 1
+    rows = jnp.arange(values.shape[0], dtype=jnp.int32)
+    # The other side's rows before each row: those of the earlier samples, and
+    # of its own sample when ``values`` is the right side.
+    before = other_offsets[:batch_size] if left else other_offsets[1:]
+    position = rows + _segment_broadcast(before, offsets[:batch_size], rows.shape[0])
+    valid = (rows < offsets[batch_size]) & (position < out_total)
+    position = jnp.where(valid, position, out_total + rows)
+    return (
+        jnp.zeros((out_total,) + values.shape[1:], values.dtype)
+        .at[position]
+        .set(values, mode="drop", indices_are_sorted=True, unique_indices=True)
+    )
+
+
 def _jax_concat_2d_jagged_gather(
     values_left: Any,
     offsets_left: Any,
@@ -452,6 +473,15 @@ def _jax_concat_2d_jagged_gather(
     share one index space so the left/right choice applies to the source index
     before a single fetch rather than to two fetched rows.
     """
+    n_left, n_right = values_left.shape[0], values_right.shape[0]
+    if (n_left == 0) != (n_right == 0) and 8 * (n_left + n_right) <= out_total:
+        return _jax_place_jagged_side(
+            values_left if n_left else values_right,
+            offsets_left if n_left else offsets_right,
+            offsets_right if n_left else offsets_left,
+            out_total,
+            left=n_left > 0,
+        )
     batch_size = offsets_left.shape[0] - 1
     combined_offsets = offsets_left + offsets_right  # cumulative, [batch_size + 1]
     lengths_left = offsets_left[1:] - offsets_left[:-1]  # [batch_size]
@@ -469,7 +499,6 @@ def _jax_concat_2d_jagged_gather(
     is_left = intra_offset < pos_left_len
 
     # A shard may legitimately receive 0 rows, which contribute no index space.
-    n_left, n_right = values_left.shape[0], values_right.shape[0]
     left_base, right_base = 0, n_left
     if n_left == 0:
         combined = values_right
@@ -504,6 +533,11 @@ def _jax_concat_2d_jagged_gather(
         combined = jnp.concatenate([values_left, values_right], axis=0)
 
     valid = positions < combined_offsets[batch_size]
+    # An empty side reads as zeros whatever its offsets.
+    if n_left == 0:
+        valid = valid & ~is_left
+    elif n_right == 0:
+        valid = valid & is_left
     if combined.shape[0] == 0:
         out = jnp.zeros((out_total,) + values_left.shape[1:], dtype=values_left.dtype)
     else:
