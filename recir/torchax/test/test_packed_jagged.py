@@ -588,7 +588,8 @@ class PackedJaggedTest(unittest.TestCase):
                             )
                             plain = _packed_bmm(*args, max_len, interpret=interpret)
                         np.testing.assert_array_equal(
-                            np.asarray(actual), expected.numpy()
+                            np.asarray(actual.astype(jnp.float32)),
+                            expected.to(dtype).float().numpy(),
                         )
                         np.testing.assert_array_equal(
                             np.asarray(plain), expected_plain.numpy()
@@ -1283,3 +1284,45 @@ class PackedJaggedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BiasGradientPrecisionTest(unittest.TestCase):
+    """`_packed_add_backward` has two branches, chosen by segment count.
+
+    Above `_MAX_SEGMENTS` the one-hot kernel is declined and the scatter runs
+    instead. The diff's summary says the bias gradient "sums in f32 whatever
+    the gradient dtype"; both branches have to actually do that, or a bf16
+    bias loses most of its gradient on the branch RankFM's own shape does not
+    take -- and so no test at that shape can see it.
+    """
+
+    def test_the_scatter_branch_sums_in_f32_like_the_one_hot_branch(self) -> None:
+        from recir.torchax.ops.packed_jagged_ops import _packed_add_backward
+
+        rng = np.random.default_rng(0)
+        groups, per_group, dim = 8, 1024, 4
+        rows = groups * per_group
+        offsets = jnp.asarray(np.arange(groups + 1) * per_group, jnp.int32)
+        raw = rng.normal(0.0, 0.01, size=(rows, dim))
+        grad = jnp.asarray(raw, jnp.bfloat16)
+        bias = jnp.zeros((groups, dim), jnp.bfloat16)
+
+        exact = np.zeros((groups, dim), np.float64)
+        for g in range(groups):
+            lo, hi = g * per_group, (g + 1) * per_group
+            exact[g] = np.asarray(grad[lo:hi], np.float64).sum(axis=0)
+
+        with patch.dict(os.environ, {"RECIR_ONEHOT_SEGMENT_SUM": "0"}):
+            _, db = _packed_add_backward(grad, bias, offsets, per_group)
+        got = np.asarray(db, np.float64)
+
+        scale = np.abs(exact).max()
+        err = np.abs(got - exact).max() / scale
+        # One bf16 rounding of a correct f32 sum is ~2**-8. A bf16
+        # accumulator stalls once the partial sum outgrows the increment.
+        self.assertLess(
+            err,
+            2**-7,
+            f"the bias gradient is {err:.2e} off a f64 sum of the same bf16 "
+            "rows, so the reduction is not running in f32",
+        )
