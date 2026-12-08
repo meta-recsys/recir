@@ -660,7 +660,9 @@ def _packed_bmm(
             max_len,
             interpret,
         )
-    return _grouped_matmul(values, weights, None, offsets, max_len, interpret)
+    return _grouped_matmul(
+        values, weights, None, offsets, max_len, jnp.float32, interpret
+    )
 
 
 def _grouped_matmul_kernel(
@@ -692,14 +694,16 @@ def _grouped_matmul_kernel(
 
         @pl.when(inside)
         def _store(rows: Any = rows) -> None:
-            out_ref[rows, :] = project(rows)
+            out_ref[rows, :] = project(rows).astype(out_ref.dtype)
 
         @pl.when(touched & ~inside)
         def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
             row = _chunk_rows(lo)
             valid = jnp.where((row >= start) & (row < end), project(rows), 0.0)
             out_ref[rows, :] = jnp.where(
-                (row >= start) & (row < owned), valid, out_ref[rows, :]
+                (row >= start) & (row < owned),
+                valid.astype(out_ref.dtype),
+                out_ref[rows, :],
             )
 
 
@@ -709,15 +713,16 @@ def _grouped_matmul(
     bias: Any,
     offsets: Any,
     max_len: int,
+    dtype: Any,
     interpret: bool,
 ) -> Any:
-    """f32 ``values @ weights[group] (+ bias[group])`` on each group's first
-    ``max_len`` rows; the other rows are zero."""
+    """``values @ weights[group] (+ bias[group])``, summed in f32 and stored as
+    ``dtype``, on each group's first ``max_len`` rows; the other rows are zero."""
     m, k = values.shape
     groups, _, n = weights.shape
     if m == 0 or groups == 0:
-        return jnp.zeros((m, n), jnp.float32)
-    tile = _group_tile(m, k * values.dtype.itemsize + n * 4)
+        return jnp.zeros((m, n), dtype)
+    tile = _group_tile(m, k * values.dtype.itemsize + n * jnp.dtype(dtype).itemsize)
     in_specs = [
         pl.BlockSpec((tile, k), _row_block),
         pl.BlockSpec((None, k, n), _group_block),
@@ -737,7 +742,7 @@ def _grouped_matmul(
                 input_dtype=common.select_input_dtype(values, weights),
             ),
             name="grouped_matmul",
-            out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+            out_shape=jax.ShapeDtypeStruct((m, n), dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
                 grid=(steps,),
@@ -760,8 +765,10 @@ def _packed_bmm_add(
     if _native_pair_forward_enabled():
         return _packed_bmm_native_pair(
             values, weights, bias, offsets, max_len, interpret
-        )
-    return _grouped_matmul(values, weights, bias, offsets, max_len, interpret)
+        ).astype(values.dtype)
+    return _grouped_matmul(
+        values, weights, bias, offsets, max_len, values.dtype, interpret
+    )
 
 
 def _packed_bmm_backward(
@@ -1071,11 +1078,14 @@ def _packed_add_backward(
     dv = jnp.where(valid[:, None], grad, 0)
     if onehot_segment_sum_enabled(bias.shape[0]):
         # The sorted scatter takes 2.4 ms on RankFM's [325619, 512] -> 257.
-        return dv, onehot_segment_sum(dv, groups, bias.shape[0]).astype(dv.dtype)
+        return dv, onehot_segment_sum(dv, groups, bias.shape[0]).astype(bias.dtype)
     db = jax.ops.segment_sum(
-        dv, groups, num_segments=bias.shape[0], indices_are_sorted=True
+        dv.astype(jnp.float32),
+        groups,
+        num_segments=bias.shape[0],
+        indices_are_sorted=True,
     )
-    return dv, db
+    return dv, db.astype(bias.dtype)
 
 
 def _packed_bmm_add_backward(
