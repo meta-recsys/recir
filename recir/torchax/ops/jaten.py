@@ -882,6 +882,166 @@ def _aten_embedding_renorm_(
     return weight
 
 
+# Embedding bags whose ids and bags are batch-sharded alike: device i holds bags
+# [i*b, (i+1)*b) and ids [i*n, (i+1)*n), and its first bag starts at its first id.
+# recir's padding transforms lay out every jagged feature so. GSPMD cannot know
+# it: it all-gathers the bags' rows to every device and scatter-adds all N of
+# them into each device's b bags. On 64-chip RankFM the 87 unary bags (2056 ids
+# per device) took ~8.7 ms per step that way, mostly SparseCore scatters of 263k
+# rows queued behind the embedding lookups. RECIR_LOCAL_EMBEDDING_BAG=1 sums and
+# differentiates each device's own bags on that device. Whether a batch is laid
+# out so is checked on device; one that is not takes the global path.
+
+# At or below this many (bags x ids x dim) products, a bag sum or a gather of bag
+# gradients is a compare-and-select over a [bags, ids] mask on the vector units:
+# 6 us for RankFM's 2056 x 2056 x 1, against 29 us as a scatter-add and 21 us as
+# a one-hot matmul (whose dim pads to 128 lanes).
+_LOCAL_BAG_MASK_MAX = 1 << 23
+
+
+def _local_embedding_bag_enabled() -> bool:
+    value = os.environ.get("RECIR_LOCAL_EMBEDDING_BAG", "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"Invalid RECIR_LOCAL_EMBEDDING_BAG: {value!r}")
+    return value == "1"
+
+
+def _local_bag_layout(num_ids: int, num_bags: int) -> tuple[Any, Any, int] | None:
+    """The batch mesh, if ``num_ids`` and ``num_bags`` split evenly across it."""
+    if current_gspmd_mesh_context() is None:
+        return None
+    mesh, resource, chips = batch_mesh_layout()
+    if chips <= 1 or not num_ids or not num_bags or num_ids % chips or num_bags % chips:
+        return None
+    return mesh, resource, chips
+
+
+def _sum_rows_by_id(rows: Any, ids: Any, num_ids: int) -> Any:
+    """``zeros([num_ids, D]).at[ids].add(rows)`` for ``rows`` [N, D]."""
+    n, d = rows.shape
+    # Both branches accumulate in the same type, so which one a shape selects
+    # cannot change the result beyond the order terms are added in.
+    total = jnp.promote_types(rows.dtype, jnp.float32)
+    if num_ids * n * d > _LOCAL_BAG_MASK_MAX:
+        return jax.ops.segment_sum(
+            rows.astype(total), ids, num_segments=num_ids
+        ).astype(rows.dtype)
+    hit = ids[None, :] == jnp.arange(num_ids, dtype=ids.dtype)[:, None]
+    picked = jnp.where(hit[:, :, None], rows[None, :, :], 0)
+    return jnp.sum(picked, axis=1, dtype=total).astype(rows.dtype)
+
+
+def _take_rows(table: Any, ids: Any) -> Any:
+    """``table[ids]`` for ``table`` [M, D] and ids in ``[0, M)``."""
+    m, d = table.shape
+    if m * ids.shape[0] * d > _LOCAL_BAG_MASK_MAX:
+        return table[ids]
+    hit = ids[:, None] == jnp.arange(m, dtype=ids.dtype)[None, :]
+    return jnp.sum(jnp.where(hit[:, :, None], table[None, :, :], 0), axis=1)
+
+
+def _bag_ids(starts: Any, n: int) -> Any:
+    """Bag of each of positions ``[0, n)``, for sorted bag ``starts`` [b]."""
+    positions = jnp.arange(n, dtype=starts.dtype)
+    if n * starts.shape[0] > _LOCAL_BAG_MASK_MAX:
+        count = jnp.searchsorted(starts, positions, side="right")
+    else:
+        count = jnp.sum(starts[None, :] <= positions[:, None], axis=1, dtype=jnp.int32)
+    return jnp.clip(count - 1, 0, starts.shape[0] - 1)
+
+
+def _bags_aligned(starts: Any, chips: int, n: int, b: int) -> Any:
+    """Whether every device's first bag starts at its first id. The forward and
+    the backward compute it alike from the offsets, so XLA computes it once."""
+    first_ids = jnp.arange(chips, dtype=starts.dtype) * n
+    return jnp.all(starts.reshape(chips, b)[:, 0] == first_ids)
+
+
+def _local_rows(weight: Any, indices: Any, padding_idx: Any) -> Any:
+    if (
+        padding_idx == -1
+        and weight.ndim == 2
+        and weight.dtype in (jnp.float32, jnp.bfloat16)
+        and onehot_gather_enabled(weight.shape[0])
+    ):
+        return onehot_gather(weight, indices)
+    return _aten_embedding(weight, indices, padding_idx)
+
+
+def _local_embedding_bag(
+    weight: Any,
+    indices: Any,
+    offsets: Any,
+    mode: int,
+    per_sample_weights: Any,
+    include_last_offset: bool,
+    padding_idx: Any,
+) -> Any:
+    """``_aten__embedding_bag`` for 1-D ``indices``, each device pooling its own
+    bags; None if the bags do not split evenly across the batch mesh."""
+    starts = offsets[:-1] if include_last_offset else offsets
+    num_ids, num_bags = indices.shape[0], starts.shape[0]
+    layout = _local_bag_layout(num_ids, num_bags)
+    if layout is None or indices.ndim != 1:
+        return None
+    mesh, resource, chips = layout
+    n, b = num_ids // chips, num_bags // chips
+
+    def global_bags(weight: Any, indices: Any, offsets: Any, psw: Any) -> Any:
+        embedded = _aten_embedding(weight, indices, padding_idx)
+        return _pooled_bags(embedded, indices, offsets, mode, psw, include_last_offset)
+
+    shapes = jax.eval_shape(global_bags, weight, indices, offsets, per_sample_weights)
+    # The global path ends the last bag at the sentinel offset, if there is one.
+    end = offsets[-1] if include_last_offset else jnp.asarray(num_ids, offsets.dtype)
+
+    def per_device(weight: Any, ids: Any, starts: Any, end: Any, *psw: Any) -> Any:
+        shard = batch_shard_index(mesh, resource)
+        first = shard.astype(starts.dtype) * n
+        local = starts - first
+        last = jnp.where(shard == chips - 1, end - first, n).astype(local.dtype)
+        sizes = jnp.concatenate([local[1:], last[None]]) - local
+        bag = _bag_ids(local, n)
+        rows = _local_rows(weight, ids, padding_idx)
+        if psw:
+            rows = rows * psw[0][:, None]
+        pooled = _sum_rows_by_id(rows, bag, b)
+        if mode == 1:
+            pooled = pooled / jnp.maximum(sizes, 1).astype(pooled.dtype)[:, None]
+        return (
+            pooled.astype(shapes[0].dtype),
+            (bag + shard * b).astype(shapes[1].dtype),
+            sizes.astype(shapes[2].dtype),
+        )
+
+    batch = P(resource)
+    psw_args = () if per_sample_weights is None else (per_sample_weights,)
+    pool = cast(
+        Callable[..., Any],
+        jax.shard_map(
+            per_device,
+            mesh=mesh,
+            in_specs=(P(), batch, batch, P()) + (batch,) * len(psw_args),
+            out_specs=(P(resource, None), batch, batch),
+            check_vma=False,
+        ),
+    )
+
+    def local_bags(weight: Any, indices: Any, offsets: Any, psw: Any) -> Any:
+        pooled, offset2bag, sizes = pool(weight, indices, starts, end, *psw_args)
+        return pooled, offset2bag, sizes, jnp.zeros_like(indices)
+
+    return jax.lax.cond(
+        _bags_aligned(starts, chips, n, b),
+        local_bags,
+        global_bags,
+        weight,
+        indices,
+        offsets,
+        per_sample_weights,
+    )
+
+
 # - func: _embedding_bag_forward_only(
 # Tensor weight, Tensor indices, Tensor offsets, bool scale_grad_by_freq=False,
 # int mode=0, bool sparse=False, Tensor? per_sample_weights=None, bool include_last_offset=False, int padding_idx=-1) -> (Tensor, Tensor, Tensor, Tensor)
@@ -914,6 +1074,19 @@ def _aten__embedding_bag(
     Returns:
         A tuple of (output, offset2bag, bag_size, max_indices).
     """
+    if offsets is not None and mode in (0, 1) and _local_embedding_bag_enabled():
+        local = _local_embedding_bag(
+            weight,
+            indices,
+            offsets,
+            mode,
+            per_sample_weights,
+            include_last_offset,
+            padding_idx,
+        )
+        if local is not None:
+            return local
+
     embedded = _aten_embedding(weight, indices, padding_idx)
 
     if offsets is None:
@@ -926,6 +1099,20 @@ def _aten__embedding_bag(
             output = jnp.max(embedded, axis=1)
         return output, None, None, None  # pyre-ignore[61]
 
+    return _pooled_bags(
+        embedded, indices, offsets, mode, per_sample_weights, include_last_offset
+    )
+
+
+def _pooled_bags(
+    embedded: Any,
+    indices: Any,
+    offsets: Any,
+    mode: Any,
+    per_sample_weights: Any,
+    include_last_offset: Any,
+) -> Any:
+    """``_aten__embedding_bag`` of the looked-up rows, for 1-D ``indices``."""
     # When include_last_offset is True, the last offset is the total number
     # of indices (a sentinel), so num_bags = len(offsets) - 1.
     if include_last_offset:
@@ -979,6 +1166,89 @@ def _aten__embedding_bag(
     return output, offset2bag, bag_size, max_indices
 
 
+def _local_embedding_bag_backward(
+    grad: Any,
+    indices: Any,
+    offsets: Any,
+    offset2bag: Any,
+    bag_size: Any,
+    num_weights: int,
+    mode: int,
+    per_sample_weights: Any,
+) -> Any:
+    """``_bag_weight_grad`` with each device reading only its own bags'
+    gradients; None if the bags do not split evenly across the batch mesh."""
+    num_ids, num_bags = indices.shape[0], grad.shape[0]
+    layout = _local_bag_layout(num_ids, num_bags)
+    if (
+        layout is None
+        or indices.ndim != 1
+        or grad.ndim != 2
+        or offsets is None
+        or offsets.shape[0] not in (num_bags, num_bags + 1)
+    ):
+        return None
+    mesh, resource, chips = layout
+    n, b = num_ids // chips, num_bags // chips
+    dim = grad.shape[1]
+
+    def per_device(grad: Any, ids: Any, bags: Any, sizes: Any, *psw: Any) -> Any:
+        shard = batch_shard_index(mesh, resource)
+        local = (bags - shard.astype(bags.dtype) * b).astype(jnp.int32)
+        rows = _take_rows(grad, local)
+        if mode == 1:
+            size = _take_rows(sizes[:, None], local)[:, 0]
+            rows = rows / jnp.maximum(size, 1).astype(grad.dtype)[:, None]
+        if psw:
+            rows = rows * psw[0][:, None]
+        if onehot_segment_sum_enabled(num_weights):
+            table = onehot_segment_sum(rows, ids, num_weights)
+        else:
+            table = jnp.zeros((num_weights, dim), rows.dtype).at[ids].add(rows)
+        return table.astype(grad.dtype)[None]
+
+    batch = P(resource)
+    psw_args = () if per_sample_weights is None else (per_sample_weights,)
+    device_grads = cast(
+        Callable[..., Any],
+        jax.shard_map(
+            per_device,
+            mesh=mesh,
+            in_specs=(P(resource, None), batch, batch, batch)
+            + (batch,) * len(psw_args),
+            out_specs=P(resource, None, None),
+            check_vma=False,
+        ),
+    )
+
+    def local_grads(grad: Any, indices: Any, offset2bag: Any, bag_size: Any) -> Any:
+        return device_grads(grad, indices, offset2bag, bag_size, *psw_args)
+
+    def global_grads(grad: Any, indices: Any, offset2bag: Any, bag_size: Any) -> Any:
+        weight_grad = _bag_weight_grad(
+            grad, indices, offset2bag, bag_size, num_weights, mode, per_sample_weights
+        )
+        return (
+            jnp.zeros((chips,) + weight_grad.shape, weight_grad.dtype)
+            .at[0]
+            .set(weight_grad)
+        )
+
+    # The forward's offset2bag is device-local exactly when its offsets were.
+    # Summing the devices' gradients outside the cond lets XLA combine the
+    # all-reduces of every bag's table.
+    grads = jax.lax.cond(
+        _bags_aligned(offsets[:num_bags], chips, n, b),
+        local_grads,
+        global_grads,
+        grad,
+        indices,
+        offset2bag,
+        bag_size,
+    )
+    return jnp.sum(grads, axis=0)
+
+
 @op(torch.ops.aten._embedding_bag_backward)  # pyre-ignore[56]
 def _aten__embedding_bag_backward(
     grad: Any,
@@ -995,6 +1265,33 @@ def _aten__embedding_bag_backward(
     padding_idx: int = -1,
 ) -> Any:
     """Backward for _embedding_bag: scatter gradients back to weight matrix."""
+    if mode in (0, 1) and _local_embedding_bag_enabled():
+        local = _local_embedding_bag_backward(
+            grad,
+            indices,
+            offsets,
+            offset2bag,
+            bag_size,
+            num_weights,
+            mode,
+            per_sample_weights,
+        )
+        if local is not None:
+            return local
+    return _bag_weight_grad(
+        grad, indices, offset2bag, bag_size, num_weights, mode, per_sample_weights
+    )
+
+
+def _bag_weight_grad(
+    grad: Any,
+    indices: Any,
+    offset2bag: Any,
+    bag_size: Any,
+    num_weights: int,
+    mode: int,
+    per_sample_weights: Any,
+) -> Any:
     embedding_dim = grad.shape[-1]
 
     # Expand grad from (num_bags, D) to per-index (num_indices, D)
