@@ -90,6 +90,7 @@ from recir.embedding.sparsecore_rowwise import (  # @dep=//recir/embedding:spars
     SparseCoreRowwiseTables,
     SparseCoreTable,
 )
+from recir.lowering import companion as companion_lib
 from recir.ops.eager_dispatch import (
     dispatch_output_sources,
     install_graph_break_dispatch,
@@ -880,7 +881,10 @@ class TPUSparseArchDispatcher:
                 num_ranks=self._num_ranks,
                 bwd_fn=sparsecore.backward,
                 device_resident=True,
+                overlap_backward=sparsecore.overlap_backward,
             )
+            if sparsecore.overlap_backward and dispatch_id is not None:
+                companion_lib.register(dispatch_id, sparsecore.overlap_companion)
             self._prefetch_lookups(gm, dispatch_id, sparsecore, _host_ids)
         return gm, flat_state
 

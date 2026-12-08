@@ -316,6 +316,7 @@ def install_graph_break_dispatch(  # noqa: C901
     register_backward: bool = True,
     bwd_fn: Optional[Callable[[Any, int], None]] = None,
     device_resident: bool = False,
+    overlap_backward: bool = False,
 ) -> Optional[int]:
     """Replace markers planted under ``marker_prefix`` with a graph-break dispatch.
 
@@ -331,6 +332,11 @@ def install_graph_break_dispatch(  # noqa: C901
       idx)`` calls so their downstream users see the runtime dispatch result.
     * ``::bwd::<idx>`` markers (if any) → replaced with ``_dispatch_bwd(...)``
       calls so gradient grads flow into the user-supplied backward callable.
+
+    With ``overlap_backward``, the subgraph that outputs the gradients runs the
+    backward's device work in its own program, as the `Companion` that the
+    dispatch's `recir.lowering.companion` provider returns; ``bwd_fn`` then
+    finds it done.
 
     ``disable_torchrec_gradient_division`` is only for torchrec sparse seams,
     where the combined backward must produce a cross-host gradient sum.
@@ -467,6 +473,7 @@ def install_graph_break_dispatch(  # noqa: C901
                 bwd_call.meta = dict(marker.meta)
                 bwd_call.meta["xla_graph_break"] = True
                 bwd_call.meta["device_resident"] = device_resident
+                bwd_call.meta["overlap_graph_break"] = overlap_backward
                 # Nothing in the graph reads its result before its users do.
                 bwd_call.meta["late_graph_break"] = True
             marker.replace_all_uses_with(bwd_call)
