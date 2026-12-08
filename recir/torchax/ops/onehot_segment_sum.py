@@ -25,7 +25,7 @@ cheaper, and each output row is exactly one table row.
 
 import functools
 import os
-from typing import Any
+from typing import Any, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -116,13 +116,13 @@ def _accumulate_block(
 def _segment_sum_kernel(
     ids_ref: Any,
     values_ref: Any,
-    out_ref: Any,
-    *,
+    *refs: Any,
     num_rows: int,
     num_segments: int,
     block_segments: int,
     per_group: int,
 ) -> None:
+    valid_ref, out_ref = refs if len(refs) == 2 else (None, refs[0])
     group, step = pl.program_id(0), pl.program_id(1)
 
     @pl.when(step == 0)
@@ -132,7 +132,12 @@ def _segment_sum_kernel(
     # Rows past the end of the values are unspecified; zero them, since a zero
     # one-hot weight does not cancel a NaN.
     row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
-    x = jnp.where(row < num_rows - step * _BLOCK_ROWS, values_ref[...], 0)
+    keep = row < num_rows - step * _BLOCK_ROWS
+    if valid_ref is not None:
+        # The mask comes lane-dense; a row's flag is needed along its lanes.
+        flags = jnp.broadcast_to(valid_ref[...], (8, _BLOCK_ROWS))
+        keep = keep & (jnp.transpose(flags)[:, :1] != 0)
+    x = jnp.where(keep, values_ref[...], 0)
     high, rest, exact = x, None, None
     if x.dtype != jnp.bfloat16:
         finite = jnp.isfinite(x)
@@ -159,13 +164,17 @@ def _segment_sum_kernel(
             accumulate()
 
 
-def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
+def onehot_segment_sum(
+    values: Any, segment_ids: Any, num_segments: int, valid: Any = None
+) -> Any:
     """``zeros([num_segments, D]).at[segment_ids].add(values)`` in f32.
 
     ``values`` is [N, D]. Negative ids count from the end and ids outside
     ``[-num_segments, num_segments)`` are dropped, like the scatter's default
     mode. A row holding Inf or NaN reaches every segment, not just its own:
-    the one-hot's zeros multiply it into every other row.
+    the one-hot's zeros multiply it into every other row. With the [N] mask
+    ``valid``, the values are ``where(valid, values, 0)``, read in place of a
+    masked copy.
     """
     n, d = values.shape
     rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
@@ -183,6 +192,9 @@ def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
     if n < _BLOCK_ROWS:
         values = jnp.pad(values, ((0, _BLOCK_ROWS - n), (0, 0)))
     group_segments = per_group * block_segments
+    masks = []
+    if valid is not None:
+        masks = [jnp.pad(valid.astype(jnp.int32), (0, rows - n)).reshape(1, rows)]
     with jax.enable_x64(False):
         out = pl.pallas_call(
             functools.partial(
@@ -198,13 +210,89 @@ def onehot_segment_sum(values: Any, segment_ids: Any, num_segments: int) -> Any:
             in_specs=[
                 pl.BlockSpec((1, _BLOCK_ROWS), lambda g, r: (0, r)),
                 pl.BlockSpec((_BLOCK_ROWS, d), lambda g, r: (r, 0)),
-            ],
+            ]
+            + [pl.BlockSpec((1, _BLOCK_ROWS), lambda g, r: (0, r))] * len(masks),
             out_specs=pl.BlockSpec((group_segments, d), lambda g, r: (g, 0)),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "arbitrary")
             ),
-        )(ids, values)
+        )(ids, values, *masks)
     return out[:num_segments]
+
+
+def _segment_sums_kernel(
+    *refs: Any,
+    num_rows: int,
+    segments: tuple[int, ...],
+    block_segments: tuple[int, ...],
+) -> None:
+    k = len(segments)
+    ids_refs, values_ref, out_refs = refs[:k], refs[k], refs[k + 1 :]
+    step = pl.program_id(0)
+
+    @pl.when(step == 0)
+    def _init() -> None:
+        for out_ref in out_refs:
+            out_ref[...] = jnp.zeros_like(out_ref)
+
+    row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
+    x = jnp.where(row < num_rows - step * _BLOCK_ROWS, values_ref[...], 0)
+    high, rest, exact = x, None, None
+    if x.dtype != jnp.bfloat16:
+        high = _truncate_to_bf16(x)
+        rest = x - high
+        exact = jnp.max(jnp.abs(rest)) == 0
+        high = high.astype(jnp.bfloat16)
+    for ids_ref, out_ref, num, size in zip(
+        ids_refs, out_refs, segments, block_segments
+    ):
+        ids = ids_ref[...]
+        for block in range(pl.cdiv(num, size)):
+            _accumulate_block(
+                ids, out_ref, pl.ds(block * size, size), block * size, high, rest, exact
+            )
+
+
+def onehot_segment_sums(
+    values: Any, segment_ids: Sequence[Any], num_segments: Sequence[int]
+) -> list[Any]:
+    """``onehot_segment_sum(values, segment_ids[k], num_segments[k])`` for each
+    k, bit for bit, reading ``values`` once: the gradients of several embedding
+    tables looked up at the same rows."""
+    n, d = values.shape
+    rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
+    sizes = tuple(min(_BLOCK_SEGMENTS, pl.cdiv(s, 128) * 128) for s in num_segments)
+    ids = []
+    for i, num in zip(segment_ids, num_segments):
+        i = i.astype(jnp.int32)
+        i = jnp.where(i < 0, i + num, i)
+        ids.append(jnp.pad(i, (0, rows - n), constant_values=-1).reshape(1, rows))
+    if values.dtype != jnp.bfloat16:
+        values = values.astype(jnp.float32)
+    if n < _BLOCK_ROWS:
+        values = jnp.pad(values, ((0, _BLOCK_ROWS - n), (0, 0)))
+    out_rows = [pl.cdiv(s, size) * size for s, size in zip(num_segments, sizes)]
+    out_bytes = sum(r * pl.cdiv(d, 128) * 128 * 4 for r in out_rows)
+    with jax.enable_x64(False):
+        outs = pl.pallas_call(
+            functools.partial(
+                _segment_sums_kernel,
+                num_rows=n,
+                segments=tuple(num_segments),
+                block_segments=sizes,
+            ),
+            name="onehot_segment_sums",
+            out_shape=[jax.ShapeDtypeStruct((r, d), jnp.float32) for r in out_rows],
+            grid=(rows // _BLOCK_ROWS,),
+            in_specs=[pl.BlockSpec((1, _BLOCK_ROWS), lambda r: (0, r))] * len(ids)
+            + [pl.BlockSpec((_BLOCK_ROWS, d), lambda r: (r, 0))],
+            out_specs=[pl.BlockSpec((r, d), lambda r_: (0, 0)) for r in out_rows],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                vmem_limit_bytes=2 * out_bytes + (32 << 20),
+            ),
+        )(*ids, values)
+    return [out[:s] for out, s in zip(outs, num_segments)]
 
 
 def _window_sum_kernel(

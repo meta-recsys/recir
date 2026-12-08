@@ -31,6 +31,7 @@ from typing import Any, Callable, cast
 
 import jax
 import numpy as np
+import recir.ops.packed_jagged_ops  # noqa: F401
 import torch
 import torch.distributed._functional_collectives
 from jax import numpy as jnp
@@ -47,6 +48,7 @@ from recir.torchax.ops.onehot_segment_sum import (
     onehot_gather_enabled,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
+    onehot_segment_sums,
 )
 from recir.torchax.view import View
 
@@ -2526,6 +2528,50 @@ _DP_AXIS = "torch_dist"
 # all-gather their rows and gradients and each scatter-adds all of them, sorted
 # by id, instead of all-reducing the whole [num_weights, D] gradient.
 _GATHER_TABLE_GRAD_RATIO = 4
+
+
+@op(torch.ops.recir.embedding_dense_backward_sums.default)
+def _recir_embedding_dense_backward_sums(
+    grad_output: Any, indices: Any, num_weights: Any
+) -> Any:
+    """``aten.embedding_dense_backward`` of each table, its one-hot segment sums
+    taken in one pass over ``grad_output``. Anything else goes table by table."""
+    counts = [int(n) for n in num_weights]
+    world_size = len(jax.devices())
+    rows = indices[0].size
+    if (
+        world_size <= 1
+        or _DP_AXIS in jax.sharding.get_abstract_mesh().manual_axes
+        or any(i.shape != indices[0].shape for i in indices)
+        or rows % world_size
+        or not all(onehot_segment_sum_enabled(n) for n in counts)
+        or any(rows * _GATHER_TABLE_GRAD_RATIO <= n for n in counts)
+    ):
+        return [
+            _aten_embedding_dense_backward(grad_output, i, n)
+            for i, n in zip(indices, counts)
+        ]
+    dim = grad_output.shape[-1]
+
+    def per_device(grad_s: Any, *idx_s: Any) -> Any:
+        grad_flat = grad_s.reshape(-1, dim)
+        sums = onehot_segment_sums(grad_flat, [i.reshape(-1) for i in idx_s], counts)
+        return [
+            jax.lax.psum(g.astype(grad_flat.dtype), axis_name=_DP_AXIS) for g in sums
+        ]
+
+    spec = jax.sharding.PartitionSpec
+    return jax.shard_map(
+        per_device,
+        mesh=jax.sharding.Mesh(jax.devices(), (_DP_AXIS,)),
+        in_specs=(
+            spec(_DP_AXIS, *([None] * (grad_output.ndim - 1))),
+            *[spec(_DP_AXIS, *([None] * (i.ndim - 1))) for i in indices],
+        ),
+        out_specs=[spec()] * len(counts),
+        check_vma=False,
+        # pyrefly: ignore [bad-argument-count]
+    )(grad_output, *indices)
 
 
 @op(torch.ops.aten.embedding_dense_backward)  # pyre-ignore[56]

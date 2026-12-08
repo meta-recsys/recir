@@ -31,6 +31,9 @@ _LIB.define(
 )
 _LIB.define("gather_rows_sum(Tensor[] tables, Tensor[] indices) -> Tensor")
 _LIB.define(
+    "embedding_dense_backward_sums(Tensor grad, Tensor[] indices, int[] num_weights) -> Tensor[]"
+)
+_LIB.define(
     "packed_jagged_bmm_add_cat(Tensor[] values, Tensor weights, Tensor bias, Tensor offsets, int max_len) -> Tensor"
 )
 _LIB.define(
@@ -54,6 +57,29 @@ def _gather_rows_sum(
 
 
 _LIB.impl("gather_rows_sum", _gather_rows_sum, "CompositeExplicitAutograd")
+
+
+def _embedding_dense_backward_sums(
+    grad: torch.Tensor, indices: list[torch.Tensor], num_weights: list[int]
+) -> list[torch.Tensor]:
+    return [
+        torch.ops.aten.embedding_dense_backward(grad, index, n, -1, False)
+        for index, n in zip(indices, num_weights)
+    ]
+
+
+_LIB.impl(
+    "embedding_dense_backward_sums",
+    _embedding_dense_backward_sums,
+    "CompositeExplicitAutograd",
+)
+
+
+@torch.library.register_fake("recir::embedding_dense_backward_sums")
+def _embedding_dense_backward_sums_fake(
+    grad: torch.Tensor, indices: list[torch.Tensor], num_weights: list[int]
+) -> list[torch.Tensor]:
+    return [grad.new_empty((n, grad.shape[-1])) for n in num_weights]
 
 
 @torch.library.register_fake("recir::gather_rows_sum")
