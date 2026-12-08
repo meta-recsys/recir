@@ -15,7 +15,6 @@ from hammer.v3.modules.mot.loss import packed_supervision  # noqa: F401
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.megablox import common
-from jax.experimental.pallas.ops.tpu.megablox.gmm import make_group_metadata
 from jax.sharding import Mesh, PartitionSpec as P
 from recir.torchax.ops import mappings
 from recir.torchax.ops.decorators import op
@@ -211,10 +210,12 @@ def _valid_rows(offsets: Any, capacity: int, max_len: int) -> tuple[Any, Any]:
     return groups, valid
 
 
-# A grid step of the grouped matmuls takes up to 2048 rows (a tile) of one group
-# and multiplies them 512 rows (a chunk) at a time, skipping the chunks outside
-# the group: tiles at group boundaries are visited once per group, and the
-# weight gradient sums 512-row products in row order whatever the tile.
+# A grid step of the grouped matmuls takes up to 2048 rows (a tile) and visits
+# the groups with rows in it in order, multiplying 512 rows (a chunk) at a time
+# and skipping the chunks outside the group: chunks at group boundaries are
+# multiplied once per group, and the weight gradient sums 512-row products in
+# row order whatever the tile. A group's weights are copied in while the
+# previous group is multiplied.
 _GROUP_TILE_ROWS = 2048
 _GROUP_CHUNK_ROWS = 512
 # VMEM for the double-buffered row blocks of a step.
@@ -230,45 +231,64 @@ def _group_tile(rows: int, row_bytes: int) -> int:
     return tile
 
 
-def _group_steps(
-    offsets: Any, rows: int, tile: int, every_group: bool
-) -> tuple[Any, Any, Any, Any]:
-    """Megablox metadata over ``rows`` in tiles: the offsets of the rows each
-    group owns, the group and tile of each grid step, and the number of steps.
-    Without ``every_group`` the last group also owns the rows past the end, so
-    every row of every tile has an owner; with it, empty groups get a step."""
-    sizes = jnp.diff(offsets)
-    padded = pl.cdiv(rows, tile) * tile
-    if not every_group:
-        sizes = sizes.at[-1].add(padded - offsets[-1])
-    (owners, groups, tiles), steps = make_group_metadata(
-        group_sizes=sizes,
-        m=padded,
-        tm=tile,
-        start_group=jnp.array(0, jnp.int32),
-        num_nonzero_groups=sizes.shape[0],
-        visit_empty_groups=every_group,
-    )
-    return owners, groups, tiles, steps
+def _tile_groups(offsets: Any, rows: int, tile: int) -> Any:
+    """Tile ``t`` of ``rows`` visits groups ``bounds[t]`` to ``bounds[t + 1]``:
+    from the previous tile's last group to the group of its own last row, the
+    last group owning the rows past the end. Every group, empty or not, is new
+    in exactly one tile."""
+    groups = offsets.shape[0] - 1
+    last = jnp.arange(1, pl.cdiv(rows, tile) + 1, dtype=jnp.int32) * tile
+    owner = _count_at_most(offsets[1:], jnp.minimum(last, rows) - 1)
+    owner = jnp.minimum(owner, groups - 1).astype(jnp.int32).at[-1].set(groups - 1)
+    return jnp.concatenate([jnp.zeros((1,), jnp.int32), owner])
 
 
-def _row_block(step: Any, offsets: Any, owners: Any, groups: Any, tiles: Any) -> Any:
-    return tiles[step], 0
+def _tile_block(step: Any, bounds: Any, offsets: Any) -> Any:
+    return step, 0
 
 
-def _group_block(step: Any, offsets: Any, owners: Any, groups: Any, tiles: Any) -> Any:
-    return groups[step], 0, 0
-
-
-def _step_rows(
-    offsets: Any, owners: Any, groups: Any, tiles: Any, tile: int, max_len: int
-) -> tuple[Any, Any, Any, Any, Any]:
-    """The step's group, first row, valid rows [start, end), and owned-rows end."""
+def _visit_groups(
+    bounds: Any,
+    offsets: Any,
+    tile: int,
+    max_len: int,
+    copies: Callable[[Any], list[Any]],
+    visit: Callable[..., None],
+) -> None:
+    """Calls ``visit(group, new, first, start, end, owned)`` for each group of
+    the step's tile: whether the group is new in this tile, the tile's first
+    row, the group's valid rows [start, end) and the end of the rows it owns.
+    ``copies(group)`` copy a group's operands into VMEM slot ``group % 2``; a
+    new group waits for its copies and starts the next group's."""
     step = pl.program_id(0)
-    group = groups[step]
-    start = offsets[group]
-    end = jnp.minimum(offsets[group + 1], start + max_len)
-    return group, tiles[step] * tile, start, end, owners[group + 1]
+    groups = offsets.shape[0] - 1
+    first = step * tile
+
+    @pl.when(step == 0)
+    def _prologue() -> None:
+        for copy in copies(0):
+            copy.start()
+
+    def body(group: Any, carry: Any) -> Any:
+        new = (group > bounds[step]) | (step == 0)
+
+        @pl.when(new)
+        def _arrive() -> None:
+            for copy in copies(group):
+                copy.wait()
+
+            @pl.when(group + 1 < groups)
+            def _prefetch() -> None:
+                for copy in copies(group + 1):
+                    copy.start()
+
+        start = offsets[group]
+        end = jnp.minimum(offsets[group + 1], start + max_len)
+        owned = jnp.where(group == groups - 1, first + tile, offsets[group + 1])
+        visit(group, new, first, start, end, owned)
+        return carry
+
+    jax.lax.fori_loop(bounds[step], bounds[step + 1] + 1, body, 0)
 
 
 def _row_chunks(
@@ -666,45 +686,61 @@ def _packed_bmm(
 
 
 def _grouped_matmul_kernel(
+    bounds: Any,
     offsets: Any,
-    owners: Any,
-    groups: Any,
-    tiles: Any,
     x_ref: Any,
-    w_ref: Any,
+    w_hbm: Any,
     *refs: Any,
     tile: int,
     max_len: int,
     input_dtype: Any,
 ) -> None:
-    out_ref = refs[-1]
-    _, first, start, end, owned = _step_rows(
-        offsets, owners, groups, tiles, tile, max_len
-    )
+    if len(refs) == 5:
+        b_hbm, out_ref, w_ref, b_ref, sem = refs
+        operands = [(w_hbm, w_ref), (b_hbm, b_ref)]
+    else:
+        out_ref, w_ref, sem = refs
+        operands = [(w_hbm, w_ref)]
 
-    def project(rows: Any) -> Any:
-        out = jnp.dot(
-            x_ref[rows, :].astype(input_dtype),
-            w_ref[...].astype(input_dtype),
-            preferred_element_type=jnp.float32,
-        )
-        return out + refs[0][...] if len(refs) > 1 else out
+    def copies(group: Any) -> list[Any]:
+        slot = group % 2
+        return [
+            pltpu.make_async_copy(src.at[group], dst.at[slot], sem.at[slot])
+            for src, dst in operands
+        ]
 
-    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
+    def visit(
+        group: Any, new: Any, first: Any, start: Any, end: Any, owned: Any
+    ) -> None:
+        slot = group % 2
 
-        @pl.when(inside)
-        def _store(rows: Any = rows) -> None:
-            out_ref[rows, :] = project(rows).astype(out_ref.dtype)
-
-        @pl.when(touched & ~inside)
-        def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
-            row = _chunk_rows(lo)
-            valid = jnp.where((row >= start) & (row < end), project(rows), 0.0)
-            out_ref[rows, :] = jnp.where(
-                (row >= start) & (row < owned),
-                valid.astype(out_ref.dtype),
-                out_ref[rows, :],
+        def project(rows: Any) -> Any:
+            out = jnp.dot(
+                x_ref[rows, :].astype(input_dtype),
+                w_ref[slot].astype(input_dtype),
+                preferred_element_type=jnp.float32,
             )
+            for _, bias_ref in operands[1:]:
+                out = out + bias_ref[slot]
+            return out
+
+        for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
+
+            @pl.when(inside)
+            def _store(rows: Any = rows) -> None:
+                out_ref[rows, :] = project(rows).astype(out_ref.dtype)
+
+            @pl.when(touched & ~inside)
+            def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
+                row = _chunk_rows(lo)
+                valid = jnp.where((row >= start) & (row < end), project(rows), 0.0)
+                out_ref[rows, :] = jnp.where(
+                    (row >= start) & (row < owned),
+                    valid.astype(out_ref.dtype),
+                    out_ref[rows, :],
+                )
+
+    _visit_groups(bounds, offsets, tile, max_len, copies, visit)
 
 
 def _grouped_matmul(
@@ -723,17 +759,13 @@ def _grouped_matmul(
     if m == 0 or groups == 0:
         return jnp.zeros((m, n), dtype)
     tile = _group_tile(m, k * values.dtype.itemsize + n * jnp.dtype(dtype).itemsize)
-    in_specs = [
-        pl.BlockSpec((tile, k), _row_block),
-        pl.BlockSpec((None, k, n), _group_block),
-    ]
     operands = [values, weights]
+    scratch_shapes = [pltpu.VMEM((2, k, n), weights.dtype)]
     if bias is not None:
-        in_specs.append(pl.BlockSpec((None, 1, n), _group_block))
         operands.append(bias.astype(jnp.float32)[:, None, :])
+        scratch_shapes.append(pltpu.VMEM((2, 1, n), jnp.float32))
     with jax.enable_x64(False):
         offsets = offsets.astype(jnp.int32)
-        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, False)
         return pl.pallas_call(
             functools.partial(
                 _grouped_matmul_kernel,
@@ -744,14 +776,16 @@ def _grouped_matmul(
             name="grouped_matmul",
             out_shape=jax.ShapeDtypeStruct((m, n), dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
-                grid=(steps,),
-                in_specs=in_specs,
-                out_specs=pl.BlockSpec((tile, n), _row_block),
+                num_scalar_prefetch=2,
+                grid=(pl.cdiv(m, tile),),
+                in_specs=[pl.BlockSpec((tile, k), _tile_block)]
+                + [pl.BlockSpec(memory_space=pltpu.HBM)] * (len(operands) - 1),
+                out_specs=pl.BlockSpec((tile, n), _tile_block),
+                scratch_shapes=[*scratch_shapes, pltpu.SemaphoreType.DMA((2,))],
             ),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
             interpret=interpret,
-        )(offsets, owners, group_ids, tiles, *operands)
+        )(_tile_groups(offsets, m, tile), offsets, *operands)
 
 
 def _packed_bmm_add(
@@ -793,47 +827,52 @@ def _packed_bmm_backward(
 
 
 def _grouped_matmul_transposed_kernel(
+    bounds: Any,
     offsets: Any,
-    owners: Any,
-    groups: Any,
-    tiles: Any,
     g_ref: Any,
-    w_ref: Any,
+    w_hbm: Any,
     out_ref: Any,
+    w_ref: Any,
+    sem: Any,
     *,
     tile: int,
     max_len: int,
     input_dtype: Any,
 ) -> None:
-    _, first, start, end, owned = _step_rows(
-        offsets, owners, groups, tiles, tile, max_len
-    )
+    def copies(group: Any) -> list[Any]:
+        slot = group % 2
+        return [pltpu.make_async_copy(w_hbm.at[group], w_ref.at[slot], sem.at[slot])]
 
-    def project(g: Any) -> Any:
-        return jax.lax.dot_general(
-            g.astype(input_dtype),
-            w_ref[...].astype(input_dtype),
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        ).astype(out_ref.dtype)
+    def visit(
+        group: Any, new: Any, first: Any, start: Any, end: Any, owned: Any
+    ) -> None:
+        def project(g: Any) -> Any:
+            return jax.lax.dot_general(
+                g.astype(input_dtype),
+                w_ref[group % 2].astype(input_dtype),
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(out_ref.dtype)
 
-    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
+        for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
 
-        @pl.when(inside)
-        def _store(rows: Any = rows) -> None:
-            out_ref[rows, :] = project(g_ref[rows, :])
+            @pl.when(inside)
+            def _store(rows: Any = rows) -> None:
+                out_ref[rows, :] = project(g_ref[rows, :])
 
-        @pl.when(touched & ~inside)
-        def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
-            row = _chunk_rows(lo)
-            valid = (row >= start) & (row < end)
-            zero = jnp.zeros((), out_ref.dtype)
-            g = jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype))
-            out_ref[rows, :] = jnp.where(
-                (row >= start) & (row < owned),
-                jnp.where(valid, project(g), zero),
-                out_ref[rows, :],
-            )
+            @pl.when(touched & ~inside)
+            def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
+                row = _chunk_rows(lo)
+                valid = (row >= start) & (row < end)
+                zero = jnp.zeros((), out_ref.dtype)
+                g = jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype))
+                out_ref[rows, :] = jnp.where(
+                    (row >= start) & (row < owned),
+                    jnp.where(valid, project(g), zero),
+                    out_ref[rows, :],
+                )
+
+    _visit_groups(bounds, offsets, tile, max_len, copies, visit)
 
 
 def _grouped_matmul_transposed(
@@ -848,7 +887,6 @@ def _grouped_matmul_transposed(
     tile = _group_tile(m, n * grad.dtype.itemsize + k * jnp.dtype(dtype).itemsize)
     with jax.enable_x64(False):
         offsets = offsets.astype(jnp.int32)
-        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, False)
         return pl.pallas_call(
             functools.partial(
                 _grouped_matmul_transposed_kernel,
@@ -859,17 +897,21 @@ def _grouped_matmul_transposed(
             name="grouped_matmul_transposed",
             out_shape=jax.ShapeDtypeStruct((m, k), dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
-                grid=(steps,),
+                num_scalar_prefetch=2,
+                grid=(pl.cdiv(m, tile),),
                 in_specs=[
-                    pl.BlockSpec((tile, n), _row_block),
-                    pl.BlockSpec((None, k, n), _group_block),
+                    pl.BlockSpec((tile, n), _tile_block),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
                 ],
-                out_specs=pl.BlockSpec((tile, k), _row_block),
+                out_specs=pl.BlockSpec((tile, k), _tile_block),
+                scratch_shapes=[
+                    pltpu.VMEM((2, k, n), weights.dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
             ),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
             interpret=interpret,
-        )(offsets, owners, group_ids, tiles, grad, weights)
+        )(_tile_groups(offsets, m, tile), offsets, grad, weights)
 
 
 def _packed_weight_grad(
@@ -896,27 +938,27 @@ def _packed_weight_grad(
 
 
 def _grouped_weight_grad_kernel(
+    bounds: Any,
     offsets: Any,
-    owners: Any,
-    groups: Any,
-    tiles: Any,
     x_ref: Any,
     g_ref: Any,
-    out_ref: Any,
+    out_hbm: Any,
     acc_ref: Any,
+    stage_ref: Any,
+    sem: Any,
     *,
     tile: int,
     max_len: int,
     input_dtype: Any,
 ) -> None:
     step, last = pl.program_id(0), pl.num_programs(0) - 1
-    group, first, start, end, _ = _step_rows(
-        offsets, owners, groups, tiles, tile, max_len
-    )
+    groups = offsets.shape[0] - 1
 
-    @pl.when((step == 0) | (groups[jnp.maximum(step - 1, 0)] != group))
-    def _zero() -> None:
-        acc_ref[...] = jnp.zeros_like(acc_ref)
+    def store(group: Any) -> Any:
+        slot = group % 2
+        return pltpu.make_async_copy(
+            stage_ref.at[slot], out_hbm.at[group], sem.at[slot]
+        )
 
     def accumulate(x: Any, g: Any) -> None:
         acc_ref[...] += jax.lax.dot_general(
@@ -926,24 +968,45 @@ def _grouped_weight_grad_kernel(
             preferred_element_type=jnp.float32,
         )
 
-    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, end):
+    def visit(
+        group: Any, new: Any, first: Any, start: Any, end: Any, owned: Any
+    ) -> None:
+        stop = offsets[group + 1]
 
-        @pl.when(inside)
-        def _add(rows: Any = rows) -> None:
-            accumulate(x_ref[rows, :], g_ref[rows, :])
+        @pl.when(new)
+        def _zero() -> None:
+            acc_ref[...] = jnp.zeros_like(acc_ref)
 
-        @pl.when(touched & ~inside)
-        def _add_rows(rows: Any = rows, lo: Any = lo) -> None:
-            row = _chunk_rows(lo)
-            valid = (row >= start) & (row < end)
-            accumulate(
-                jnp.where(valid, x_ref[rows, :], jnp.zeros((), x_ref.dtype)),
-                jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype)),
-            )
+        for rows, lo, inside, touched in _row_chunks(tile, first, start, end, end):
 
-    @pl.when((step == last) | (groups[jnp.minimum(step + 1, last)] != group))
-    def _store() -> None:
-        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+            @pl.when(inside)
+            def _add(rows: Any = rows) -> None:
+                accumulate(x_ref[rows, :], g_ref[rows, :])
+
+            @pl.when(touched & ~inside)
+            def _add_rows(rows: Any = rows, lo: Any = lo) -> None:
+                row = _chunk_rows(lo)
+                valid = (row >= start) & (row < end)
+                accumulate(
+                    jnp.where(valid, x_ref[rows, :], jnp.zeros((), x_ref.dtype)),
+                    jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype)),
+                )
+
+        @pl.when((new | (stop > first)) & ((stop <= first + tile) | (step == last)))
+        def _store() -> None:
+            @pl.when(group >= 2)
+            def _drain() -> None:
+                store(group - 2).wait()
+
+            stage_ref[group % 2] = acc_ref[...].astype(stage_ref.dtype)
+            store(group).start()
+
+    _visit_groups(bounds, offsets, tile, max_len, lambda group: [], visit)
+
+    @pl.when(step == last)
+    def _finish() -> None:
+        for group in range(max(groups - 2, 0), groups):
+            store(group).wait()
 
 
 def _grouped_weight_grad(
@@ -956,7 +1019,6 @@ def _grouped_weight_grad(
     tile = _group_tile(m, k * values.dtype.itemsize + n * grad.dtype.itemsize)
     with jax.enable_x64(False):
         offsets = offsets.astype(jnp.int32)
-        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, True)
         return pl.pallas_call(
             functools.partial(
                 _grouped_weight_grad_kernel,
@@ -967,18 +1029,22 @@ def _grouped_weight_grad(
             name="grouped_weight_grad",
             out_shape=jax.ShapeDtypeStruct((offsets.shape[0] - 1, k, n), dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
-                grid=(steps,),
+                num_scalar_prefetch=2,
+                grid=(pl.cdiv(m, tile),),
                 in_specs=[
-                    pl.BlockSpec((tile, k), _row_block),
-                    pl.BlockSpec((tile, n), _row_block),
+                    pl.BlockSpec((tile, k), _tile_block),
+                    pl.BlockSpec((tile, n), _tile_block),
                 ],
-                out_specs=pl.BlockSpec((None, k, n), _group_block),
-                scratch_shapes=[pltpu.VMEM((k, n), jnp.float32)],
+                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                scratch_shapes=[
+                    pltpu.VMEM((k, n), jnp.float32),
+                    pltpu.VMEM((2, k, n), dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
             ),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
             interpret=interpret,
-        )(offsets, owners, group_ids, tiles, values, grad)
+        )(_tile_groups(offsets, m, tile), offsets, values, grad)
 
 
 def _packed_weight_grad_aligned(
