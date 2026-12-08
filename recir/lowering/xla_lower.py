@@ -13,7 +13,7 @@ import logging
 import operator
 import os
 import weakref
-from typing import Any, Callable, cast, Generator, List, Optional, Set, Tuple
+from typing import Any, Callable, cast, Generator, List, Optional, Sequence, Set, Tuple
 
 import jax  # @manual
 import jax.numpy as jnp  # @manual
@@ -30,6 +30,7 @@ from recir.compiler.batch_dim import (
     propagate_fsdp_sharded_meta,
 )
 from recir.distributed.sharding_spec import get_state_layout
+from recir.lowering.companion import Companion, provide as provide_companion
 from recir.lowering.lowering_utils import (
     ExtractedSubgraph,
     has_meta_kernel,
@@ -559,6 +560,12 @@ class _XLAModule(LazilyBuiltModule):
         # returned by ``_build_*_executable`` prefer this attribute over a
         # fresh JAX cache lookup.
         self._jax_compiled: Optional[Any] = None
+        # Per overlap backward dispatch (`recir.lowering.companion`) whose
+        # gradients this subgraph outputs: gradient index -> output index.
+        self.companion_outputs: dict[int, dict[int, int]] = {}
+        # Per companion key and those output indices: this subgraph and the
+        # companion as one program.
+        self._companion_compiled: dict[Any, Any] = {}
         # Guard so RECIR_DUMP_GRAPHS dumps each subgraph's FX + XLA graph once.
         self._dumped_graphs: bool = False
         self._logged_memory_analysis: bool = False
@@ -1674,6 +1681,35 @@ class _XLAModule(LazilyBuiltModule):
                 return converted
 
             jax_args = tuple(_convert_run_arg(j, a) for j, a in enumerate(run_args))
+            companion, out_indices = self._companion()
+            if companion is not None:
+                key = (companion.key, out_indices)
+                compiled = self._companion_compiled.get(key)
+                if compiled is None:
+                    with gspmd_mesh_context(
+                        runtime_mesh,
+                        runtime_batch_axis_resource,
+                        fsdp_axis_size,
+                        runtime_hybrid_fsdp,
+                    ):
+                        compiled = _compile_with_companion(
+                            jax_fn,
+                            jax_args,
+                            in_shardings,
+                            out_shardings,
+                            donate_argnums,
+                            companion,
+                            out_indices,
+                        )
+                    self._companion_compiled[key] = compiled
+                    logger.info(
+                        "GSPMD: compiled the subgraph with companion %r", companion.key
+                    )
+                jax_out, companion_out = compiled(
+                    *jax_args, *jax.tree.leaves(companion.args)
+                )
+                companion.on_result(companion_out)
+                return self._postprocess_jax_output(jax_out, input_device)
             # First call materializes and stashes the compiled
             # executable so AOT serializers can pick it up (and so
             # subsequent calls bypass JAX's internal compile cache
@@ -1721,6 +1757,16 @@ class _XLAModule(LazilyBuiltModule):
         ):
             lowered: Any = jitted.lower(*example_args)
         return lowered, run
+
+    def _companion(self) -> Tuple[Optional[Companion], Tuple[int, ...]]:
+        """This step's companion of the overlap backward dispatch whose
+        gradients this subgraph outputs, and those outputs' indices."""
+        if len(self.companion_outputs) != 1:
+            return None, ()
+        ((dispatch_id, outputs),) = self.companion_outputs.items()
+        grad_indices = tuple(sorted(outputs))
+        companion = provide_companion(dispatch_id, grad_indices)
+        return companion, tuple(outputs[g] for g in grad_indices)
 
     def forward(self, *args: torch.Tensor, tag: str = "") -> List[torch.Tensor]:
         if self.compiled is not None:
@@ -2101,6 +2147,38 @@ def _alias_family(
     return family
 
 
+def _compile_with_companion(
+    jax_fn: Callable[..., Any],
+    jax_args: Tuple[Any, ...],
+    in_shardings: Sequence[Any],
+    out_shardings: Any,
+    donate_argnums: Tuple[int, ...],
+    companion: Companion,
+    out_indices: Tuple[int, ...],
+) -> Any:
+    """``jax_fn(*jax_args)`` and ``companion`` of its outputs ``out_indices`` as
+    one program, which returns both outputs; ``companion``'s donations carry
+    over."""
+    n = len(jax_args)
+    leaves, tree = jax.tree.flatten(companion.args)
+
+    def combined(*flat: Any) -> Any:
+        out = jax_fn(*flat[:n])
+        grads = tuple(out[i] for i in out_indices)
+        return out, companion.fn(grads, *jax.tree.unflatten(tree, flat[n:]))
+
+    return (
+        jax.jit(
+            combined,
+            in_shardings=(*in_shardings, *companion.in_shardings()),
+            out_shardings=(out_shardings, companion.out_shardings),
+            donate_argnums=(*donate_argnums, *companion.donated_leaves(n)),
+        )
+        .lower(*jax_args, *leaves)
+        .compile()
+    )
+
+
 def _writes_to(node: torch.fx.Node, values: Set[torch.fx.Node]) -> bool:
     """Whether ``node`` may write to one of ``values`` (unknown callables may)."""
     if not values.intersection(node.all_input_nodes):
@@ -2410,4 +2488,29 @@ def partial_lower_xla(
         on_subgraph_extracted=on_subgraph_extracted,
     )
     _annotate_safe_donate_indices(lowered)
+    _mark_companion_outputs(lowered)
     return lowered
+
+
+def _mark_companion_outputs(gm: torch.fx.GraphModule) -> None:
+    """Tell each subgraph which of its outputs feed an ``overlap_graph_break``
+    dispatch (see `recir.lowering.companion`)."""
+    for node in gm.graph.nodes:
+        if not node.meta.get("overlap_graph_break", False):
+            continue
+        grad, dispatch_id, grad_idx = node.args[:3]
+        if not (isinstance(grad, torch.fx.Node) and grad.target is operator.getitem):
+            continue
+        source, output = grad.args[0], grad.args[1]
+        if not (
+            isinstance(source, torch.fx.Node)
+            and source.op == "call_module"
+            and isinstance(source.target, str)
+            and isinstance(dispatch_id, int)
+            and isinstance(grad_idx, int)
+            and isinstance(output, int)
+        ):
+            continue
+        module = getattr(gm, source.target)
+        if isinstance(module, _XLAModule):
+            module.companion_outputs.setdefault(dispatch_id, {})[grad_idx] = output
