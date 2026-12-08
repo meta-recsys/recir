@@ -98,6 +98,7 @@ def rowwise_adagrad_update(
     lr: jax.Array,
     eps: float,
     rounding_key: jax.Array | None = None,
+    table_rows: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Row-wise Adagrad for gradient rows that may repeat; returns (emb, momentum).
 
@@ -107,13 +108,19 @@ def rowwise_adagrad_update(
         emb_tables: [V, D] f32; momentum: [V] f32; lr: f32 scalar.
         rounding_key: int32 scalar, unique per step and device; when given, updated
             weights are stochastically rounded to FP16 values (FP16-trained tables).
+        table_rows: [N] int32, where each gradient row's weights are in ``emb_tables``
+            when that is a window of the table: equal for equal ``rows``. ``rows``
+            still index ``momentum`` and seed the rounding.
     """
     # Traced without x64: under JAX_ENABLE_X64 Python ints become int64
     # constants, which Mosaic will not compare or combine with the kernel's int32s.
     with jax.enable_x64(False):
-        unique_rows, positions, slots, run_offsets = _row_runs(rows)
+        unique_rows, unique_table_rows, positions, slots, run_offsets = _row_runs(
+            rows, table_rows
+        )
         return _batched_rowwise_adagrad_update(
             unique_rows,
+            unique_table_rows,
             positions,
             slots,
             run_offsets,
@@ -129,9 +136,12 @@ def rowwise_adagrad_update(
         )
 
 
-def _row_runs(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Sorted runs of equal rows: (row of each run or -1, position of each entry in run
-    order, run index % 16 per entry, first entry of each run). -1 rows form no run."""
+def _row_runs(
+    rows: jax.Array, table_rows: jax.Array | None = None
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Sorted runs of equal rows: (row of each run or -1, its ``table_rows`` entry or
+    -1 (the row when ``table_rows`` is None), position of each entry in run order,
+    run index % 16 per entry, first entry of each run). -1 rows form no run."""
     n = rows.shape[0]
     key = jnp.where(rows >= 0, rows, jnp.iinfo(jnp.int32).max)
     sorted_rows, positions = jax.lax.sort_key_val(key, jnp.arange(n, dtype=jnp.int32))
@@ -152,15 +162,23 @@ def _row_runs(rows: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Arr
     unique_rows = (
         jnp.full((n,), -1, jnp.int32).at[first].add(sorted_rows + 1, mode="drop")
     )
+    unique_table_rows = (
+        unique_rows
+        if table_rows is None
+        else jnp.full((n,), -1, jnp.int32)
+        .at[first]
+        .add(table_rows[positions] + 1, mode="drop")
+    )
     run_offsets = jnp.minimum(
         jnp.concatenate((run_offsets, jnp.array([n], jnp.int32))), num_valid
     )
-    return unique_rows, positions, run % 16, run_offsets
+    return unique_rows, unique_table_rows, positions, run % 16, run_offsets
 
 
 @functools.partial(jax.jit, static_argnames=["eps", "round_fp16"])
 def _batched_rowwise_adagrad_update(  # noqa: C901
     unique_rows: jax.Array,
+    unique_table_rows: jax.Array,
     positions: jax.Array,
     slots: jax.Array,
     run_offsets: jax.Array,
@@ -201,6 +219,11 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     unique_rows = jnp.pad(
         unique_rows, (0, launched - unique_rows.shape[0]), constant_values=-1
     )
+    unique_table_rows = jnp.pad(
+        unique_table_rows,
+        (0, launched - unique_table_rows.shape[0]),
+        constant_values=-1,
+    )
     run_offsets = jnp.pad(
         run_offsets, (0, launched + 2 * L - run_offsets.shape[0]), constant_values=n
     )
@@ -221,6 +244,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
             pltpu.VMEM((L,), jnp.int32),  # rounding key
             pltpu.VMEM((2 * L,), jnp.int32),  # run offsets of the block
             pltpu.VMEM((L,), jnp.int32),  # table rows of the block
+            pltpu.VMEM((L,), jnp.int32),  # where the block's weights are in the table
             pltpu.VMEM((L,), jnp.int32),  # positions of a chunk
             pltpu.VMEM((L,), jnp.int32),  # slots of a chunk
             pltpu.VMEM((L, emb_dim), grad_out.dtype),  # gradients of a chunk
@@ -233,6 +257,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     )
     def kernel(
         rows_hbm,
+        table_rows_hbm,
         positions_hbm,
         slots_hbm,
         run_offsets_hbm,
@@ -245,6 +270,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
         key_vmem,
         offsets_vmem,
         rows_vmem,
+        table_rows_vmem,
         positions_vmem,
         slots_vmem,
         grad_vmem,
@@ -272,8 +298,10 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                 pltpu.sync_copy(lr_hbm, lr_vmem)
                 pltpu.sync_copy(key_hbm, key_vmem)
                 pltpu.sync_copy(rows_hbm.at[pl.ds(r0, L)], rows_vmem)
+                pltpu.sync_copy(table_rows_hbm.at[pl.ds(r0, L)], table_rows_vmem)
                 rows = plsc.Indices(rows_vmem, ignored_value=-1)
-                pltpu.sync_copy(emb_tables_hbm.at[rows], emb_vmem)
+                table_rows = plsc.Indices(table_rows_vmem, ignored_value=-1)
+                pltpu.sync_copy(emb_tables_hbm.at[table_rows], emb_vmem)
                 pltpu.sync_copy(momentum_hbm.at[rows], momentum_vmem)
 
                 @pl.loop(0, L)
@@ -345,7 +373,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                         emb_vmem[j, cols] = new  # noqa: B023
 
                 momentum_vmem[...] = new_m
-                pltpu.sync_copy(emb_vmem, emb_tables_hbm.at[rows])
+                pltpu.sync_copy(emb_vmem, emb_tables_hbm.at[table_rows])
                 pltpu.sync_copy(momentum_vmem, momentum_hbm.at[rows])
 
         _inner()
@@ -354,6 +382,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     momentum_ref = jax.new_ref(momentum)
     kernel(
         unique_rows,
+        unique_table_rows,
         positions,
         slots,
         run_offsets,
