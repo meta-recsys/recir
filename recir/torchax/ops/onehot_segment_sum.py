@@ -311,15 +311,53 @@ def onehot_window_segment_sum(values: Any, segment_ids: Any, num_segments: int) 
     )
 
 
+def _onehot_gather_rows(table: Any, ids: Any) -> Any:
+    num_segments, d = table.shape
+    n = ids.shape[0]
+    rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
+    segments = pl.cdiv(num_segments, 128) * 128
+    ids = ids.astype(jnp.int32)
+    ids = jnp.where(ids < 0, ids + num_segments, ids)
+    ids = jnp.pad(ids, (0, rows - n), constant_values=-1).reshape(1, rows)
+    terms = _bf16_terms(jnp.pad(table, ((0, segments - num_segments), (0, 0))))
+
+    def kernel(ids_ref: Any, *refs: Any) -> None:
+        *term_refs, out_ref = refs
+        # A one-hot row needs its id along the lanes.
+        column = jnp.transpose(jnp.broadcast_to(ids_ref[...], (8, _BLOCK_ROWS)))
+        segment = jax.lax.broadcasted_iota(jnp.int32, (_BLOCK_ROWS, segments), 1)
+        onehot = (segment == column[:, :1]).astype(jnp.bfloat16)
+        total = jnp.dot(onehot, term_refs[0][...], preferred_element_type=jnp.float32)
+        for term_ref in term_refs[1:]:
+            total += jnp.dot(onehot, term_ref[...], preferred_element_type=jnp.float32)
+        in_range = (column[:, :1] >= 0) & (column[:, :1] < num_segments)
+        out_ref[...] = jnp.where(in_range, total, jnp.float32(jnp.nan))
+
+    with jax.enable_x64(False):
+        out = pl.pallas_call(
+            kernel,
+            name="onehot_gather_rows",
+            out_shape=jax.ShapeDtypeStruct((n, d), jnp.float32),
+            grid=(rows // _BLOCK_ROWS,),
+            in_specs=[pl.BlockSpec((1, _BLOCK_ROWS), lambda r: (0, r))]
+            + [pl.BlockSpec((segments, d), lambda r: (0, 0))] * len(terms),
+            out_specs=pl.BlockSpec((_BLOCK_ROWS, d), lambda r: (r, 0)),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        )(ids, *terms)
+    return out.astype(table.dtype)
+
+
 def onehot_gather(table: Any, ids: Any) -> Any:
     """``table[ids]`` for a [segments, D] table of at most 512 rows and 1-D ids.
 
     Each output row equals its table row bit for bit (a -0.0 entry reads as
     +0.0). Negative ids count from the end; ids outside ``[-segments,
-    segments)`` give NaN rows, as ``jnp.take``'s default fill mode does. The
-    kernel writes the rows transposed, [D, N], so that it reads the ids
-    lane-dense.
+    segments)`` give NaN rows, as ``jnp.take``'s default fill mode does. Rows of
+    128 or more values are written as they are; narrower ones transposed,
+    [D, N], which keeps the stores lane-dense, and transposed back by XLA.
     """
+    if table.shape[1] >= 128:
+        return _onehot_gather_rows(table, ids)
     num_segments, d = table.shape
     n = ids.shape[0]
     rows = pl.cdiv(max(n, 1), _BLOCK_ROWS) * _BLOCK_ROWS
