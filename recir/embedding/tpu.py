@@ -628,6 +628,49 @@ def _sparsecore_prefix(override_id: int) -> str:
     return f"{_SPARSECORE_PREFIX}_{override_id}"
 
 
+def _bf16_gradients(gm: torch.fx.GraphModule, bwd_prefix: str) -> None:
+    """Hand the SparseCore backward a bf16 gradient where the traced one is a bf16
+    gradient cast up to f32: the model casts the f32 lookup output to bf16, so
+    autograd casts that cast's gradient back. The exchange sums in f32, so the
+    update is the same, and the gradients are written, stacked and sorted at half
+    the bytes."""
+    casts = (
+        torch.ops.aten._to_copy.default,
+        torch.ops.prims.convert_element_type.default,
+    )
+    for marker in list(gm.graph.nodes):
+        if not (
+            marker.op == "call_function"
+            and marker.target is torch.ops.recir.mark_boundary.default
+            and isinstance(marker.args[1], str)
+            and marker.args[1].startswith(bwd_prefix)
+        ):
+            continue
+        cast = marker.args[0]
+        if not (
+            isinstance(cast, torch.fx.Node)
+            and cast.op == "call_function"
+            and cast.target in casts
+            and len(cast.users) == 1
+        ):
+            continue
+        source = cast.args[0]
+        out_val, in_val = cast.meta.get("val"), getattr(source, "meta", {}).get("val")
+        if not (
+            isinstance(out_val, torch.Tensor)
+            and isinstance(in_val, torch.Tensor)
+            and out_val.dtype == torch.float32
+            and in_val.dtype == torch.bfloat16
+            and out_val.shape == in_val.shape
+        ):
+            continue
+        marker.replace_input_with(cast, source)
+        marker.meta["val"] = in_val
+        marker.meta.pop("tensor_meta", None)
+        gm.graph.erase_node(cast)
+    gm.recompile()
+
+
 def _sparsecore_state_dict_hook(
     module: "TPUSparseArch",
     state_dict: Dict[str, Any],
@@ -856,6 +899,7 @@ class TPUSparseArchDispatcher:
                     [k for i, k in enumerate(sc_keys) if i not in grad_indices],
                 )
             sparsecore.expect_gradients(grad_indices)
+            _bf16_gradients(gm, bwd_prefix)
 
             def _host_ids(
                 values: torch.Tensor,

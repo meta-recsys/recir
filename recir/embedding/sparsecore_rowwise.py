@@ -235,15 +235,16 @@ def _take_rows(table: jax.Array, index: jax.Array) -> jax.Array:
     return table[jnp.pad(index, (0, pad))][:n]
 
 
-def _stack_rows(parts: Sequence[jax.Array], fill: Any) -> jax.Array:
-    """``parts`` concatenated along rows, each padded with ``fill`` to whole 8-row
-    tiles and the last one to a multiple of `_GATHER_BLOCK` rows in all. XLA
-    concatenates at an unaligned row by shifting every row of the later parts."""
+def _stack_rows(parts: Sequence[jax.Array], fill: Any, tile: int = 8) -> jax.Array:
+    """``parts`` concatenated along rows, each padded with ``fill`` to whole
+    ``tile``-row tiles and the last one to a multiple of `_GATHER_BLOCK` rows in
+    all. XLA concatenates at an unaligned row by shifting every row of the later
+    parts."""
     out, total = [], 0
     for k, part in enumerate(parts):
         total += part.shape[0]
         if k < len(parts) - 1:
-            pad = -total % 8
+            pad = -total % tile
         else:
             pad = _round_up(max(total, 1), _GATHER_BLOCK) - total
         total += pad
@@ -1723,7 +1724,9 @@ class SparseCoreRowwiseTables:
                 )
             else:
                 send = jnp.zeros((world * cap + 1, dim), jnp.float32)
-                send = send.at[dest].add(self._grad_scale * g, indices_are_sorted=True)
+                send = send.at[dest].add(
+                    self._grad_scale * g.astype(jnp.float32), indices_are_sorted=True
+                )
                 send = send[:-1].astype(transfer)
             recv = _send_to_owners(send, send_rows, world, cap, axis, ragged)
             recv = recv.reshape(recv.shape[0], dim)
@@ -1775,9 +1778,18 @@ class SparseCoreRowwiseTables:
             sorted_grads, sorted_dest = {}, {}
             for features, group in groups.items():
                 splits = np.cumsum([grads[f].shape[0] for f in features])[:-1]
-                g = _stack_rows([grads[f].astype(jnp.float32) for f in features], 0.0)
+                # bf16 gradients (the f32 lookup output cast to bf16 in the
+                # model) stay bf16 until the segment sums, which add in f32.
+                parts = [grads[f] for f in features]
+                dtype = (
+                    jnp.bfloat16
+                    if all(p.dtype == jnp.bfloat16 for p in parts)
+                    else jnp.float32
+                )
+                tile = 16 if dtype == jnp.bfloat16 else 8
+                g = _stack_rows([p.astype(dtype) for p in parts], 0.0, tile)
                 slots = {
-                    s: _stack_rows(jnp.split(dest[s], splits), world * caps[s])
+                    s: _stack_rows(jnp.split(dest[s], splits), world * caps[s], tile)
                     for s in group
                 }
                 if len(group) == 2 and sorted_segment_sum_enabled():
