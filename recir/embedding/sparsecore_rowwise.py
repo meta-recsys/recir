@@ -67,6 +67,8 @@ _SPARSECORE_TENSOR_BYTES: int = 16 * 2**30
 _GATHER_BLOCK: int = 512
 # Rows per block of `sorted_segment_sum`.
 _SEGMENT_ROWS: int = 512
+# Prefetched host inputs kept for lookups, at most.
+_MAX_PREFETCHED: int = 32
 
 
 def _jte() -> Tuple[Any, Any, Any, Any]:
@@ -691,8 +693,9 @@ class SparseCoreRowwiseTables:
         self._layout: Dict[str, Tuple[int, int, int]] = {}
         self._host_blocks: Dict[Tuple[str, str], np.ndarray] = {}
         self._pool = ThreadPoolExecutor(2 * self._local_devices)
-        # Host inputs started by `prefetch`, with the ids they are built from;
-        # `prefetch` runs on another thread than `lookup`. Bounded by
+        # Host inputs started by `prefetch`, with the ids they are built from and
+        # the producer's step for them, if it said; `prefetch` runs on another
+        # thread than `lookup`. Bounded by
         # `_preproc_lookahead`.
         self._prefetcher: Optional[ThreadPoolExecutor] = None
         self._prefetched: List[
@@ -700,8 +703,11 @@ class SparseCoreRowwiseTables:
                 Dict[str, np.ndarray],
                 Dict[str, Tuple[np.ndarray, np.ndarray]],
                 Future[_HostInputs],
+                Optional[int],
             ]
         ] = []
+        # The producer's first step without data, once it said (`end_prefetch`).
+        self._prefetch_end: Optional[int] = None
         self._prefetch_lock = threading.Lock()
         # Collects the exchange layouts the pool builds for the backward.
         self._collector: Optional[ThreadPoolExecutor] = None
@@ -1196,10 +1202,14 @@ class SparseCoreRowwiseTables:
             sizes[f] = (n, _round_up(n, 8 * self._num_sc))
         return sizes
 
-    def prefetch(self, host_ids: Dict[str, np.ndarray]) -> None:
+    def prefetch(
+        self, host_ids: Dict[str, np.ndarray], step: Optional[int] = None
+    ) -> None:
         """Start building ``lookup``'s host inputs for ``host_ids`` on a worker;
         the ``lookup`` of the same arrays then waits for them rather than
         building them itself. Does nothing for sizes no lookup has seen yet.
+        ``step``: the producer's step for ``host_ids``, if it numbers them; its
+        steps come in order.
         """
         sizes = self._sizes(host_ids)
         program = self._programs.get(tuple(sorted(sizes.items())))
@@ -1218,16 +1228,24 @@ class SparseCoreRowwiseTables:
                 build = self._remote_host_inputs
             future = self._prefetcher.submit(build, host_ids, sizes, specs, exchange)
             # An entry holds its ids, so their memory cannot be reused by other
-            # ids while it can still match a lookup. The entries that can still
-            # match are the step being looked up and every step the producer
-            # has run ahead of it.
-            # Never fewer than the three this has always kept, and one per
-            # step the producer may run ahead when that is more.
-            keep = max(2, _preproc_lookahead())
+            # ids while it can still match a lookup. Without steps, the entries
+            # that can still match are the step being looked up and every step
+            # the producer may run ahead of it, never fewer than the three this
+            # has always kept. With steps, a lookup drops the entries up to its
+            # own (`_take_prefetched`), so those left are the producer's
+            # lookahead; the bound only guards against entries that never match.
+            keep = max(2, _preproc_lookahead()) if step is None else _MAX_PREFETCHED - 1
             self._prefetched = [
                 *self._prefetched[-keep:],
-                (host_ids, _edge_ids(host_ids), future),
+                (host_ids, _edge_ids(host_ids), future, step),
             ]
+
+    def end_prefetch(self, step: int) -> None:
+        """The producer has no data for ``step`` and later steps: no ``prefetch``
+        will come for them."""
+        with self._prefetch_lock:
+            if self._prefetch_end is None or step < self._prefetch_end:
+                self._prefetch_end = step
 
     def _take_prefetched(
         self, host_ids: Dict[str, np.ndarray]
@@ -1236,14 +1254,19 @@ class SparseCoreRowwiseTables:
             match = next(
                 (
                     i
-                    for i, (ids, edges, _) in enumerate(self._prefetched)
+                    for i, (ids, edges, _, _) in enumerate(self._prefetched)
                     if _same_arrays(ids, host_ids) and _same_edge_ids(edges, host_ids)
                 ),
                 None,
             )
             if match is None:
                 return None
-            _, _, future = self._prefetched.pop(match)
+            _, _, future, step = self._prefetched.pop(match)
+            if step is not None:
+                # Entries of this step or earlier ones can no longer match.
+                self._prefetched = [
+                    e for e in self._prefetched if e[3] is None or e[3] > step
+                ]
         return future.result()
 
     def lookup(self, host_ids: Dict[str, np.ndarray]) -> List[jax.Array]:
