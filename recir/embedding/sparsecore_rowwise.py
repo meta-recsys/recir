@@ -1328,6 +1328,9 @@ class SparseCoreRowwiseTables:
             chunk_array = jax.make_array_from_process_local_data(
                 sharding, local, (self._world * chunk, dim)
             )
+            # The transfer reads `local` after the call returns, and the next
+            # chunk overwrites it.
+            chunk_array.block_until_ready()
             for sub in self._subs[table]:
                 _, import_ = self._block_programs(sub.stack, dim, chunk, values.dtype)
                 ranges = jnp.asarray(
