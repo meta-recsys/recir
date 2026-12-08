@@ -16,18 +16,22 @@ import unittest
 import unittest.mock
 from types import SimpleNamespace
 from typing import Any, List, NamedTuple, Tuple
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from recir.embedding import sparsecore_rowwise
 from recir.embedding.sparsecore_rowwise import (
     _device_inputs,
     _exchange_layout,
     _ExchangeInputs,
     _GATHER_BLOCK,
     _HostInputs,
+    _owner_sizes,
     _SEGMENT_ROWS,
+    _send_to_owners,
     _sort_pair,
     _split_table,
     _stack_rows,
@@ -194,6 +198,33 @@ class ExchangeLayoutTest(unittest.TestCase):
             fill,
         )
 
+    def test_rows_out_of_owner_order_are_refused(self) -> None:
+        """`_send_to_owners` sends an owner the first `counts[owner]` slots of
+        its block, which is only the right set while each owner's rows sit in
+        a dense prefix of it. That holds because `rows` comes back ascending.
+
+        If it ever stopped, the ragged send would still carry the right COUNT
+        of rows per owner and silently carry the wrong ones -- and the padded
+        path, which is the default and all the CPU tests exercise, would stay
+        correct. So the layout has to refuse it rather than compute it.
+        """
+        sub = _SubTable("t@0", "t", 0, 700)
+        parts, _ = self._parts(sub)
+        real = sparsecore_rowwise._unique_inverse
+
+        def shuffled(phys: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            rows, row_of = real(phys)
+            order = np.argsort(-rows)  # descending: owner stops ascending
+            back = np.empty_like(order)
+            back[order] = np.arange(order.size)
+            return rows[order], back[row_of]
+
+        with mock.patch.object(
+            sparsecore_rowwise, "_unique_inverse", side_effect=shuffled
+        ):
+            with self.assertRaises(AssertionError):
+                _exchange_layout(parts, _LAYOUT, _WORLD, _NUM_SC, cap=8)
+
     def test_overflow_is_refused(self) -> None:
         sub = _SubTable("t@0", "t", 0, 1000)
         ids = np.arange(0, 640, 16)  # every id lands on one owner under _LAYOUT
@@ -224,6 +255,67 @@ class SplitTableTest(unittest.TestCase):
                 self.assertLessEqual(sub.rows, _SUB_TABLE_MAX_ROWS)
                 device_rows = -(-sub.rows // world) + 8 * _NUM_SC
                 self.assertLessEqual(device_rows * dim * 4, 16 * 2**30)
+
+
+class SendToOwnersTest(unittest.TestCase):
+    """XLA:CPU has no ragged all-to-all: on CPU, the rows placed by the sizes the
+    ragged transfer is given stand in for it."""
+
+    def setUp(self) -> None:
+        self.cap, dim = 12, 8
+        self.mesh = Mesh(np.array(jax.devices()[:_WORLD]), ("x",))
+        rng = np.random.default_rng(0)
+        counts = rng.integers(0, self.cap + 1, size=(_WORLD, _WORLD))
+        counts[0, 1], counts[2, 3] = 0, self.cap
+        self.counts = counts
+        self.send = np.zeros((_WORLD, _WORLD * self.cap, dim), np.float32)
+        send_rows = np.full((_WORLD, _WORLD * self.cap), -1, np.int32)
+        for d in range(_WORLD):
+            for owner in range(_WORLD):
+                rows = slice(owner * self.cap, owner * self.cap + counts[d, owner])
+                self.send[d, rows] = rng.standard_normal((counts[d, owner], dim))
+                send_rows[d, rows] = np.arange(counts[d, owner])
+        sharding = NamedSharding(self.mesh, P("x"))
+        self.args = (
+            jax.device_put(self.send.reshape(-1, dim), sharding),
+            jax.device_put(send_rows.reshape(-1), sharding),
+        )
+
+    def _run(self, fn: Any) -> Any:
+        mapped = jax.shard_map(
+            fn,
+            mesh=self.mesh,
+            in_specs=(P("x"), P("x")),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+        return jax.tree.map(np.asarray, jax.jit(mapped)(*self.args))
+
+    def test_sizes_are_the_rows_each_owner_gets(self) -> None:
+        sizes, recv_sizes = self._run(
+            lambda s, r: _owner_sizes(r, _WORLD, self.cap, "x")
+        )
+        np.testing.assert_array_equal(sizes.reshape(_WORLD, _WORLD), self.counts)
+        np.testing.assert_array_equal(recv_sizes.reshape(_WORLD, _WORLD), self.counts.T)
+
+    def test_rows_placed_by_the_sizes_are_the_padded_transfer(self) -> None:
+        cap = self.cap
+        padded = self._run(
+            lambda s, r: _send_to_owners(s, r, _WORLD, cap, "x", False)
+        ).reshape(_WORLD, _WORLD * cap, -1)
+        placed = np.zeros_like(padded)
+        for owner in range(_WORLD):
+            for d in range(_WORLD):
+                n = self.counts[d, owner]
+                placed[owner, d * cap : d * cap + n] = self.send[
+                    d, owner * cap : owner * cap + n
+                ]
+        np.testing.assert_array_equal(placed, padded)
+        if jax.default_backend() == "tpu":
+            ragged = self._run(
+                lambda s, r: _send_to_owners(s, r, _WORLD, cap, "x", True)
+            )
+            np.testing.assert_array_equal(ragged.reshape(padded.shape), padded)
 
 
 class _Variables(NamedTuple):
