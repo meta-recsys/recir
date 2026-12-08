@@ -18,6 +18,7 @@ from recir.ops.eager_dispatch import (
     _dispatch_bwd,
     dispatch_output_sources,
     install_graph_break_dispatch,
+    notify_dispatch_end,
     notify_dispatch_outputs,
     observe_dispatch_outputs,
 )
@@ -186,16 +187,20 @@ class TestOverride(unittest.TestCase):
             register_backward=False,
         )
         seen = []
-        observe_dispatch_outputs(producer, lambda outputs: seen.append(outputs))
+        observe_dispatch_outputs(
+            producer, lambda outputs, step: seen.append((outputs, step))
+        )
         early = [torch.ones(3), torch.ones(3), torch.zeros(3)]
-        notify_dispatch_outputs(producer, early)
+        notify_dispatch_outputs(producer, early, 5)
+        notify_dispatch_end(producer, 9)
+        notify_dispatch_end(consumer, 9)
         result, _ = gm(torch.ones(3))
 
         self.assertEqual(
             [(producer, 2), (producer, 0)], dispatch_output_sources(gm, consumer)
         )
         self.assertIsNone(dispatch_output_sources(gm, producer))
-        self.assertEqual([early], seen)
+        self.assertEqual([(early, 5), (None, 9)], seen)
         self.assertTrue(torch.equal(result, torch.full((3,), 8.0)))
 
     def test_install_without_backward_removes_backward_markers(self):
