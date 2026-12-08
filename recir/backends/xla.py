@@ -18,6 +18,7 @@ from recir.lowering.device_state import DeviceStateManager
 from recir.lowering.xla_device_state import XLADeviceStateManager
 from recir.lowering.xla_lower import partial_lower_xla
 from recir.passes.concat_row_sums import split_concat_row_sums as _split_concat_row_sums
+from recir.passes.embedding_sums import fuse_embedding_sums as _fuse_embedding_sums
 from recir.passes.fsdp_collectives import (
     bucket_grad_reduce_scatters as _bucket_grad_reduce_scatters,
     merge_backward_gathers as _merge_backward_gathers,
@@ -76,15 +77,20 @@ class XLAGSPMDBackend(_XLABackendBase):
         *,
         dump_hlo: bool = False,
         split_concat_row_sums: bool = False,
+        fuse_embedding_sums: bool = False,
         optimize_passes: Optional[Sequence[GraphPatch]] = None,
         **kwargs: Any,
     ) -> None:
-        if split_concat_row_sums:
+        if split_concat_row_sums or fuse_embedding_sums:
             if optimize_passes is not None:
                 raise ValueError(
-                    "split_concat_row_sums requires default optimize_passes"
+                    "split_concat_row_sums and fuse_embedding_sums require default "
+                    "optimize_passes"
                 )
-            optimize_passes = (_split_concat_row_sums,)
+            optimize_passes = (
+                *((_split_concat_row_sums,) if split_concat_row_sums else ()),
+                *((_fuse_embedding_sums,) if fuse_embedding_sums else ()),
+            )
         super().__init__(dump_hlo=dump_hlo, optimize_passes=optimize_passes, **kwargs)
         self._fsdp_axis_size: Optional[int] = None
 

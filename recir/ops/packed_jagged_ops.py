@@ -29,12 +29,32 @@ _LIB.define(
 _LIB.define(
     "packed_jagged_add_backward(Tensor grad, Tensor bias, Tensor offsets, int max_len) -> (Tensor, Tensor)"
 )
+_LIB.define("gather_rows_sum(Tensor[] tables, Tensor[] indices) -> Tensor")
 _LIB.define(
     "packed_position_add(Tensor values, Tensor position, Tensor time, Tensor position_indices, Tensor time_indices, Tensor offsets, int max_len) -> Tensor"
 )
 _LIB.define(
     "packed_position_add_backward(Tensor grad, Tensor values, Tensor position, Tensor time, Tensor position_indices, Tensor time_indices, Tensor offsets, int max_len) -> (Tensor, Tensor, Tensor)"
 )
+
+
+def _gather_rows_sum(
+    tables: list[torch.Tensor], indices: list[torch.Tensor]
+) -> torch.Tensor:
+    out = torch.nn.functional.embedding(indices[0], tables[0])
+    for table, index in zip(tables[1:], indices[1:]):
+        out = out + torch.nn.functional.embedding(index, table)
+    return out
+
+
+_LIB.impl("gather_rows_sum", _gather_rows_sum, "CompositeExplicitAutograd")
+
+
+@torch.library.register_fake("recir::gather_rows_sum")
+def _gather_rows_sum_fake(
+    tables: list[torch.Tensor], indices: list[torch.Tensor]
+) -> torch.Tensor:
+    return tables[0].new_empty((*indices[0].shape, tables[0].shape[1]))
 
 
 def _position_add(
