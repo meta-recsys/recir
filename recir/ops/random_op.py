@@ -126,3 +126,41 @@ def _stochastic_round_fp16_meta(
     value: torch.Tensor, counter: torch.Tensor, seed: torch.Tensor
 ) -> torch.Tensor:
     return torch.empty_like(value, dtype=torch.float16)
+
+
+# ``recir::dropout_seed_marker`` stands in, at trace time, for the seed of a
+# dropout that a fused kernel draws itself; ``DropoutPRNGTransform`` numbers it
+# with the Bernoulli draws and rewrites it to ``recir::dropout_seed``, which
+# derives an int32 seed from the step counter, the site and the base seed the
+# same way for every step.
+_LIB.define("dropout_seed_marker(Tensor anchor) -> Tensor")
+_LIB.define("dropout_seed(Tensor counter, int site, int base_seed) -> Tensor")
+
+
+def _dropout_seed_marker_fallback(anchor: torch.Tensor) -> torch.Tensor:
+    return torch.zeros((), dtype=torch.int32, device=anchor.device)
+
+
+def _dropout_seed_fallback(
+    counter: torch.Tensor, site: int, base_seed: int
+) -> torch.Tensor:
+    mixed = (base_seed * 0x9E3779B1 + int(counter) * 0x85EBCA6B + site) % (2**31)
+    return torch.tensor(mixed, dtype=torch.int32, device=counter.device)
+
+
+_LIB.impl(
+    "dropout_seed_marker", _dropout_seed_marker_fallback, "CompositeExplicitAutograd"
+)
+_LIB.impl("dropout_seed", _dropout_seed_fallback, "CompositeExplicitAutograd")
+
+
+@torch.library.register_fake("recir::dropout_seed_marker")
+def _dropout_seed_marker_meta(anchor: torch.Tensor) -> torch.Tensor:
+    return torch.empty((), dtype=torch.int32, device=anchor.device)
+
+
+@torch.library.register_fake("recir::dropout_seed")
+def _dropout_seed_meta(
+    counter: torch.Tensor, site: int, base_seed: int
+) -> torch.Tensor:
+    return torch.empty((), dtype=torch.int32, device=counter.device)

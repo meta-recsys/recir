@@ -41,8 +41,17 @@ class _M(torch.nn.Module):
         return F.dropout(y, p=0.1, training=True).sum()
 
 
-def _trace() -> tuple[fx.GraphModule, list[str]]:
-    m = _M()
+class _WithSeed(_M):
+    """A fused kernel's seed between two dropouts."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.dropout(self.lin(x), p=0.1, training=True)
+        seed = torch.ops.recir.dropout_seed_marker(y)
+        return F.dropout(y, p=0.1, training=True).sum() + seed
+
+
+def _trace(module: type[_M] = _M) -> tuple[fx.GraphModule, list[str]]:
+    m = module()
     params = dict(m.named_parameters(remove_duplicate=False))
     buffers = dict(m.named_buffers(remove_duplicate=False))
 
@@ -109,6 +118,49 @@ class TestDropoutPRNGSmoke(TestCase):
         for n in keyed:
             self.assertIn("val", n.meta)
             self.assertFalse(n.meta.get("xla_graph_break", False))
+
+    def test_seed_marker_is_numbered_with_the_draws(self) -> None:
+        gm, _ = _trace(_WithSeed)
+        DropoutPRNGTransform(
+            counter_fqn="_lr_iter_buffer", base_seed=5
+        ).finalize_compiled_graph(gm)
+
+        after = _targets(gm)
+        self.assertFalse(any("dropout_seed_marker" in t for t in after), after)
+        counter = next(
+            n
+            for n in gm.graph.nodes
+            if n.op == "placeholder" and n.meta.get("fqn") == "_lr_iter_buffer"
+        )
+        sites = [
+            (str(n.target), n.args[3] if "bernoulli" in str(n.target) else n.args[1])
+            for n in gm.graph.nodes
+            if n.op == "call_function"
+            and ("bernoulli_keyed" in str(n.target) or "dropout_seed" in str(n.target))
+        ]
+        self.assertEqual(
+            sites,
+            [
+                ("recir.bernoulli_keyed.default", 0),
+                ("recir.dropout_seed.default", 1),
+                ("recir.bernoulli_keyed.default", 2),
+            ],
+        )
+        seed = next(
+            n for n in gm.graph.nodes if str(n.target) == "recir.dropout_seed.default"
+        )
+        self.assertEqual(seed.args, (counter, 1, 5))
+        self.assertIn("val", seed.meta)
+
+    def test_dropout_seed_depends_on_counter_and_site(self) -> None:
+        from recir.torchax.ops.jrandom import _jdropout_seed
+
+        seeds = {
+            int(_jdropout_seed(jnp.asarray(c, jnp.int64), s, 0))
+            for c in (0, 1)
+            for s in (0, 1)
+        }
+        self.assertEqual(len(seeds), 4)
 
     def test_no_counter_raises_rather_than_degrading(self) -> None:
         gm, _ = _trace()
