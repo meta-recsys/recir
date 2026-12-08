@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
+from recir.ops.pallas.prefix_sums import int32_cumsum
 
 _LANES = 16
 # Bits of a packed position (`position_slots`); its slot goes above them.
@@ -154,7 +155,7 @@ def _row_runs(
     starts = (jnp.arange(n, dtype=jnp.int32) < num_valid) & jnp.concatenate(
         (jnp.ones((1,), jnp.bool_), sorted_rows[1:] != sorted_rows[:-1])
     )
-    run = jnp.cumsum(starts, dtype=jnp.int32) - 1
+    run = int32_cumsum(starts.astype(jnp.int32)).astype(jnp.int32) - 1
     # Added once from each run's first entry onto the fill values: libtpu offloads
     # scatter-adds, not scatters, to SparseCore, and a gather by run would read
     # entry n - 1 for every run past the last, which SparseCore serializes.
