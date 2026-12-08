@@ -361,6 +361,12 @@ def _exchange_layout(
             f"[sparsecore] a device sends {int(counts.max())} unique rows to one owner, "
             f"more than the exchange buffer's {cap}; raise RECIR_SPARSECORE_EXCHANGE_CAP_SCALE"
         )
+    # `_send_to_owners` sends an owner the first `counts[owner]` slots of its
+    # block, so an owner's rows have to occupy a dense prefix of it. They do
+    # because `rows` is ascending and so `owner` is non-decreasing; a layout
+    # that ever assigns slots out of owner order would still send the right
+    # count of rows, but the wrong ones.
+    assert np.all(np.diff(owner) >= 0), "exchange rows are not grouped by owner"
     j = np.arange(rows.size) - (np.cumsum(counts) - counts)[owner]
     send_rows = np.full((world, cap), -1, np.int32)
     send_rows[owner, j] = rows % per_device
@@ -521,6 +527,43 @@ def host_arrays(
         list(exchange[0]), [f.result() for f in layouts], local
     )
     return csr, stats, slots, dest, send_rows, fill
+
+
+def _send_to_owners(
+    send: jax.Array,
+    send_rows: jax.Array,
+    world: int,
+    cap: int,
+    axis: str,
+    ragged: bool,
+) -> jax.Array:
+    """Each owner's [cap, dim] block of the send buffer, received as [world * cap,
+    dim] in sender order. Ragged, only an owner's rows travel: they come first in
+    its block (``send_rows`` is -1 after them), and the rest of the receiver's
+    block stays zero, as the padded transfer leaves it."""
+    if not ragged:
+        return jax.lax.all_to_all(send.reshape(world, cap, -1), axis, 0, 0).reshape(
+            world * cap, -1
+        )
+    sizes, recv_sizes = _owner_sizes(send_rows, world, cap, axis)
+    me = jax.lax.axis_index(axis).astype(jnp.int32)
+    return jax.lax.ragged_all_to_all(
+        send,
+        jnp.zeros_like(send),
+        jnp.arange(world, dtype=jnp.int32) * cap,
+        sizes,
+        jnp.full((world,), me * cap, jnp.int32),
+        recv_sizes,
+        axis_name=axis,
+    )
+
+
+def _owner_sizes(
+    send_rows: jax.Array, world: int, cap: int, axis: str
+) -> Tuple[jax.Array, jax.Array]:
+    """(the rows this device sends each owner, the rows each device sends it)."""
+    sizes = jnp.sum(send_rows.reshape(world, cap) >= 0, axis=1, dtype=jnp.int32)
+    return sizes, jax.lax.all_to_all(sizes.reshape(world, 1), axis, 0, 0).reshape(world)
 
 
 def _keep_formats(tree: Any) -> Any:
@@ -936,6 +979,7 @@ class SparseCoreRowwiseTables:
             if os.environ.get("RECIR_RINGSHIFT_EXCHANGE_BF16", "0") == "1"
             else jnp.float32
         )
+        ragged = os.environ.get("RECIR_SPARSECORE_RAGGED_EXCHANGE", "0") == "1"
 
         def exchange_update(
             stack: str,
@@ -961,13 +1005,13 @@ class SparseCoreRowwiseTables:
                 send = jnp.zeros((world * cap + 1, dim), jnp.float32)
                 send = send.at[dest].add(self._grad_scale * g, indices_are_sorted=True)
                 send = send[:-1].astype(transfer)
-            recv = jax.lax.all_to_all(send.reshape(world, cap, dim), axis, 0, 0)
+            recv = _send_to_owners(send, send_rows, world, cap, axis, ragged)
             recv_rows = jax.lax.all_to_all(
                 send_rows.reshape(world, cap), axis, 0, 0
             ).reshape(-1)
             return rowwise_adagrad_update(
                 recv_rows,
-                recv.reshape(-1, dim).astype(jnp.float32),
+                recv.astype(jnp.float32),
                 table,
                 mom,
                 lr,
