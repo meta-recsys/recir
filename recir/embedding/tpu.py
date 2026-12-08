@@ -897,6 +897,12 @@ class TPUSparseArchDispatcher:
             None if dispatch_id is None else dispatch_output_sources(gm, dispatch_id)
         )
         if sources is None or len(sources) != 2 or sources[0][0] != sources[1][0]:
+            if sparsecore.needs_prefetch:
+                raise RuntimeError(
+                    "[in_graph] RECIR_UVM=window needs the SparseCore lookup ids "
+                    "prefetched, from another graph break's outputs; here they come "
+                    "from the graph"
+                )
             logger.info(
                 "[in_graph] SparseCore lookup ids come from the graph; no prefetch"
             )
