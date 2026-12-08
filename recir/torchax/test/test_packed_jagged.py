@@ -1225,6 +1225,43 @@ class PackedJaggedTest(unittest.TestCase):
             )
         self.assertEqual(exported.mlir_module().count("tpu_custom_call"), 2)
 
+    def test_pallas_groups_across_tiles(self) -> None:
+        rng = np.random.default_rng(29)
+        # Three 2048-row tiles: empty groups first, in the middle and last,
+        # several groups in one tile, a truncated group spanning a whole tile,
+        # and unused capacity after the last group.
+        lengths = np.array([0, 0, 5, 700, 0, 1, 2600, 3, 0, 40, 900, 0, 0])
+        offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+        rows, k, n, max_len = 4700, 8, 6, 1500
+        x = rng.normal(size=(rows, k)).astype(np.float32)
+        w = rng.normal(size=(len(lengths), k, n)).astype(np.float32)
+        bias = rng.normal(size=(len(lengths), n)).astype(np.float32)
+        grad = rng.normal(size=(rows, n)).astype(np.float32)
+        want = np.zeros((rows, n))
+        want_dx = np.zeros((rows, k))
+        want_dw = np.zeros(w.shape)
+        want_db = np.zeros(bias.shape)
+        for group, start in enumerate(offsets[:-1]):
+            valid = slice(start, start + min(lengths[group], max_len))
+            want[valid] = x[valid].astype(np.float64) @ w[group] + bias[group]
+            want_dx[valid] = grad[valid].astype(np.float64) @ w[group].T
+            want_dw[group] = x[valid].T.astype(np.float64) @ grad[valid]
+            want_db[group] = grad[valid].sum(0)
+        jx, jw, jb, jo = (jnp.asarray(a) for a in (x, w, bias, offsets))
+        got = _packed_bmm_add(jx, jw, jb, jo, max_len, interpret=True)
+        dx, dw, db = _packed_bmm_add_backward(
+            jnp.asarray(grad), jx, jw, jb, jo, max_len, interpret=True
+        )
+        for actual, expected in (
+            (got, want),
+            (dx, want_dx),
+            (dw, want_dw),
+            (db, want_db),
+        ):
+            np.testing.assert_allclose(
+                np.asarray(actual), expected, rtol=1e-5, atol=2e-5
+            )
+
     def test_inverse_gather_values_and_adjoint(self) -> None:
         offsets = jnp.asarray([0, 0, 3, 3, 132, 141, 141], jnp.int32)
         rng = np.random.default_rng(23)
