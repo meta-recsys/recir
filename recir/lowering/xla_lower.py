@@ -10,9 +10,10 @@ import ctypes
 import functools
 import gc
 import logging
+import operator
 import os
 import weakref
-from typing import Any, Callable, Generator, List, Optional, Tuple
+from typing import Any, Callable, Generator, List, Optional, Set, Tuple
 
 import jax  # @manual
 import jax.numpy as jnp  # @manual
@@ -2028,6 +2029,96 @@ def _strip_mark_boundary_nodes(gm: torch.fx.GraphModule) -> torch.fx.GraphModule
     return gm
 
 
+def _defer_late_graph_breaks(gm: torch.fx.GraphModule) -> None:
+    """Move each ``late_graph_break`` node (a backward dispatch) to just before
+    its first user, or before the output if it has none, keeping their order.
+
+    A graph break ends the XLA subgraph it stands in. Where autograd places a
+    backward dispatch, the ops traced after it -- the rest of the backward and
+    the dense optimizer step -- become a program of their own, launched after
+    the dispatch's own work.
+    """
+    output = list(gm.graph.nodes)[-1]
+    assert output.op == "output"
+    dispatches = [n for n in gm.graph.nodes if n.meta.get("late_graph_break", False)]
+    # Latest first, so each dispatch can follow the next one down to where that
+    # one went instead of being held back by it.
+    for node in reversed(dispatches):
+        # Positions shift as later dispatches move, so they are read again.
+        nodes = list(gm.graph.nodes)
+        order = {other: i for i, other in enumerate(nodes)}
+        # A dispatch's effect is the embedding update it runs outside the
+        # graph, which no schema describes, so dispatches keep their order
+        # whether or not the graph connects them: a dispatch goes no further
+        # than the next one.
+        later = [
+            n for n in nodes[order[node] + 1 :] if n.meta.get("late_graph_break", False)
+        ]
+        target = min([*node.users, *later[:1], output], key=order.__getitem__)
+        reads = _alias_family(gm, set(node.all_input_nodes))
+        if any(
+            _writes_to(other, reads) for other in nodes[order[node] + 1 : order[target]]
+        ):
+            continue
+        target.prepend(node)
+
+
+def _aliases_an_argument(node: torch.fx.Node) -> bool:
+    """Whether ``node``'s result can share storage with one of its arguments.
+
+    Includes an element taken with ``getitem`` from an op that returns a list
+    of views (``split``, ``unbind``, ``chunk``): it is a view of the same base.
+    """
+    if node.op != "call_function":
+        return False
+    if node.target is operator.getitem:
+        source = node.args[0]
+        return isinstance(source, torch.fx.Node) and _aliases_an_argument(source)
+    if not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    return any(r.alias_info is not None for r in node.target._schema.returns)
+
+
+def _alias_family(
+    gm: torch.fx.GraphModule, values: Set[torch.fx.Node]
+) -> Set[torch.fx.Node]:
+    """``values`` and every node that can share storage with one of them.
+
+    A view and its base are one buffer, so a write through either reaches what
+    the dispatch reads even though only one of the two is its input.
+    """
+    family = set(values)
+    changed = True
+    while changed:
+        changed = False
+        for node in gm.graph.nodes:
+            if not _aliases_an_argument(node):
+                continue
+            related = {node, *node.all_input_nodes}
+            if family & related and not related <= family:
+                family |= related
+                changed = True
+    return family
+
+
+def _writes_to(node: torch.fx.Node, values: Set[torch.fx.Node]) -> bool:
+    """Whether ``node`` may write to one of ``values`` (unknown callables may)."""
+    if not values.intersection(node.all_input_nodes):
+        return False
+    if node.op == "call_function" and node.target is operator.getitem:
+        return False
+    if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+        return True
+    for i, arg in enumerate(node.target._schema.arguments):
+        if arg.alias_info is None or not arg.alias_info.is_write:
+            continue
+        value = node.args[i] if i < len(node.args) else node.kwargs.get(arg.name)
+        written = value if isinstance(value, (list, tuple)) else [value]
+        if any(isinstance(v, torch.fx.Node) and v in values for v in written):
+            return True
+    return False
+
+
 def partial_lower_xla(
     gm: torch.fx.GraphModule,
     backend_type: BackendType = BackendType.XLA_SHARD_MAP,
@@ -2061,6 +2152,8 @@ def partial_lower_xla(
     # nodes) so re-running is free for the surgery-tagged callers.
     propagate_batch_input_meta(gm)
     propagate_fsdp_sharded_meta(gm)
+    if os.environ.get("RECIR_LATE_BACKWARD_DISPATCH", "0") == "1":
+        _defer_late_graph_breaks(gm)
     gspmd_fsdp_axis_size = getattr(gm, "meta", {}).get("gspmd_fsdp_axis_size")
 
     def _module_factory(sub_gm: torch.fx.GraphModule) -> _XLAModule:
