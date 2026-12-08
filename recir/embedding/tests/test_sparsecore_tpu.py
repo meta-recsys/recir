@@ -21,7 +21,7 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import unittest
 from types import SimpleNamespace
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, cast, Dict, List, Mapping, Tuple
 from unittest import mock
 
 import jax
@@ -536,3 +536,28 @@ class SparseCoreCheckpointFormatTest(unittest.TestCase):
         )
 
         self.assertNotIn("_sparsecore_grad_anchor", names)
+
+
+class PrefetchLookupsTest(unittest.TestCase):
+    """Window stacks (RECIR_UVM=window) plan from prefetched ids: lookup ids that
+    come from the graph are refused when the dispatch is installed, not after a
+    timeout at the first lookup."""
+
+    def test_window_stacks_refuse_lookup_ids_from_the_graph(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "RECIR_UVM=window"):
+            TPUSparseArchDispatcher._prefetch_lookups(
+                torch.fx.GraphModule(nn.Module(), torch.fx.Graph()),
+                None,
+                cast(Any, SimpleNamespace(needs_prefetch=True)),
+                lambda *_: {},
+            )
+
+    def test_other_tables_accept_lookup_ids_from_the_graph(self) -> None:
+        self.assertIsNone(
+            TPUSparseArchDispatcher._prefetch_lookups(
+                torch.fx.GraphModule(nn.Module(), torch.fx.Graph()),
+                None,
+                cast(Any, SimpleNamespace(needs_prefetch=False)),
+                lambda *_: {},
+            )
+        )
