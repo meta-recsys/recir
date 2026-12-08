@@ -792,3 +792,49 @@ class MatmulPerSplitPieceTest(unittest.TestCase):
         )
         self.assertEqual(rewritten, 0)
         self.assertEqual(targets.count(torch.ops.aten.addmm.default), 1)
+
+
+class MatmulPerCatPieceTest(unittest.TestCase):
+    def _rewrite(self, fn, *inputs) -> tuple:
+        from recir.lowering.xla_lower import _matmul_per_cat_piece
+
+        gm = make_fx(fn, tracing_mode="fake")(*inputs)
+        rewritten = _matmul_per_cat_piece(gm)
+        gm.graph.lint()
+        for expected, actual in zip(fn(*inputs), gm(*inputs), strict=True):
+            self.assertTrue(torch.equal(expected, actual))
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        return rewritten, targets
+
+    def test_weight_gradient_becomes_a_matmul_per_piece(self) -> None:
+        def fn(x, a, b, c, d):
+            return (x.t() @ torch.cat([a, b, c, d], dim=1),)
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(256, 64), *(_small_ints(256, 128) for _ in range(4))
+        )
+        self.assertEqual(rewritten, 1)
+        self.assertEqual(targets.count(torch.ops.aten.mm.default), 4)
+        self.assertEqual(targets.count(torch.ops.aten.cat.default), 1)
+
+    def test_keeps_the_cat_for_its_other_users(self) -> None:
+        def fn(x, a, b):
+            g = torch.cat([a, b], dim=-1)
+            return x.t() @ g, g.sum(0)
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(256, 64), _small_ints(256, 128), _small_ints(256, 128)
+        )
+        self.assertEqual(rewritten, 1)
+        self.assertEqual(targets.count(torch.ops.aten.mm.default), 2)
+        self.assertEqual(targets.count(torch.ops.aten.cat.default), 2)
+
+    def test_keeps_the_matmul_when_rereading_costs_more(self) -> None:
+        def fn(x, a, b):
+            return (x.t() @ torch.cat([a, b], dim=1),)
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(256, 512), _small_ints(256, 128), _small_ints(256, 128)
+        )
+        self.assertEqual(rewritten, 0)
+        self.assertEqual(targets.count(torch.ops.aten.mm.default), 1)
