@@ -50,6 +50,7 @@ from recir.embedding.uvm_window import (
     install_program,
     to_host_fp16,
 )
+from recir.lowering import companion as companion_lib
 from recir.lowering.xla_lower import _single_device_array_to_numpy_uncached
 from recir.ops.pallas.embeddings.activation_unstack import (
     fused_unstack_supported,
@@ -791,6 +792,8 @@ class SparseCoreRowwiseTables:
         for t in tables:
             self._subs[t.name] = _split_table(t, max_rows, self._world, self._num_sc)
         self._programs: Dict[Any, Any] = {}
+        # Per program key: its backward's sort and exchange as one function.
+        self._merged_bwd: Dict[Any, Any] = {}
         self._pending: Dict[int, jax.Array] = {}
         self._step_inputs: Any = None
         self._warned_host_grad: bool = False
@@ -839,6 +842,14 @@ class SparseCoreRowwiseTables:
         self._program_lock = threading.RLock()
         self.ev_w: Dict[str, Any] = {}
         self.momentum: Dict[str, jax.Array] = {}
+        # RECIR_SPARSECORE_OVERLAP_BWD=1: the subgraph that outputs the step's
+        # gradients runs the update in its program (`overlap_companion`).
+        self._overlap_bwd: bool = (
+            os.environ.get("RECIR_SPARSECORE_OVERLAP_BWD", "0") == "1"
+        )
+        # Whether this step's update already ran that way.
+        self._overlap_done: bool = False
+        self._warned_split_gradients: bool = False
         # Window stacks (RECIR_UVM=window): their rows live in host memory, shared
         # with a planner process (`uvm_server`), and each step's lookups read an
         # HBM window that the step's install fills (`uvm_window`).
@@ -893,6 +904,15 @@ class SparseCoreRowwiseTables:
         """Whether lookups need their ids prefetched: window stacks plan each step's
         window from the ids of the steps ahead (RECIR_UVM=window)."""
         return bool(getattr(self, "_uvm_stacks", ()))
+
+    @property
+    def overlap_backward(self) -> bool:
+        """Whether the update runs in the program that outputs the gradients."""
+        return getattr(self, "_overlap_bwd", False)
+
+    def _overlap_ran(self, tables: Tuple[Dict[str, Any], Dict[str, jax.Array]]) -> None:
+        self.ev_w, self.momentum = tables
+        self._overlap_done = True
 
     @property
     def feature_names(self) -> List[str]:
@@ -1826,6 +1846,17 @@ class SparseCoreRowwiseTables:
             """``replies``: each window stack's install reply."""
             return exchange(*sort(grads, dest), *rest, replies or {})
 
+        # The sort and the exchange as one function, for `overlap_companion`:
+        # libtpu still offloads the sort's gathers next to the exchange's
+        # SparseCore kernels (it does not next to a lookup).
+        self._merged_bwd[key] = jax.shard_map(
+            lambda g, d, *r: exchange_local(*sort_local(g, d), *r),
+            mesh=mesh,
+            in_specs=(batch, batch, batch, P(), P(), batch, batch, batch),
+            out_specs=batch,
+            check_vma=False,
+        )
+
         self._programs[key] = (specs, fwd, bwd, (stack_features, caps, layout))
         return self._programs[key]
 
@@ -1959,6 +1990,7 @@ class SparseCoreRowwiseTables:
             )
         self._step_inputs = (sizes, inputs.exchange)
         self._pending = {}
+        self._overlap_done = False
         if not self._uvm_stacks:
             acts = fwd(inputs.csr, self.ev_w, inputs.slots)
             return [acts[f] for f in host_ids]
@@ -2100,10 +2132,76 @@ class SparseCoreRowwiseTables:
             # The exchange layout is built on a pool thread, so its overflow
             # surfaces here rather than pre-flight; leaving the step's state
             # behind would fold the next step's gradients into this one's.
-            self._apply(self._pending)
+            if getattr(self, "_overlap_done", False):
+                # The gradients' program already applied them (`overlap_companion`).
+                self._overlap_done = False
+            else:
+                self._apply(self._pending)
         finally:
             self._pending = {}
             self._step_inputs = None
+
+    def overlap_companion(
+        self, grad_indices: Tuple[int, ...]
+    ) -> Optional[companion_lib.Companion]:
+        """This step's update as a companion of the program that outputs
+        gradients ``grad_indices`` (`recir.lowering.companion`); None before a
+        lookup, or if the step expects a gradient that program does not output
+        (`backward` then applies the update). A lookup output without an
+        expected gradient gets zeros, as in `_apply`."""
+        if self._step_inputs is None or self._overlap_done:
+            return None
+        sizes, exchange_future = self._step_inputs
+        expected = (
+            self._expected if self._expected is not None else set(range(len(sizes)))
+        )
+        if not expected <= set(grad_indices):
+            if not getattr(self, "_warned_split_gradients", False):
+                logger.warning(
+                    "[sparsecore] gradients %s are not all in one program (it"
+                    " outputs %s); not overlapping the update",
+                    sorted(expected),
+                    list(grad_indices),
+                )
+                self._warned_split_gradients = True
+            return None
+        exchange = exchange_future.result()
+        self._exchange_fill = max(self._exchange_fill, exchange.fill)
+        key = tuple(sorted(sizes.items()))
+        merged = self._merged_bwd[key]
+        shapes = [
+            (f, n * self._world, self._tables[self._feature_table[f]].embedding_dim)
+            for f, (n, _) in sizes.items()
+        ]
+
+        def update(grads: Tuple[Any, ...], *args: Any) -> Any:
+            given = dict(zip(grad_indices, grads))
+            full = {
+                f: given[i] if i in given else jnp.zeros((rows, dim), jnp.float32)
+                for i, (f, rows, dim) in enumerate(shapes)
+            }
+            return merged(full, *args)
+
+        lr = np.float32(self._lr())
+        counter = np.int32(self._rounding_counter)
+        self._rounding_counter = (self._rounding_counter + 1) % (2**31)
+        replies = self._uvm_replies if self._uvm_stacks else {}
+        return companion_lib.Companion(
+            key=("sparsecore-backward", id(self), key, grad_indices),
+            fn=update,
+            args=(
+                exchange.dest,
+                exchange.send_rows,
+                lr,
+                counter,
+                self.ev_w,
+                self.momentum,
+                replies or {},
+            ),
+            donate=(4, 5),
+            out_shardings=_keep_formats((self.ev_w, self.momentum)),
+            on_result=self._overlap_ran,
+        )
 
     def _apply(self, pending: Dict[int, Any]) -> None:
         sizes, exchange_future = self._step_inputs
