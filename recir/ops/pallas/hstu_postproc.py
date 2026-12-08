@@ -24,6 +24,7 @@ the rest of either kernel. The keep probability is ``round(keep_prob * 65536) /
 from __future__ import annotations
 
 import functools
+import os
 from typing import Any
 
 import jax
@@ -74,17 +75,36 @@ def _sigmoid(u: Any) -> Any:
     return 1 / (1 + jnp.exp(-u))
 
 
+def _paired_masks() -> bool:
+    """``RECIR_DROPOUT_MASK_BITS=16``: two of a tile's three masks from the two
+    16-bit halves of one PRNG word, as in recir/torchax/ops/jrandom.py."""
+    bits = os.environ.get("RECIR_DROPOUT_MASK_BITS", "32")
+    if bits not in ("16", "32"):
+        raise ValueError(f"Unsupported RECIR_DROPOUT_MASK_BITS: {bits}")
+    return bits == "16"
+
+
 def _keep_scales(
-    row0: Any, key: Any, rows: int, dim: int, threshold: int, scale: float
+    row0: Any,
+    key: Any,
+    rows: int,
+    dim: int,
+    threshold: int,
+    scale: float,
+    paired: bool,
 ) -> list[Any]:
     """The dropout multipliers of the three [rows, dim] pieces of this row tile."""
     pltpu.prng_seed(key, row0 + pl.program_id(0) * rows)
-    multipliers = []
-    for _ in range(3):
-        bits = pltpu.bitcast(pltpu.prng_random_bits((rows, dim)), jnp.uint32)
-        keep = (bits >> 16) < jnp.uint32(threshold)
-        multipliers.append(jnp.where(keep, scale, 0.0))
-    return multipliers
+
+    def draw() -> Any:
+        return pltpu.bitcast(pltpu.prng_random_bits((rows, dim)), jnp.uint32)
+
+    if paired:
+        first, second = draw(), draw()
+        halves = [first >> 16, first & jnp.uint32(0xFFFF), second >> 16]
+    else:
+        halves = [draw() >> 16 for _ in range(3)]
+    return [jnp.where(h < jnp.uint32(threshold), scale, 0.0) for h in halves]
 
 
 def _fwd_kernel(
@@ -100,6 +120,7 @@ def _fwd_kernel(
     threshold: int,
     scale: float,
     dropout: bool,
+    paired: bool,
 ) -> None:
     rows, dim = x_ref.shape
     x = x_ref[...].astype(jnp.float32)
@@ -110,7 +131,9 @@ def _fwd_kernel(
     silu_u = u * _sigmoid(u)
     pieces = (silu_u, x, silu_u * normed)
     if dropout:
-        multipliers = _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale)
+        multipliers = _keep_scales(
+            row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired
+        )
         pieces = tuple(p * m for p, m in zip(pieces, multipliers))
     for i, p in enumerate(pieces):
         y_ref[:, i * dim : (i + 1) * dim] = p.astype(y_ref.dtype)
@@ -135,6 +158,7 @@ def _bwd_kernel(
     threshold: int,
     scale: float,
     dropout: bool,
+    paired: bool,
     total_rows: int,
 ) -> None:
     rows, dim = x_ref.shape
@@ -155,7 +179,9 @@ def _bwd_kernel(
     silu_u = u * sig
     grads = [g_ref[:, i * dim : (i + 1) * dim].astype(jnp.float32) for i in range(3)]
     if dropout:
-        multipliers = _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale)
+        multipliers = _keep_scales(
+            row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired
+        )
         grads = [g * m for g, m in zip(grads, multipliers)]
     g_silu, g_x, g_prod = grads
     total = g_silu + g_prod * normed
@@ -240,6 +266,7 @@ def hstu_postproc_fwd(
         threshold=keep_threshold(keep_prob),
         scale=keep_scale(keep_prob),
         dropout=keep_prob < 1.0,
+        paired=_paired_masks(),
     )
     return pl.pallas_call(
         kernel,
@@ -285,6 +312,7 @@ def hstu_postproc_bwd(
         threshold=keep_threshold(keep_prob),
         scale=keep_scale(keep_prob),
         dropout=keep_prob < 1.0,
+        paired=_paired_masks(),
         total_rows=n,
     )
     dx, du, dw, db = pl.pallas_call(
