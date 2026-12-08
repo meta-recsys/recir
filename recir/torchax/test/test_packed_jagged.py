@@ -12,14 +12,19 @@ from typing import Any, Callable
 from unittest.mock import patch
 
 import jax
+import jax.export
 import jax.numpy as jnp
 import numpy as np
 import torch
 from hammer.v3.modules.mot.loss.packed_supervision import gather_padded_sequence
+from jax.experimental.pallas import tpu as pltpu
 from recir.ops.packed_jagged_ops import (
+    _normalized_linear_weights,
+    _normalized_linear_weights_backward,
     jagged_dense_bmm,
     jagged_dense_bmm_add,
     jagged_dense_broadcast_add,
+    normalized_linear_weights,
 )
 from recir.passes.jagged_queries import fuse_jagged_queries
 from recir.torchax.ops.jagged_dma_ops import (
@@ -38,6 +43,8 @@ from recir.torchax.ops.jagged_ops import (
 )
 from recir.torchax.ops.packed_jagged_ops import (
     _local_supervision_gather,
+    _normalized_backward,
+    _normalized_local,
     _packed_bmm,
     _packed_bmm_add,
     _packed_bmm_add_backward,
@@ -1118,6 +1125,104 @@ class PackedJaggedTest(unittest.TestCase):
                     np.testing.assert_allclose(
                         np.asarray(gw), dw.numpy(), rtol=1e-5, atol=5e-6
                     )
+
+    def test_normalized_linear_weights_matches_modules(self) -> None:
+        torch.manual_seed(31)
+        linear = torch.nn.Linear(24, 16 * 128)
+        norm = torch.nn.LayerNorm([16, 128])
+        with torch.no_grad():
+            norm.weight.uniform_(0.5, 1.5)
+            norm.bias.uniform_(-0.5, 0.5)
+        x = torch.randn(26, 24, requires_grad=True)
+        grad = torch.randn(26, 16, 128)
+        params = (x, linear.weight, linear.bias, norm.weight, norm.bias)
+        want = norm(linear(x).reshape(-1, 16, 128))
+        want_grads = torch.autograd.grad(want, params, grad)
+        # Two shards of 13 samples, each padded to 16 in the kept activations.
+        got = normalized_linear_weights(x, linear, norm, 2, torch.float32)
+        got_grads = torch.autograd.grad(got, params, grad)
+        torch.testing.assert_close(got, want)
+        for actual, expected in zip(got_grads, want_grads):
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+    def test_normalized_linear_weights_lowering(self) -> None:
+        torch.manual_seed(37)
+        rows, cols, eps = 16, 128, 1e-5
+        x = torch.randn(13, 24)
+        weight = torch.randn(rows * cols, 24) * 0.2
+        bias = torch.randn(rows * cols) * 0.1
+        norm_weight = torch.rand(rows, cols) + 0.5
+        norm_bias = torch.rand(rows, cols) - 0.5
+        grad = torch.randn(13, rows, cols).bfloat16()
+        want = _normalized_linear_weights(
+            x, weight, bias, norm_weight, norm_bias, eps, 1, torch.bfloat16
+        )
+        want_grads = _normalized_linear_weights_backward(
+            grad, x, weight, *want[1:], norm_weight, 1
+        )
+        jx, jw, jb, jnw, jnb = (
+            jnp.asarray(t.numpy()) for t in (x, weight, bias, norm_weight, norm_bias)
+        )
+        with pltpu.force_tpu_interpret_mode():
+            got = _normalized_local(jx, jw, jb, jnw, jnb, eps=eps, dtype=jnp.bfloat16)
+            got_grads = _normalized_backward(
+                jnp.asarray(grad.float().numpy()).astype(jnp.bfloat16),
+                jx,
+                jw,
+                *got[1:],
+                jnw,
+                1,
+            )
+        self.assertEqual(got[0].dtype, jnp.bfloat16)
+        self.assertEqual(got[1].shape, (16, rows, cols))
+        np.testing.assert_array_equal(
+            np.asarray(got[1][13:]),
+            np.broadcast_to(np.asarray(jb).reshape(rows, cols), (3, rows, cols)),
+        )
+        outputs = [(got[0].astype(jnp.float32), want[0].float(), 2**-7)]
+        outputs += [(g, w, 1e-5) for g, w in zip(got[1:], want[1:])]
+        outputs += [
+            (g.astype(jnp.float32), w.float(), 1e-2)
+            for g, w in zip(got_grads, want_grads)
+        ]
+        for actual, expected, rtol in outputs:
+            np.testing.assert_allclose(
+                np.asarray(actual), expected.numpy(), rtol=rtol, atol=rtol
+            )
+
+    def test_normalized_linear_weights_lowers_for_tpu_with_x64(self) -> None:
+        rows, cols = 224, 512
+
+        def forward_backward(
+            x: Any,
+            weight: Any,
+            bias: Any,
+            norm_weight: Any,
+            norm_bias: Any,
+            grad: Any,
+        ) -> Any:
+            out, pre_norm, mean, rstd = _normalized_local(
+                x, weight, bias, norm_weight, norm_bias, eps=1e-5, dtype=grad.dtype
+            )
+            grads = _normalized_backward(
+                grad, x, weight, pre_norm, mean, rstd, norm_weight, 1
+            )
+            return out, grads
+
+        f32 = jnp.float32
+        args = [
+            jax.ShapeDtypeStruct((13, 24), f32),
+            jax.ShapeDtypeStruct((rows * cols, 24), f32),
+            jax.ShapeDtypeStruct((rows * cols,), f32),
+            jax.ShapeDtypeStruct((rows, cols), f32),
+            jax.ShapeDtypeStruct((rows, cols), f32),
+            jax.ShapeDtypeStruct((13, rows, cols), jnp.bfloat16),
+        ]
+        with jax.enable_x64():
+            exported = jax.export.export(jax.jit(forward_backward), platforms=("tpu",))(
+                *args
+            )
+        self.assertEqual(exported.mlir_module().count("tpu_custom_call"), 2)
 
     def test_inverse_gather_values_and_adjoint(self) -> None:
         offsets = jnp.asarray([0, 0, 3, 3, 132, 141, 141], jnp.int32)
