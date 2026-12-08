@@ -61,7 +61,11 @@ def _in_32bit_index_mode(fn: Any) -> Any:
 
 
 def keep_threshold(keep_prob: float) -> int:
-    return int(np.round(np.float32(keep_prob) * np.float32(65536)))
+    # The threshold is compared against a 16-bit half and is shifted up by 16
+    # to compare against a whole word, so it has to fit in 16 bits: 65535/65536
+    # is the largest keep rate this quantization represents.
+    threshold = int(np.round(np.float32(keep_prob) * np.float32(65536)))
+    return min(threshold, 0xFFFF)
 
 
 def keep_scale(keep_prob: float) -> float:
@@ -104,12 +108,16 @@ def _keep_scales(
     def draw() -> Any:
         return pltpu.bitcast(pltpu.prng_random_bits((rows, dim)), jnp.uint32)
 
+    # A word's high half is below the threshold iff the word is below the
+    # threshold shifted up.
+    high = jnp.uint32(threshold << 16)
     if paired:
         first, second = draw(), draw()
-        halves = [first >> 16, first & jnp.uint32(0xFFFF), second >> 16]
+        low = first & jnp.uint32(0xFFFF)
+        keep = [first < high, low < jnp.uint32(threshold), second < high]
     else:
-        halves = [draw() >> 16 for _ in range(3)]
-    return [jnp.where(h < jnp.uint32(threshold), scale, 0.0) for h in halves]
+        keep = [draw() < high for _ in range(3)]
+    return [jnp.where(k, scale, 0.0) for k in keep]
 
 
 def _fwd_kernel(
