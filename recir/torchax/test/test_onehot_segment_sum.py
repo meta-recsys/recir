@@ -7,6 +7,7 @@
 """The one-hot gather and segment sums against a gather and a scatter-add, in
 TPU interpret mode on CPU."""
 
+import os
 import unittest
 from unittest import mock
 
@@ -17,6 +18,7 @@ from jax.experimental.pallas import tpu as pltpu
 from recir.torchax.ops.onehot_segment_sum import (
     _bf16_terms,
     onehot_gather,
+    onehot_gather_enabled,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
     onehot_window_segment_sum,
@@ -199,7 +201,7 @@ class OnehotGatherTest(unittest.TestCase):
         # 224 columns are written as rows, 2 transposed; negative ids count from
         # the end and ids out of range give NaN rows, as jnp.take does.
         rng = np.random.default_rng(3)
-        for segments, width in ((300, 224), (300, 2)):
+        for segments, width in ((300, 224), (300, 2), (769, 2)):
             with self.subTest(width=width):
                 table = rng.normal(size=(segments, width)).astype(np.float32)
                 ids = rng.integers(-segments - 5, segments + 5, 2100)
@@ -210,3 +212,11 @@ class OnehotGatherTest(unittest.TestCase):
                 inside = (ids >= -segments) & (ids < segments)
                 expected = np.where(inside[:, None], table[ids % segments], np.nan)
                 np.testing.assert_array_equal(np.asarray(out), expected)
+
+    def test_narrow_tables_take_more_rows(self) -> None:
+        with mock.patch.dict(os.environ, {"RECIR_ONEHOT_GATHER": "1"}):
+            self.assertTrue(onehot_gather_enabled(512))
+            self.assertFalse(onehot_gather_enabled(769))
+            self.assertFalse(onehot_gather_enabled(769, 224))
+            self.assertTrue(onehot_gather_enabled(769, 2))
+            self.assertFalse(onehot_gather_enabled(1025, 2))
