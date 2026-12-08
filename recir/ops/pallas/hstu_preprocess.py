@@ -98,18 +98,22 @@ def _bwd_kernel(
         db_acc[...] = jnp.zeros_like(db_acc)
         dw_acc[...] = jnp.zeros_like(dw_acc)
 
+    # Rows past the end of the last tile are unspecified: zeroed, they add
+    # nothing to the weight and bias sums.
+    @pl.when((step + 1) * rows > total_rows)
+    def _zero_tail() -> None:
+        past = jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) >= (
+            total_rows - step * rows
+        )
+        for ref in (*grad_refs, x_ref):
+            ref[...] = jnp.where(past, jnp.zeros((), ref.dtype), ref[...])
+
     lw = lw_ref[...].astype(jnp.float32)
     lb = lb_ref[...].astype(jnp.float32)
     sub = rows // chunks
     for c in range(chunks):
         part = slice(c * sub, (c + 1) * sub)
-        valid = (
-            jax.lax.broadcasted_iota(jnp.int32, (sub, 1), 0) + step * rows + c * sub
-        ) < total_rows
-        # Rows past the end are zeroed: they reach the weight and bias sums.
-        grads = [
-            jnp.where(valid, r[part, :], jnp.zeros((), r.dtype)) for r in grad_refs
-        ]
+        grads = [r[part, :] for r in grad_refs]
         g = jnp.zeros((sub, dim), jnp.float32)
         for i, grad in enumerate(grads):
             g += jnp.dot(
@@ -126,11 +130,11 @@ def _bwd_kernel(
         if res_ref is not None:
             dx = dx + res_ref[part, :].astype(jnp.float32)
         dx_ref[part, :] = dx.astype(dx_ref.dtype)
-        dlw_acc[...] += jnp.sum(jnp.where(valid, g * xhat, 0.0), axis=0, keepdims=True)
-        dlb_acc[...] += jnp.sum(jnp.where(valid, g, 0.0), axis=0, keepdims=True)
+        dlw_acc[...] += jnp.sum(g * xhat, axis=0, keepdims=True)
+        dlb_acc[...] += jnp.sum(g, axis=0, keepdims=True)
         # The weight gradient contracts over rows: one transpose of the
         # normalized chunk serves every piece.
-        normed_t = jnp.where(valid, xhat * lw + lb, 0.0).astype(x_ref.dtype).T
+        normed_t = (xhat * lw + lb).astype(x_ref.dtype).T
         for i, grad in enumerate(grads):
             cols = slice(offsets[i], offsets[i + 1])
             db_acc[:, cols] += jnp.sum(grad.astype(jnp.float32), axis=0, keepdims=True)
