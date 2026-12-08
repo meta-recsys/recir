@@ -56,6 +56,12 @@ logger: logging.Logger = logging.getLogger(__name__)
 _SUB_TABLE_MAX_ROWS: int = 2**31 - 2**24
 # SparseCore's per-tensor HBM limit; JTE stores every table in FP32.
 _SPARSECORE_TENSOR_BYTES: int = 16 * 2**30
+# libtpu's SparseCore gather is fastest for index counts that are a multiple of
+# this: 0.66 ms for 653,312 random f32[256] rows on one v7x core, against 0.94 ms
+# for 653,296 (a multiple of 16) and 1.94 ms for 653,304 (of 8 only).
+_GATHER_BLOCK: int = 512
+# Rows per block of `sorted_segment_sum`.
+_SEGMENT_ROWS: int = 512
 
 
 def _jte() -> Tuple[Any, Any, Any, Any]:
@@ -207,6 +213,57 @@ def _take_rows(table: jax.Array, index: jax.Array) -> jax.Array:
     if not pad:
         return table[index]
     return table[jnp.pad(index, (0, pad))][:n]
+
+
+def _stack_rows(parts: Sequence[jax.Array], fill: Any) -> jax.Array:
+    """``parts`` concatenated along rows, each padded with ``fill`` to whole 8-row
+    tiles and the last one to a multiple of `_GATHER_BLOCK` rows in all. XLA
+    concatenates at an unaligned row by shifting every row of the later parts."""
+    out, total = [], 0
+    for k, part in enumerate(parts):
+        total += part.shape[0]
+        if k < len(parts) - 1:
+            pad = -total % 8
+        else:
+            pad = _round_up(max(total, 1), _GATHER_BLOCK) - total
+        total += pad
+        out.append(
+            jnp.pad(
+                part, ((0, pad),) + ((0, 0),) * (part.ndim - 1), constant_values=fill
+            )
+        )
+    return jnp.concatenate(out)
+
+
+def _sort_pair(
+    d1: jax.Array, d2: jax.Array, w1: int, w2: int
+) -> Tuple[jax.Array, Tuple[jax.Array, jax.Array]]:
+    """One stable sort by slot for two stacks over the same positions, where a
+    position has a slot below ``w`` in at most one of them (the sub-tables of one
+    table); ``w`` means none.
+
+    Returns the positions in sorted order and each stack's segment ids for
+    `sorted_segment_sum`: the first stack's positions, then the second's from a
+    `_SEGMENT_ROWS` boundary, so that its sums read the same row blocks as for the
+    stacks sorted apart, then the rest. Every other entry gets an id the sums
+    drop: negative ahead of a stack's positions, at least its ``w`` after them.
+    The length is ``d1``'s (a multiple of `_SEGMENT_ROWS`) plus `_SEGMENT_ROWS`.
+    """
+    n = d1.shape[0]
+    none = w1 + w2 + 2
+    keys = jnp.where(d1 < w1, d1, jnp.where(d2 < w2, w1 + 1 + d2, none))
+    order = jnp.argsort(keys, stable=True).astype(jnp.int32)
+    first = jnp.sum(d1 < w1, dtype=jnp.int32)
+    gap = (-first) % _SEGMENT_ROWS
+    j = jnp.arange(n + _SEGMENT_ROWS, dtype=jnp.int32)
+    # The gap and the tail read distinct positions: SparseCore serializes reads of
+    # one row.
+    src = jnp.where(j < first, j, j - gap)
+    src = jnp.where(src < 0, src + n, jnp.where(src < n, src, src - n))
+    rows = _take_rows(order, src)
+    key = jnp.where(j < n + gap, _take_rows(keys, rows), none)
+    in_gap = (j >= first) & (j < first + gap)
+    return rows, (jnp.where(in_gap, w1, key), jnp.where(in_gap, -1, key - (w1 + 1)))
 
 
 def _unique_inverse(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -741,7 +798,12 @@ class SparseCoreRowwiseTables:
             cap, dim = caps[stack], g.shape[1]
             if sorted_segment_sum_enabled():
                 send = sorted_segment_sum(
-                    g, dest, world * cap, scale=self._grad_scale, out_dtype=transfer
+                    g,
+                    dest,
+                    world * cap,
+                    scale=self._grad_scale,
+                    out_dtype=transfer,
+                    block_rows=_SEGMENT_ROWS,
                 )
             else:
                 send = jnp.zeros((world * cap + 1, dim), jnp.float32)
@@ -768,20 +830,43 @@ class SparseCoreRowwiseTables:
             if self._tables[sub.table].fp16
         }
 
+        groups: Dict[Tuple[str, ...], List[str]] = {}
+        for stack in stacks:
+            groups.setdefault(tuple(stack_features[stack]), []).append(stack)
+        # A pair sorted together shares one array of sorted gradients.
+        grads_of = {stack: stack for stack in stacks}
+        for group in groups.values():
+            if len(group) == 2 and sorted_segment_sum_enabled():
+                grads_of[group[1]] = group[0]
+
         def sort_local(
             grads: Dict[str, jax.Array], dest: Dict[str, jax.Array]
         ) -> Tuple[Dict[str, jax.Array], Dict[str, jax.Array]]:
             """Each stack's position gradients and send-buffer slots, ordered by
             slot. A sorted scatter-add takes half the time of an unsorted one, and
-            the stable sort keeps the order in which rows sharing a slot are summed."""
+            the stable sort keeps the order in which rows sharing a slot are summed.
+            The sub-tables of one table see the same positions, so with
+            RECIR_SORTED_SEGMENT_SUM=1 a pair of them is sorted once (`_sort_pair`)."""
             sorted_grads, sorted_dest = {}, {}
-            for stack in stacks:
-                g = jnp.concatenate(
-                    [grads[f].astype(jnp.float32) for f in stack_features[stack]]
-                )
-                order = jnp.argsort(dest[stack], stable=True).astype(jnp.int32)
-                sorted_grads[stack] = _take_rows(g, order)
-                sorted_dest[stack] = _take_rows(dest[stack], order)
+            for features, group in groups.items():
+                splits = np.cumsum([grads[f].shape[0] for f in features])[:-1]
+                g = _stack_rows([grads[f].astype(jnp.float32) for f in features], 0.0)
+                slots = {
+                    s: _stack_rows(jnp.split(dest[s], splits), world * caps[s])
+                    for s in group
+                }
+                if len(group) == 2 and sorted_segment_sum_enabled():
+                    a, b = group
+                    rows, ids = _sort_pair(
+                        slots[a], slots[b], world * caps[a], world * caps[b]
+                    )
+                    sorted_grads[a] = _take_rows(g, rows)
+                    sorted_dest.update(zip(group, ids))
+                    continue
+                for s in group:
+                    order = jnp.argsort(slots[s], stable=True).astype(jnp.int32)
+                    sorted_grads[s] = _take_rows(g, order)
+                    sorted_dest[s] = _take_rows(slots[s], order)
             return sorted_grads, sorted_dest
 
         def exchange_local(
@@ -816,7 +901,7 @@ class SparseCoreRowwiseTables:
                     new_m[previous] = m
                 w, m = exchange_update(
                     stack,
-                    sorted_grads[stack],
+                    sorted_grads[grads_of[stack]],
                     sorted_dest[stack],
                     rows,
                     lr,
