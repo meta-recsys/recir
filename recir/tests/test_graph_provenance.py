@@ -5,15 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
-import os
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import torch
 from recir.observability.graph_provenance import (
     align_served_nodes,
-    ARTIFACT_DIR_ENV,
     INSERTED_BY_KEY,
     mark_inserted_nodes,
     node_record,
@@ -49,11 +46,10 @@ class GraphProvenanceTest(unittest.TestCase):
     def test_writes_artifact_only_when_dir_is_set(self) -> None:
         gm = torch.fx.symbolic_trace(torch.nn.Linear(2, 2))
         stamp_training_provenance(gm)
-        self.assertIsNone(write_graph_artifact(gm, "unset"))
+        self.assertIsNone(write_graph_artifact(gm, "unset", ""))
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch.dict(os.environ, {ARTIFACT_DIR_ENV: directory}):
-                path = write_graph_artifact(gm, "linear")
+            path = write_graph_artifact(gm, "linear", directory)
             assert path is not None
             with open(path) as f:
                 graphs = json.load(f)
