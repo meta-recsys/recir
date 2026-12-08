@@ -531,12 +531,14 @@ def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
         )
 
 
-def _embedding_bag_mode(node: fx.Node) -> int:
-    """Validate the shared native/TBE pooling contract and return its mode."""
+def _embedding_bag_mode(node: fx.Node, *, allow_weights: bool = False) -> int:
+    """Validate the shared native/TBE pooling contract and return its mode.
+    Only the TBE transform pools weighted lookups."""
+    has_weights = _node_argument(node, 6, "per_sample_weights", None) is not None
     unsupported = (
         (_node_argument(node, 3, "scale_grad_by_freq", False), "frequency scaling"),
         (_node_argument(node, 5, "sparse", False), "sparse gradients"),
-        (_node_argument(node, 6, "per_sample_weights", None) is not None, "weights"),
+        (has_weights and not allow_weights, "weights"),
         (
             not _node_argument(node, 7, "include_last_offset", False),
             "offsets without a final offset",

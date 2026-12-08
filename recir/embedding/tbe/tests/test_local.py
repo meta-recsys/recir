@@ -155,6 +155,130 @@ class LocalTBEGroupTest(unittest.TestCase):
 
         torch.testing.assert_close(actual, expected)
 
+    def _make_weighted_group(
+        self, weight_dtype: torch.dtype, pooling_mode: str = "sum"
+    ) -> LocalTBEGroup:
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            group = LocalTBEGroup(
+                tables=(
+                    LocalTBETable("table_0", local_rows=8, embedding_dim=4),
+                    LocalTBETable("table_1", local_rows=6, embedding_dim=4),
+                ),
+                feature_table_map=(0, 1),
+                device=torch.device("cpu"),
+                weight_dtype=weight_dtype,
+                output_dtype=torch.float32,
+                learning_rate=0.1,
+                eps=1.0e-8,
+                stochastic_rounding=False,
+                pooling_mode=pooling_mode,
+            )
+        group.load_table_weights(
+            (
+                torch.arange(32, dtype=torch.float32).reshape(8, 4) / 32,
+                torch.arange(24, dtype=torch.float32).reshape(6, 4) / 24 - 0.5,
+            )
+        )
+        return group
+
+    def test_pooled_weighted_sum_scales_rows_and_their_updates(self) -> None:
+        indices = (
+            torch.tensor([1, 3, 1], dtype=torch.int64),
+            torch.tensor([0, 5], dtype=torch.int64),
+        )
+        offsets = (
+            torch.tensor([0, 2, 2, 3], dtype=torch.int64),
+            torch.tensor([0, 0, 1, 2], dtype=torch.int64),
+        )
+        # Not exact in FP16: FP16 tables pooled with FP16-rounded weights would
+        # miss the FP32 sums by more than the tolerance.
+        weights = (torch.tensor([0.3, 1.7, -1.1]), torch.tensor([3.3, 0.2]))
+        upstream = torch.tensor(
+            [[1.0, -2.0, 0.5, 3.0], [0.0, 1.0, 1.0, 1.0], [2.0, 0.5, -1.0, 1.0]]
+        )
+        for weight_dtype in (torch.float32, torch.float16):
+            with self.subTest(weight_dtype=weight_dtype):
+                group = self._make_weighted_group(weight_dtype)
+                tables = [table.float() for table in group.split_embedding_weights()]
+
+                outputs = group(indices, offsets, weights=weights)
+
+                expected_rows = []
+                for table, ids, bags, scales, output in zip(
+                    tables, indices, offsets, weights, outputs, strict=True
+                ):
+                    bag_ids = torch.repeat_interleave(
+                        torch.arange(bags.numel() - 1), bags.diff()
+                    )
+                    expected = torch.zeros(bags.numel() - 1, 4).index_add(
+                        0, bag_ids, table[ids] * scales.unsqueeze(1)
+                    )
+                    torch.testing.assert_close(
+                        output, expected, atol=1.0e-6, rtol=1.0e-6
+                    )
+                    # Exact row-wise Adagrad from zero state, one step.
+                    gradient = torch.zeros_like(table).index_add(
+                        0, ids, scales.unsqueeze(1) * upstream[bag_ids]
+                    )
+                    momentum = gradient.pow(2).mean(dim=1, keepdim=True)
+                    expected_rows.append(
+                        table - 0.1 * gradient / (momentum.sqrt() + 1.0e-8)
+                    )
+                if weight_dtype != torch.float32:
+                    continue
+                torch.stack(
+                    [(output * upstream).sum() for output in outputs]
+                ).sum().backward()
+                for actual, expected in zip(
+                    group.split_embedding_weights(), expected_rows, strict=True
+                ):
+                    torch.testing.assert_close(actual, expected)
+
+    def test_pooled_weights_must_not_require_grad(self) -> None:
+        group = self._make_weighted_group(torch.float32)
+
+        with self.assertRaisesRegex(NotImplementedError, "must not require grad"):
+            group(
+                (torch.tensor([1]), torch.tensor([3])),
+                (torch.tensor([0, 1]), torch.tensor([0, 1])),
+                weights=(
+                    torch.tensor([1.0], requires_grad=True),
+                    torch.tensor([1.0], requires_grad=True),
+                ),
+            )
+
+    def test_pooled_weights_must_match_feature_ids(self) -> None:
+        group = self._make_weighted_group(torch.float32)
+        # Each but the first has as many weights in all as the features' IDs.
+        for weights in (
+            (torch.tensor([1.0]), torch.tensor([1.0])),
+            (torch.tensor([1.0]), torch.tensor([1.0, 1.0])),
+            (torch.tensor([1.0, 1.0, 1.0]),),
+        ):
+            with (
+                self.subTest(weights=[w.numel() for w in weights]),
+                self.assertRaisesRegex(ValueError, "one weight per ID"),
+            ):
+                group(
+                    (torch.tensor([1, 2]), torch.tensor([3])),
+                    (torch.tensor([0, 2]), torch.tensor([0, 1])),
+                    weights=weights,
+                )
+
+    def test_pooled_weights_must_be_fp32_with_sum_pooling(self) -> None:
+        ids = (torch.tensor([1]), torch.tensor([3]))
+        offsets = (torch.tensor([0, 1]), torch.tensor([0, 1]))
+        for pooling_mode, dtype in (("sum", torch.float16), ("mean", torch.float32)):
+            with self.subTest(pooling_mode=pooling_mode, dtype=dtype):
+                group = self._make_weighted_group(torch.float32, pooling_mode)
+                weights = (torch.ones(1, dtype=dtype), torch.ones(1, dtype=dtype))
+
+                with self.assertRaisesRegex(ValueError, "FP32, with SUM pooling"):
+                    group(ids, offsets, weights=weights)
+
     def test_pooled_features_can_share_one_table(self) -> None:
         with patch(
             "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
