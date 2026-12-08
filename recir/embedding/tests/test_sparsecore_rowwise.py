@@ -765,3 +765,54 @@ class UvmPlanTest(unittest.TestCase):
         self.assertEqual([w.shape for w in written], [(3, 4)] * 8 + [(3, 8)] * 8)
         self.assertEqual(out["a"][3], (8, 16, 4))
         self.assertEqual(out["b"][3], (8, 16, 8))
+
+
+class OverlapCompanionTest(unittest.TestCase):
+    """``overlap_companion``: the step's update as a companion, counted as done
+    only once its program ran; declined (for `backward` to apply) when the
+    program does not output every expected gradient."""
+
+    _SIZES = {"f0": (4, 8), "f1": (4, 8)}
+
+    def _sc(self, expected: Any) -> SparseCoreRowwiseTables:
+        sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
+        exchange: Future[_ExchangeInputs] = Future()
+        exchange.set_result(_ExchangeInputs(dest={}, send_rows={}, fill=0.5))
+        sc._step_inputs = (self._SIZES, exchange)
+        sc._overlap_done, sc._expected, sc._rounding_counter = False, expected, 0
+        sc._exchange_fill, sc._world, sc._uvm_stacks = 0.0, 1, []
+        sc._lr = lambda: 0.1
+        sc._merged_bwd = {tuple(sorted(self._SIZES.items())): None}
+        sc._feature_table = {"f0": "t", "f1": "t"}
+        sc._tables = {"t": cast(Any, SimpleNamespace(embedding_dim=8))}
+        sc.ev_w, sc.momentum = {}, {}
+        return sc
+
+    def test_the_update_counts_as_done_only_once_its_program_ran(self) -> None:
+        sc = self._sc({0, 1})
+
+        companion = sc.overlap_companion((0, 1))
+
+        self.assertIsNotNone(companion)
+        self.assertFalse(sc._overlap_done)
+        companion.on_result(({"t@0": "w"}, {"t@0": "m"}))
+        self.assertTrue(sc._overlap_done)
+        self.assertEqual({"t@0": "w"}, sc.ev_w)
+        self.assertIsNone(sc.overlap_companion((0, 1)))
+
+    def test_declines_a_program_missing_an_expected_gradient(self) -> None:
+        sc = self._sc({0, 1})
+
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertIsNone(sc.overlap_companion((0,)))
+            self.assertIsNone(sc.overlap_companion((1,)))
+
+        self.assertEqual(1, len(logs.records))
+        self.assertFalse(sc._overlap_done)
+        self.assertEqual(0, sc._rounding_counter)
+
+    def test_without_expected_gradients_every_lookup_output_is_expected(self) -> None:
+        sc = self._sc(None)
+
+        self.assertIsNone(sc.overlap_companion((1,)))
+        self.assertIsNotNone(sc.overlap_companion((0, 1)))
