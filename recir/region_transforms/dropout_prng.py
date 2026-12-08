@@ -19,6 +19,7 @@ from recir.utils.graph import OP, rebuild_graph
 # Defines torch.ops.recir.bernoulli_keyed, which this transform inserts.
 import recir.ops.random_op  # noqa: F401  # isort: skip
 from recir.region_transforms.base import RegionTransform
+from torch._subclasses.fake_tensor import get_fake_mode
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -146,7 +147,7 @@ class DropoutPRNGTransform(RegionTransform):
             )
         val = node.meta.get("val")
         if val is not None:
-            with val.fake_mode:
+            with get_fake_mode(val):
                 keyed.meta["val"] = torch.empty_like(val)
         for key, value in node.meta.items():
             # ``val`` is recomputed above. ``xla_graph_break`` must NOT be

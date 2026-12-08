@@ -35,6 +35,7 @@ import jax
 import torch
 from recir.distributed.sharding_spec import get_state_layout
 from recir.torchax.ops.decorators import op
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -365,7 +366,7 @@ def _emit_bucket(
 ) -> None:
     """View each grad to [rows, cols], cat on dim 1, ONE reduce_scatter, slice the
     /N result back per weight, and rewire each grad leaf to its slice."""
-    fmode = members[0][2].meta["val"].fake_mode
+    fmode = get_fake_mode(members[0][2].meta["val"])
     total_cols = sum(c for (_r, _w, _g, c, _o) in members)
     with graph.inserting_before(anchor):
         flats = []

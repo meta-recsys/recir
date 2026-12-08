@@ -24,7 +24,7 @@ from typing import Any
 
 import torch
 import torch.fx as fx
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensor, get_fake_mode
 
 
 def _refake_to_device(val: FakeTensor, device: torch.device) -> FakeTensor:
@@ -40,7 +40,7 @@ def _refake_to_device(val: FakeTensor, device: torch.device) -> FakeTensor:
     passes that key off it (e.g. partitioner saved-tensor selection) keep
     the same behaviour after the refake.
     """
-    fake_mode = val.fake_mode
+    fake_mode = get_fake_mode(val)
     with fake_mode:
         result = torch.empty_strided(
             val.shape,
