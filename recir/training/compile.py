@@ -103,7 +103,10 @@ class TBESparseConfig:
     use_index_dedup: bool = True
     use_separate_process_group: bool = False
     # Called module re-traced around the embedding lookups ("" = whole model);
-    # None keeps the default, the deepest module that owns every TBE table.
+    # None keeps the default, the deepest module that owns every TBE table. The
+    # re-trace rebuilds the root's input KJTs through pytree, which drops their
+    # `length_per_key`; a packed EC (`recir.ops.fake.packed_ec`) needs it, so
+    # name the module that builds the KJT, or one above it.
     forward_root_fqn: Optional[str] = None
 
 

@@ -63,6 +63,9 @@ from torchrec.sparse.tensor_dict import maybe_td_to_kjt
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+# Set on a collection whose forward a tracing patch replaced; patches skip it.
+_TRACEABLE_PATCHED: str = "_recir_patched"
+
 _op_registered: bool = False
 
 
@@ -395,10 +398,10 @@ def _patch_collection_for_tracing(
     for fqn, mod in model.named_modules():
         if not isinstance(mod, collection_type):
             continue
-        if getattr(mod, "_recir_patched", False):
+        if getattr(mod, _TRACEABLE_PATCHED, False):
             continue
         mod.forward = types.MethodType(forward, mod)
-        mod._recir_patched = True
+        setattr(mod, _TRACEABLE_PATCHED, True)
         patched += 1
         logger.info("Patched %s at %s for tracing", type(mod).__name__, fqn)
     return patched
