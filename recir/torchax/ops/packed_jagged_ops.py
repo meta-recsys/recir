@@ -15,12 +15,7 @@ from hammer.v3.modules.mot.loss import packed_supervision  # noqa: F401
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.megablox import common
-from jax.experimental.pallas.ops.tpu.megablox.gmm import (
-    _get_store_mask,
-    gmm,
-    make_group_metadata,
-    tgmm,
-)
+from jax.experimental.pallas.ops.tpu.megablox.gmm import make_group_metadata
 from jax.sharding import Mesh, PartitionSpec as P
 from recir.torchax.ops import mappings
 from recir.torchax.ops.decorators import op
@@ -216,18 +211,84 @@ def _valid_rows(offsets: Any, capacity: int, max_len: int) -> tuple[Any, Any]:
     return groups, valid
 
 
-# Row tile of the grouped matmuls. On tpu7x 512 rows run the RankFM projections
-# 3-7x faster than 128 (fewer grid steps; group-boundary tiles cost the same).
-_GROUP_TILE_ROWS = 512
+# A grid step of the grouped matmuls takes up to 2048 rows (a tile) of one group
+# and multiplies them 512 rows (a chunk) at a time, skipping the chunks outside
+# the group: tiles at group boundaries are visited once per group, and the
+# weight gradient sums 512-row products in row order whatever the tile.
+_GROUP_TILE_ROWS = 2048
+_GROUP_CHUNK_ROWS = 512
+# VMEM for the double-buffered row blocks of a step.
+_GROUP_TILE_BYTES = 16 << 20
 
 
-def _valid_padded_rows(x: Any, offsets: Any, max_len: int) -> Any:
-    """``x`` with the rows outside every group's first ``max_len`` zeroed, padded
-    with zero rows to a multiple of the group tile. Masking the padded rows lets
-    XLA fuse the pad into the mask: one pass over ``x`` instead of two."""
-    rows = x.shape[0] + (-x.shape[0]) % _GROUP_TILE_ROWS
-    _, valid = _valid_rows(offsets, rows, max_len)
-    return jnp.where(valid[:, None], jnp.pad(x, ((0, rows - x.shape[0]), (0, 0))), 0)
+def _group_tile(rows: int, row_bytes: int) -> int:
+    tile = _GROUP_TILE_ROWS
+    while tile > _GROUP_CHUNK_ROWS and (
+        tile // 2 >= rows or 2 * tile * row_bytes > _GROUP_TILE_BYTES
+    ):
+        tile //= 2
+    return tile
+
+
+def _group_steps(
+    offsets: Any, rows: int, tile: int, every_group: bool
+) -> tuple[Any, Any, Any, Any]:
+    """Megablox metadata over ``rows`` in tiles: the offsets of the rows each
+    group owns, the group and tile of each grid step, and the number of steps.
+    Without ``every_group`` the last group also owns the rows past the end, so
+    every row of every tile has an owner; with it, empty groups get a step."""
+    sizes = jnp.diff(offsets)
+    padded = pl.cdiv(rows, tile) * tile
+    if not every_group:
+        sizes = sizes.at[-1].add(padded - offsets[-1])
+    (owners, groups, tiles), steps = make_group_metadata(
+        group_sizes=sizes,
+        m=padded,
+        tm=tile,
+        start_group=jnp.array(0, jnp.int32),
+        num_nonzero_groups=sizes.shape[0],
+        visit_empty_groups=every_group,
+    )
+    return owners, groups, tiles, steps
+
+
+def _row_block(step: Any, offsets: Any, owners: Any, groups: Any, tiles: Any) -> Any:
+    return tiles[step], 0
+
+
+def _group_block(step: Any, offsets: Any, owners: Any, groups: Any, tiles: Any) -> Any:
+    return groups[step], 0, 0
+
+
+def _step_rows(
+    offsets: Any, owners: Any, groups: Any, tiles: Any, tile: int, max_len: int
+) -> tuple[Any, Any, Any, Any, Any]:
+    """The step's group, first row, valid rows [start, end), and owned-rows end."""
+    step = pl.program_id(0)
+    group = groups[step]
+    start = offsets[group]
+    end = jnp.minimum(offsets[group + 1], start + max_len)
+    return group, tiles[step] * tile, start, end, owners[group + 1]
+
+
+def _row_chunks(
+    tile: int, first: Any, start: Any, end: Any, owned: Any
+) -> list[tuple[Any, Any, Any, Any]]:
+    """Per chunk of a step: its rows, first row, whether all its rows are valid
+    rows of the group, and whether any is one of the group's rows."""
+    chunks = []
+    for index in range(tile // _GROUP_CHUNK_ROWS):
+        lo = first + index * _GROUP_CHUNK_ROWS
+        hi = lo + _GROUP_CHUNK_ROWS
+        rows = pl.ds(index * _GROUP_CHUNK_ROWS, _GROUP_CHUNK_ROWS)
+        chunks.append(
+            (rows, lo, (start <= lo) & (hi <= end), (lo < owned) & (hi > start))
+        )
+    return chunks
+
+
+def _chunk_rows(lo: Any) -> Any:
+    return lo + jax.lax.broadcasted_iota(jnp.int32, (_GROUP_CHUNK_ROWS, 1), 0)
 
 
 def _native_pair_forward_enabled() -> bool:
@@ -599,95 +660,93 @@ def _packed_bmm(
             max_len,
             interpret,
         )
-    if values.shape[0] == 0:
-        return jnp.zeros((0, weights.shape[2]), jnp.float32)
-    _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _valid_padded_rows(values, offsets, max_len)
-    sizes = jnp.diff(offsets).astype(jnp.int32)
-    with jax.enable_x64(False):
-        out = gmm(
-            lhs,
-            weights,
-            sizes,
-            preferred_element_type=jnp.float32,
-            tiling=(
-                _GROUP_TILE_ROWS,
-                ((values.shape[1] + 127) // 128) * 128,
-                min(512, ((weights.shape[2] + 127) // 128) * 128),
-            ),
-            interpret=interpret,
-        )[: values.shape[0]]
-    return jnp.where(valid[:, None], out, 0)
+    return _grouped_matmul(values, weights, None, offsets, max_len, interpret)
 
 
-def _gmm_with_bias(lhs: Any, rhs: Any, bias: Any, sizes: Any, interpret: bool) -> Any:
-    """Grouped ``lhs @ rhs + bias``; rows outside every group are left unwritten."""
-    m, k = lhs.shape
-    n = rhs.shape[2]
-    tm = _GROUP_TILE_ROWS
-    tk, tn = ((k + 127) // 128) * 128, min(512, ((n + 127) // 128) * 128)
-    metadata, active_tiles = make_group_metadata(
-        group_sizes=sizes,
-        m=m,
-        tm=tm,
-        start_group=jnp.array(0, jnp.int32),
-        num_nonzero_groups=rhs.shape[0],
-        visit_empty_groups=False,
+def _grouped_matmul_kernel(
+    offsets: Any,
+    owners: Any,
+    groups: Any,
+    tiles: Any,
+    x_ref: Any,
+    w_ref: Any,
+    *refs: Any,
+    tile: int,
+    max_len: int,
+    input_dtype: Any,
+) -> None:
+    out_ref = refs[-1]
+    _, first, start, end, owned = _step_rows(
+        offsets, owners, groups, tiles, tile, max_len
     )
-    input_dtype = common.select_input_dtype(lhs, rhs)
 
-    def kernel(md: Any, x: Any, w: Any, b: Any, out: Any, acc: Any) -> None:
-        tile = pl.program_id(1)
-        xx, ww = x[...], w[...]
-        if k % tk:
-            xx = jnp.where(jnp.arange(tk)[None, :] < k, xx.astype(jnp.float32), 0)
-            ww = jnp.where(jnp.arange(tk)[:, None] < k, ww.astype(jnp.float32), 0)
-        acc[...] = jnp.zeros((tm, tn), jnp.float32)
-        acc[...] += jax.lax.dot_general(
-            xx.astype(input_dtype),
-            ww.astype(input_dtype),
-            (((1,), (0,)), ((), ())),
+    def project(rows: Any) -> Any:
+        out = jnp.dot(
+            x_ref[rows, :].astype(input_dtype),
+            w_ref[...].astype(input_dtype),
             preferred_element_type=jnp.float32,
         )
-        projected = acc[...] + b[...][0, :][None, :].astype(jnp.float32)
-        mask = _get_store_mask(grid_id=tile, group_metadata=md, tm=tm, tn=tn)
-        out[...] = jax.lax.select(mask, projected, out[...])
+        return out + refs[0][...] if len(refs) > 1 else out
 
-    def lhs_index(n_i: Any, tile: Any, md: Any) -> tuple[Any, int]:
-        return md[2][tile], 0
+    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
 
-    def rhs_index(n_i: Any, tile: Any, md: Any) -> tuple[Any, int, Any]:
-        return md[1][tile], 0, n_i
+        @pl.when(inside)
+        def _store(rows: Any = rows) -> None:
+            out_ref[rows, :] = project(rows)
 
-    def bias_index(n_i: Any, tile: Any, md: Any) -> tuple[Any, int, Any]:
-        return md[1][tile], 0, n_i
+        @pl.when(touched & ~inside)
+        def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
+            row = _chunk_rows(lo)
+            valid = jnp.where((row >= start) & (row < end), project(rows), 0.0)
+            out_ref[rows, :] = jnp.where(
+                (row >= start) & (row < owned), valid, out_ref[rows, :]
+            )
 
-    def out_index(n_i: Any, tile: Any, md: Any) -> tuple[Any, Any]:
-        return md[2][tile], n_i
 
-    out_spec = pl.BlockSpec((tm, tn), out_index)
-    call = pl.pallas_call(
-        kernel,
-        name="packed_bmm_bias",
-        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            in_specs=[
-                pl.BlockSpec((tm, tk), lhs_index),
-                pl.BlockSpec((None, tk, tn), rhs_index),
-                pl.BlockSpec((None, 8, tn), bias_index),
-            ],
-            out_specs=out_spec,
-            grid=((n + tn - 1) // tn, active_tiles),
-            scratch_shapes=[pltpu.VMEM((tm, tn), jnp.float32)],
-        ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "arbitrary")
-        ),
-        interpret=interpret,
-    )
-    aligned_bias = jnp.pad(bias[:, None, :], ((0, 0), (0, 7), (0, 0)))
-    return call(metadata, lhs, rhs, aligned_bias)
+def _grouped_matmul(
+    values: Any,
+    weights: Any,
+    bias: Any,
+    offsets: Any,
+    max_len: int,
+    interpret: bool,
+) -> Any:
+    """f32 ``values @ weights[group] (+ bias[group])`` on each group's first
+    ``max_len`` rows; the other rows are zero."""
+    m, k = values.shape
+    groups, _, n = weights.shape
+    if m == 0 or groups == 0:
+        return jnp.zeros((m, n), jnp.float32)
+    tile = _group_tile(m, k * values.dtype.itemsize + n * 4)
+    in_specs = [
+        pl.BlockSpec((tile, k), _row_block),
+        pl.BlockSpec((None, k, n), _group_block),
+    ]
+    operands = [values, weights]
+    if bias is not None:
+        in_specs.append(pl.BlockSpec((None, 1, n), _group_block))
+        operands.append(bias.astype(jnp.float32)[:, None, :])
+    with jax.enable_x64(False):
+        offsets = offsets.astype(jnp.int32)
+        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, False)
+        return pl.pallas_call(
+            functools.partial(
+                _grouped_matmul_kernel,
+                tile=tile,
+                max_len=max_len,
+                input_dtype=common.select_input_dtype(values, weights),
+            ),
+            name="grouped_matmul",
+            out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=4,
+                grid=(steps,),
+                in_specs=in_specs,
+                out_specs=pl.BlockSpec((tile, n), _row_block),
+            ),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+            interpret=interpret,
+        )(offsets, owners, group_ids, tiles, *operands)
 
 
 def _packed_bmm_add(
@@ -702,15 +761,7 @@ def _packed_bmm_add(
         return _packed_bmm_native_pair(
             values, weights, bias, offsets, max_len, interpret
         )
-    if values.shape[0] == 0:
-        return jnp.zeros((0, weights.shape[2]), jnp.float32)
-    _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    lhs = _valid_padded_rows(values, offsets, max_len)
-    with jax.enable_x64(False):
-        out = _gmm_with_bias(
-            lhs, weights, bias, jnp.diff(offsets).astype(jnp.int32), interpret
-        )[: values.shape[0]]
-    return jnp.where(valid[:, None], out, 0)
+    return _grouped_matmul(values, weights, bias, offsets, max_len, interpret)
 
 
 def _packed_bmm_backward(
@@ -725,32 +776,93 @@ def _packed_bmm_backward(
         return jnp.zeros_like(values), jnp.zeros_like(weights)
     if values.dtype == weights.dtype == jnp.bfloat16:
         grad = grad.astype(jnp.bfloat16)
-    _, valid = _valid_rows(offsets, values.shape[0], max_len)
-    grad = _valid_padded_rows(grad, offsets, max_len)
-    sizes = jnp.diff(offsets).astype(jnp.int32)
+    dv = _grouped_matmul_transposed(
+        grad, weights, offsets, max_len, values.dtype, interpret
+    )
+    dw = _packed_weight_grad(
+        values, grad, offsets.astype(jnp.int32), max_len, weights.dtype, interpret
+    )
+    return dv, dw
+
+
+def _grouped_matmul_transposed_kernel(
+    offsets: Any,
+    owners: Any,
+    groups: Any,
+    tiles: Any,
+    g_ref: Any,
+    w_ref: Any,
+    out_ref: Any,
+    *,
+    tile: int,
+    max_len: int,
+    input_dtype: Any,
+) -> None:
+    _, first, start, end, owned = _step_rows(
+        offsets, owners, groups, tiles, tile, max_len
+    )
+
+    def project(g: Any) -> Any:
+        return jax.lax.dot_general(
+            g.astype(input_dtype),
+            w_ref[...].astype(input_dtype),
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(out_ref.dtype)
+
+    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, owned):
+
+        @pl.when(inside)
+        def _store(rows: Any = rows) -> None:
+            out_ref[rows, :] = project(g_ref[rows, :])
+
+        @pl.when(touched & ~inside)
+        def _store_rows(rows: Any = rows, lo: Any = lo) -> None:
+            row = _chunk_rows(lo)
+            valid = (row >= start) & (row < end)
+            zero = jnp.zeros((), out_ref.dtype)
+            g = jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype))
+            out_ref[rows, :] = jnp.where(
+                (row >= start) & (row < owned),
+                jnp.where(valid, project(g), zero),
+                out_ref[rows, :],
+            )
+
+
+def _grouped_matmul_transposed(
+    grad: Any, weights: Any, offsets: Any, max_len: int, dtype: Any, interpret: bool
+) -> Any:
+    """``grad @ weights[group].T`` as ``dtype`` on each group's first ``max_len``
+    rows; the other rows are zero."""
+    m, n = grad.shape
+    groups, k, _ = weights.shape
+    if groups == 0:
+        return jnp.zeros((m, k), dtype)
+    tile = _group_tile(m, n * grad.dtype.itemsize + k * jnp.dtype(dtype).itemsize)
     with jax.enable_x64(False):
-        dv = gmm(
-            grad,
-            weights,
-            sizes,
-            preferred_element_type=values.dtype,
-            tiling=(
-                _GROUP_TILE_ROWS,
-                ((grad.shape[1] + 127) // 128) * 128,
-                min(1024, ((values.shape[1] + 127) // 128) * 128),
+        offsets = offsets.astype(jnp.int32)
+        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, False)
+        return pl.pallas_call(
+            functools.partial(
+                _grouped_matmul_transposed_kernel,
+                tile=tile,
+                max_len=max_len,
+                input_dtype=common.select_input_dtype(grad, weights),
             ),
-            transpose_rhs=True,
+            name="grouped_matmul_transposed",
+            out_shape=jax.ShapeDtypeStruct((m, k), dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=4,
+                grid=(steps,),
+                in_specs=[
+                    pl.BlockSpec((tile, n), _row_block),
+                    pl.BlockSpec((None, k, n), _group_block),
+                ],
+                out_specs=pl.BlockSpec((tile, k), _row_block),
+            ),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
             interpret=interpret,
-        )[: values.shape[0]]
-        dw = _packed_weight_grad(
-            values,
-            grad,
-            offsets.astype(jnp.int32),
-            max_len,
-            weights.dtype,
-            interpret,
-        )
-    return jnp.where(valid[:, None], dv, 0), dw
+        )(offsets, owners, group_ids, tiles, grad, weights)
 
 
 def _packed_weight_grad(
@@ -761,35 +873,105 @@ def _packed_weight_grad(
     dtype: Any,
     interpret: bool,
 ) -> Any:
-    """``grad`` comes from ``_valid_padded_rows``: masked, with the padded rows."""
     if values.dtype == jnp.bfloat16:
         grad = grad.astype(jnp.bfloat16)
     reduction = os.environ.get("RECIR_PACKED_WEIGHT_GRAD_REDUCTION", "tgmm")
     if reduction == "aligned_full_k":
         return _packed_weight_grad_aligned(
-            values, grad[: values.shape[0]], offsets, max_len, dtype, interpret
+            values, grad, offsets, max_len, dtype, interpret
         )
     if reduction != "tgmm":
         raise ValueError(f"Invalid RECIR_PACKED_WEIGHT_GRAD_REDUCTION: {reduction!r}")
     groups = offsets.shape[0] - 1
     if max_len == 0 or groups == 0 or values.shape[0] == 0:
         return jnp.zeros((groups, values.shape[1], grad.shape[1]), dtype)
-    lhs = _valid_padded_rows(values, offsets, max_len)
-    rhs = grad
-    with jax.enable_x64(False):
-        result = tgmm(
-            lhs.T,
-            rhs,
-            jnp.diff(offsets).astype(jnp.int32),
-            preferred_element_type=dtype,
-            tiling=(
-                _GROUP_TILE_ROWS,
-                min(1024, ((values.shape[1] + 127) // 128) * 128),
-                min(512, ((grad.shape[1] + 127) // 128) * 128),
-            ),
-            interpret=interpret,
+    return _grouped_weight_grad(values, grad, offsets, max_len, dtype, interpret)
+
+
+def _grouped_weight_grad_kernel(
+    offsets: Any,
+    owners: Any,
+    groups: Any,
+    tiles: Any,
+    x_ref: Any,
+    g_ref: Any,
+    out_ref: Any,
+    acc_ref: Any,
+    *,
+    tile: int,
+    max_len: int,
+    input_dtype: Any,
+) -> None:
+    step, last = pl.program_id(0), pl.num_programs(0) - 1
+    group, first, start, end, _ = _step_rows(
+        offsets, owners, groups, tiles, tile, max_len
+    )
+
+    @pl.when((step == 0) | (groups[jnp.maximum(step - 1, 0)] != group))
+    def _zero() -> None:
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    def accumulate(x: Any, g: Any) -> None:
+        acc_ref[...] += jax.lax.dot_general(
+            x.astype(input_dtype),
+            g.astype(input_dtype),
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
-    return result.astype(dtype)
+
+    for rows, lo, inside, touched in _row_chunks(tile, first, start, end, end):
+
+        @pl.when(inside)
+        def _add(rows: Any = rows) -> None:
+            accumulate(x_ref[rows, :], g_ref[rows, :])
+
+        @pl.when(touched & ~inside)
+        def _add_rows(rows: Any = rows, lo: Any = lo) -> None:
+            row = _chunk_rows(lo)
+            valid = (row >= start) & (row < end)
+            accumulate(
+                jnp.where(valid, x_ref[rows, :], jnp.zeros((), x_ref.dtype)),
+                jnp.where(valid, g_ref[rows, :], jnp.zeros((), g_ref.dtype)),
+            )
+
+    @pl.when((step == last) | (groups[jnp.minimum(step + 1, last)] != group))
+    def _store() -> None:
+        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+
+
+def _grouped_weight_grad(
+    values: Any, grad: Any, offsets: Any, max_len: int, dtype: Any, interpret: bool
+) -> Any:
+    """``values[rows].T @ grad[rows]`` as ``dtype`` over each group's first
+    ``max_len`` rows."""
+    m, k = values.shape
+    n = grad.shape[1]
+    tile = _group_tile(m, k * values.dtype.itemsize + n * grad.dtype.itemsize)
+    with jax.enable_x64(False):
+        offsets = offsets.astype(jnp.int32)
+        owners, group_ids, tiles, steps = _group_steps(offsets, m, tile, True)
+        return pl.pallas_call(
+            functools.partial(
+                _grouped_weight_grad_kernel,
+                tile=tile,
+                max_len=max_len,
+                input_dtype=common.select_input_dtype(values, grad),
+            ),
+            name="grouped_weight_grad",
+            out_shape=jax.ShapeDtypeStruct((offsets.shape[0] - 1, k, n), dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=4,
+                grid=(steps,),
+                in_specs=[
+                    pl.BlockSpec((tile, k), _row_block),
+                    pl.BlockSpec((tile, n), _row_block),
+                ],
+                out_specs=pl.BlockSpec((None, k, n), _group_block),
+                scratch_shapes=[pltpu.VMEM((k, n), jnp.float32)],
+            ),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+            interpret=interpret,
+        )(offsets, owners, group_ids, tiles, values, grad)
 
 
 def _packed_weight_grad_aligned(
