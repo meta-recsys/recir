@@ -20,6 +20,8 @@ import numpy as np
 from recir.ops.pallas.hstu_postproc import (
     hstu_postproc_bwd,
     hstu_postproc_fwd,
+    hstu_postproc_proj_bwd,
+    hstu_postproc_proj_fwd,
     hstu_postproc_reference,
     keep_scale,
     keep_threshold,
@@ -36,6 +38,14 @@ def _inputs(rows: int, dim: int) -> tuple[jax.Array, ...]:
     b = (0.1 * jax.random.normal(k[3], (dim,))).astype(jnp.bfloat16)
     g = (jax.random.normal(k[4], (rows, 3 * dim)) * 0.01).astype(jnp.bfloat16)
     return x, u, w, b, g
+
+
+def _projection_inputs(rows: int, dim: int) -> tuple[jax.Array, ...]:
+    k = jax.random.split(jax.random.PRNGKey(1), 3)
+    res = jax.random.normal(k[0], (rows, dim)).astype(jnp.bfloat16)
+    wo = (jax.random.normal(k[1], (3 * dim, dim)) * 0.05).astype(jnp.bfloat16)
+    g = (jax.random.normal(k[2], (rows, dim)) * 0.01).astype(jnp.bfloat16)
+    return res, wo, g
 
 
 def _rel(a: jax.Array, b: jax.Array) -> float:
@@ -109,6 +119,45 @@ class HstuPostprocTest(unittest.TestCase):
                 )
                 self.assertEqual(y.shape, (self.ROWS, 3 * self.DIM))
                 self.assertEqual([t.shape for t in grads[:2]], [x.shape, u.shape])
+
+    def test_projection_matches_the_prologue_kernel_and_a_matmul(self) -> None:
+        x, u, w, b, _ = _inputs(self.ROWS, self.DIM)
+        res, wo, _ = _projection_inputs(self.ROWS, self.DIM)
+        for keep_prob in (1.0, 0.9):
+            with self.subTest(keep_prob=keep_prob):
+                common = {"eps": _EPS, "keep_prob": keep_prob, "rows": self.TILE}
+                out = hstu_postproc_proj_fwd(
+                    res, x, u, w, b, wo, 7, **common, interpret=True
+                )
+                y = hstu_postproc_fwd(x, u, w, b, 7, **common, interpret=True)
+                expected = res.astype(jnp.float32) + jnp.dot(
+                    y, wo, preferred_element_type=jnp.float32
+                )
+                self.assertEqual(out.shape, res.shape)
+                self.assertLess(_rel(out, expected), 1e-2)
+
+    def test_projection_backward_matches_the_prologue_kernels(self) -> None:
+        x, u, w, b, _ = _inputs(self.ROWS, self.DIM)
+        _, wo, g = _projection_inputs(self.ROWS, self.DIM)
+        for keep_prob in (1.0, 0.9):
+            with self.subTest(keep_prob=keep_prob):
+                common = {"eps": _EPS, "keep_prob": keep_prob, "rows": self.TILE}
+                got = hstu_postproc_proj_bwd(
+                    g, x, u, w, b, wo, 7, **common, interpret=True
+                )
+                y = hstu_postproc_fwd(x, u, w, b, 7, **common, interpret=True)
+                expected = (
+                    *hstu_postproc_bwd(
+                        jnp.dot(g, wo.T), x, u, w, b, 7, **common, interpret=True
+                    ),
+                    jnp.dot(y.T, g, preferred_element_type=jnp.float32),
+                )
+                for name, got_, want in zip(
+                    ("dx", "du", "dw", "db", "dwo"), got, expected
+                ):
+                    with self.subTest(name):
+                        self.assertEqual(got_.shape, want.shape)
+                        self.assertLess(_rel(got_, want), 1e-2)
 
     def test_keep_threshold_and_scale_match_the_hash_dropout(self) -> None:
         # recir/torchax/ops/jrandom.py: round(f32(p) * 65536), and noise / p.
