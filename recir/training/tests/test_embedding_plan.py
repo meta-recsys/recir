@@ -6,23 +6,51 @@
 
 
 import unittest
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast, Optional
 
 import torch
-from recir.distributed.sharding_plan import EmbeddingShardingType, row_wise_local_rows
+from recir.distributed.sharding_plan import (
+    EmbeddingShardingType,
+    row_block,
+    row_wise_local_rows,
+)
 from recir.training.embedding_plan import (
     build_embedding_plan,
     DEFAULT_ROW_WISE_MIN_ROWS,
     should_row_wise_shard,
 )
 from torch import nn
+from torch.distributed._shard.metadata import ShardMetadata
+from torch.distributed._shard.sharding_spec import EnumerableShardingSpec
 from torch.distributed.tensor import Shard
-from torchrec.distributed.sharding_plan import calculate_shard_sizes_and_offsets
-from torchrec.distributed.types import ShardingType
-from torchrec.modules.embedding_configs import EmbeddingBagConfig
-from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.distributed.embedding import EmbeddingCollectionSharder
+from torchrec.distributed.embedding_types import EmbeddingComputeKernel
+from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
+from torchrec.distributed.planner import EmbeddingShardingPlanner, Topology
+from torchrec.distributed.planner.types import ParameterConstraints
+from torchrec.distributed.sharding_plan import (
+    calculate_shard_sizes_and_offsets,
+    construct_module_sharding_plan,
+    data_parallel,
+    row_wise,
+    table_row_wise,
+    table_wise,
+)
+from torchrec.distributed.types import (
+    EmbeddingModuleShardingPlan,
+    ModuleSharder,
+    ParameterSharding,
+    ShardingPlan,
+    ShardingType,
+)
+from torchrec.modules.embedding_configs import EmbeddingBagConfig, EmbeddingConfig
+from torchrec.modules.embedding_modules import (
+    EmbeddingBagCollection,
+    EmbeddingCollection,
+)
 
 
 class _LocationType(Enum):
@@ -475,3 +503,405 @@ class TableRowWisePlanTest(unittest.TestCase):
                     ],
                     torchrec_rows,
                 )
+
+
+# Rows and declared sharding by table name.
+_Tables = Mapping[str, tuple[int, ShardingType]]
+
+_IMPORTED_TABLES: _Tables = {
+    "node_0": (21, ShardingType.TABLE_ROW_WISE),
+    "node_1": (3, ShardingType.TABLE_ROW_WISE),
+    "owned": (10, ShardingType.TABLE_WISE),
+    "spread": (40, ShardingType.ROW_WISE),
+    "replicated": (6, ShardingType.DATA_PARALLEL),
+}
+
+
+class _ImportModel(nn.Module):
+    """Pooled tables in ``ebc``, sequence tables, if any, in ``ec``."""
+
+    def __init__(
+        self, pooled: _Tables = _IMPORTED_TABLES, sequence: Optional[_Tables] = None
+    ) -> None:
+        super().__init__()
+        meta = torch.device("meta")
+        self.ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name=name,
+                    embedding_dim=4,
+                    num_embeddings=rows,
+                    feature_names=[name],
+                )
+                for name, (rows, _sharding) in pooled.items()
+            ],
+            device=meta,
+        )
+        if sequence:
+            self.ec = EmbeddingCollection(
+                tables=[
+                    EmbeddingConfig(
+                        name=name,
+                        embedding_dim=4,
+                        num_embeddings=rows,
+                        feature_names=[name],
+                    )
+                    for name, (rows, _sharding) in sequence.items()
+                ],
+                device=meta,
+            )
+
+
+def _table_configs(*tables: _Tables) -> dict[str, _Table]:
+    return {
+        name: _table(rows, sharding)
+        for group in tables
+        for name, (rows, sharding) in group.items()
+    }
+
+
+def _plan_with_torchrec_planner(
+    model: _ImportModel, tables: _Tables, world_size: int, local_world_size: int
+) -> ShardingPlan:
+    """Plan as MVAI's DMP does: constraints pin each table's declared sharding
+    and its kernel, as `get_train_planner_constraints` does for HBM tables."""
+    planner = EmbeddingShardingPlanner(
+        topology=Topology(
+            world_size=world_size,
+            local_world_size=local_world_size,
+            compute_device="cuda",
+        ),
+        constraints={
+            name: ParameterConstraints(
+                sharding_types=[sharding.value],
+                compute_kernels=[
+                    (
+                        EmbeddingComputeKernel.DENSE
+                        if sharding == ShardingType.DATA_PARALLEL
+                        else EmbeddingComputeKernel.FUSED
+                    ).value
+                ],
+            )
+            for name, (_rows, sharding) in tables.items()
+        },
+    )
+    sharders = [
+        cast(ModuleSharder[nn.Module], sharder)
+        for sharder in (EmbeddingBagCollectionSharder(), EmbeddingCollectionSharder())
+    ]
+    return planner.plan(model, sharders)
+
+
+def _planned(sharding_plan: ShardingPlan, table: str) -> ParameterSharding:
+    return cast(EmbeddingModuleShardingPlan, sharding_plan.plan["ebc"])[table]
+
+
+def _moved(parameter_sharding: ParameterSharding, by: int) -> ParameterSharding:
+    """``parameter_sharding`` with each shard ``by`` ranks later."""
+    spec = parameter_sharding.sharding_spec
+    assert isinstance(spec, EnumerableShardingSpec)
+    ranks = [rank + by for rank in cast(list[int], parameter_sharding.ranks)]
+    parameter_sharding.ranks = ranks
+    parameter_sharding.sharding_spec = EnumerableShardingSpec(
+        [
+            ShardMetadata(
+                shard.shard_offsets, shard.shard_sizes, f"rank:{rank}/cuda:{rank}"
+            )
+            for rank, shard in zip(ranks, spec.shards, strict=True)
+        ]
+    )
+    return parameter_sharding
+
+
+def _fqn(module: str, table: str) -> str:
+    collection = {"ebc": "embedding_bags", "ec": "embeddings"}[module]
+    return f"{module}.{collection}.{table}.weight"
+
+
+class ShardingPlanImportTest(unittest.TestCase):
+    def _build(
+        self,
+        sharding_plan: ShardingPlan,
+        tables: Optional[dict[str, _Table]] = None,
+        model: Optional[nn.Module] = None,
+        world_size: int = 8,
+    ) -> Any:
+        tables = _table_configs(_IMPORTED_TABLES) if tables is None else tables
+        return build_embedding_plan(
+            _ImportModel() if model is None else model,
+            set(tables),
+            world_size=world_size,
+            embedding_tables=cast(Any, tables),
+            sharding_plan=sharding_plan,
+        )
+
+    def _constructed_plan(
+        self, local_size: int = 4, world_size: int = 8, **overrides: Any
+    ) -> ShardingPlan:
+        generators = {
+            "node_0": table_row_wise(host_index=0),
+            "node_1": table_row_wise(host_index=1),
+            "owned": table_wise(rank=5),
+            "spread": row_wise(),
+            "replicated": data_parallel(),
+            **overrides,
+        }
+        return ShardingPlan(
+            {
+                "ebc": construct_module_sharding_plan(
+                    _ImportModel().ebc,
+                    generators,
+                    local_size=local_size,
+                    world_size=world_size,
+                    device_type="cuda",
+                )
+            }
+        )
+
+    def _with_sharding(
+        self, name: str, parameter_sharding: ParameterSharding
+    ) -> ShardingPlan:
+        sharding_plan = self._constructed_plan()
+        cast(EmbeddingModuleShardingPlan, sharding_plan.plan["ebc"])[name] = (
+            parameter_sharding
+        )
+        return sharding_plan
+
+    def _assert_row_blocks_match(
+        self,
+        plan: Any,
+        sharding_plan: ShardingPlan,
+        model: nn.Module,
+        world_size: int = 8,
+    ) -> None:
+        """Every planned shard of a sharded table is RecIR's row block on its
+        rank."""
+        rows = {fqn: p.shape[0] for fqn, p in model.named_parameters()}
+        for module, module_plan in sharding_plan.plan.items():
+            for name, parameter_sharding in cast(
+                EmbeddingModuleShardingPlan, module_plan
+            ).items():
+                fqn = _fqn(module, name)
+                if fqn not in plan.sharding_map:
+                    continue
+                spec = parameter_sharding.sharding_spec
+                assert isinstance(spec, EnumerableShardingSpec)
+                ranks = plan.row_ranks(fqn, world_size)
+                self.assertEqual(list(ranks), parameter_sharding.ranks, name)
+                for rank, shard in zip(ranks, spec.shards, strict=True):
+                    self.assertEqual(
+                        row_block(rows[fqn], ranks, rank),
+                        (shard.shard_offsets[0], shard.shard_sizes[0]),
+                        f"{name} on rank {rank}",
+                    )
+
+    def test_imports_constructed_plan(self) -> None:
+        sharding_plan = self._constructed_plan()
+
+        plan = self._build(sharding_plan)
+
+        self.assertEqual(
+            plan.sharding_map,
+            {
+                _fqn("ebc", "node_0"): EmbeddingShardingType.TABLE_ROW_WISE,
+                _fqn("ebc", "node_1"): EmbeddingShardingType.TABLE_ROW_WISE,
+                _fqn("ebc", "owned"): EmbeddingShardingType.TABLE_WISE,
+                _fqn("ebc", "spread"): EmbeddingShardingType.ROW_WISE,
+            },
+        )
+        self.assertEqual(
+            plan.table_row_wise_group_map,
+            {_fqn("ebc", "node_0"): 0, _fqn("ebc", "node_1"): 1},
+        )
+        self.assertEqual(plan.table_row_wise_group_size, 4)
+        self.assertEqual(plan.table_wise_rank_map, {_fqn("ebc", "owned"): 5})
+        self._assert_row_blocks_match(plan, sharding_plan, _ImportModel())
+
+    def test_imports_planner_placement_on_two_nodes(self) -> None:
+        model = _ImportModel()
+        sharding_plan = _plan_with_torchrec_planner(
+            model, _IMPORTED_TABLES, world_size=8, local_world_size=4
+        )
+
+        plan = self._build(sharding_plan)
+
+        first_ranks = {
+            name: cast(list[int], _planned(sharding_plan, name).ranks)[0]
+            for name in ("node_0", "node_1")
+        }
+        self.assertEqual(plan.table_row_wise_group_size, 4)
+        self.assertEqual(
+            plan.table_row_wise_group_map,
+            {_fqn("ebc", name): rank // 4 for name, rank in first_ranks.items()},
+        )
+        self._assert_row_blocks_match(plan, sharding_plan, model)
+
+    def test_node_of_every_rank_is_row_wise(self) -> None:
+        plan = self._build(
+            self._constructed_plan(local_size=8, node_1=table_row_wise(host_index=0))
+        )
+
+        self.assertEqual(
+            plan.sharding_map[_fqn("ebc", "node_0")], EmbeddingShardingType.ROW_WISE
+        )
+        self.assertEqual(plan.table_row_wise_group_map, {})
+        self.assertIsNone(plan.table_row_wise_group_size)
+
+    def test_rejects_shards_that_are_not_row_blocks(self) -> None:
+        sharding_plan = self._constructed_plan()
+        spec = _planned(sharding_plan, "node_0").sharding_spec
+        assert isinstance(spec, EnumerableShardingSpec)
+        # A bucket-aligned split, as ZCH tables may use: the first block gains
+        # a row.
+        first, second = spec.shards[0], spec.shards[1]
+        first.shard_sizes[0] += 1
+        second.shard_offsets[0] += 1
+        second.shard_sizes[0] -= 1
+
+        with self.assertRaisesRegex(ValueError, "row blocks"):
+            self._build(sharding_plan)
+
+    def test_rejects_ranks_that_are_not_recir_placements(self) -> None:
+        # Nodes of 4 ranks, but node_0 on ranks 2 to 5.
+        unaligned = self._with_sharding(
+            "node_0", _moved(_planned(self._constructed_plan(), "node_0"), 2)
+        )
+        # spread row-wise over 4 of the 8 ranks.
+        partial = self._with_sharding(
+            "spread", _planned(self._constructed_plan(world_size=4), "spread")
+        )
+        cases = [
+            (unaligned, "row blocks"),
+            (partial, "row blocks"),
+            (self._constructed_plan(local_size=3), "nodes of 3 ranks"),
+        ]
+        for sharding_plan, message in cases:
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self._build(sharding_plan)
+
+    def test_rejects_table_row_wise_over_several_nodes(self) -> None:
+        multi_node = ParameterSharding(
+            sharding_type=ShardingType.TABLE_ROW_WISE.value,
+            compute_kernel="fused",
+            ranks=list(range(8)),
+            num_twrw_groups=2,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "on 2 nodes"):
+            self._build(self._with_sharding("node_0", multi_node))
+
+    def test_rejects_mixed_node_sizes(self) -> None:
+        # node_1 on ranks 2 and 3, as nodes of two ranks would place it.
+        two_ranks = _planned(self._constructed_plan(local_size=2), "node_1")
+        with self.assertRaisesRegex(ValueError, "one node size"):
+            self._build(self._with_sharding("node_1", two_ranks))
+
+    def test_rejects_local_world_size_with_a_plan(self) -> None:
+        tables = _table_configs(_IMPORTED_TABLES)
+        with self.assertRaisesRegex(ValueError, "do not also pass local_world_size"):
+            build_embedding_plan(
+                _ImportModel(),
+                set(tables),
+                world_size=8,
+                embedding_tables=cast(Any, tables),
+                local_world_size=4,
+                sharding_plan=self._constructed_plan(),
+            )
+
+    def test_rejects_table_the_plan_does_not_place(self) -> None:
+        sharding_plan = self._constructed_plan()
+        cast(EmbeddingModuleShardingPlan, sharding_plan.plan["ebc"]).pop("owned")
+
+        with self.assertRaisesRegex(ValueError, "does not place table 'owned'"):
+            self._build(sharding_plan)
+
+    def test_rejects_plan_that_contradicts_the_declared_sharding(self) -> None:
+        with self.assertRaisesRegex(ValueError, "declares table_wise"):
+            self._build(self._constructed_plan(owned=row_wise()))
+
+    def test_rejects_table_placed_by_two_modules(self) -> None:
+        sharding_plan = self._constructed_plan()
+        sharding_plan.plan["other_ebc"] = sharding_plan.plan["ebc"]
+
+        with self.assertRaisesRegex(ValueError, "more than one module"):
+            self._build(sharding_plan)
+
+    def test_rejects_unsupported_planned_sharding(self) -> None:
+        column_wise = ParameterSharding(
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            compute_kernel="fused",
+            ranks=[0, 1],
+        )
+        tables = _table_configs(_IMPORTED_TABLES)
+        tables["spread"] = _table(40)
+        with self.assertRaisesRegex(NotImplementedError, "COLUMN_WISE"):
+            self._build(self._with_sharding("spread", column_wise), tables=tables)
+
+    def test_imports_planner_placement_of_an_xsm_like_mix(self) -> None:
+        # XSM's mix: mostly table-row-wise pooled tables, a few row-wise,
+        # table-wise and data-parallel ones, and row-wise sequence tables in an
+        # EC. Its MPZCH tables have 2880 buckets of whole rows; row-wise tables
+        # of 2880 * k rows stand in for them, since TorchRec splits such a
+        # table's buckets as RecIR splits its rows when the world size divides
+        # 2880.
+        pooled: dict[str, tuple[int, ShardingType]] = {
+            f"twrw_{i}": (50_001 + 37_003 * i, ShardingType.TABLE_ROW_WISE)
+            for i in range(40)
+        }
+        pooled |= {
+            "zch_media": (2880 * 1000, ShardingType.ROW_WISE),
+            "zch_author": (2880 * 500, ShardingType.ROW_WISE),
+            "rw": (1_000_003, ShardingType.ROW_WISE),
+            "tw_0": (20_001, ShardingType.TABLE_WISE),
+            "tw_1": (30_001, ShardingType.TABLE_WISE),
+            "dp_0": (50_001, ShardingType.DATA_PARALLEL),
+            "dp_1": (1_001, ShardingType.DATA_PARALLEL),
+            "dp_2": (5_001, ShardingType.DATA_PARALLEL),
+        }
+        sequence = {"seq_post": (3_000_001, ShardingType.ROW_WISE)}
+        model = _ImportModel(pooled, sequence)
+        tables = _table_configs(pooled, sequence)
+        expected_types = {
+            ShardingType.TABLE_ROW_WISE: EmbeddingShardingType.TABLE_ROW_WISE,
+            ShardingType.ROW_WISE: EmbeddingShardingType.ROW_WISE,
+            ShardingType.TABLE_WISE: EmbeddingShardingType.TABLE_WISE,
+        }
+        for world_size in (80, 192):
+            with self.subTest(world_size=world_size):
+                sharding_plan = _plan_with_torchrec_planner(
+                    model, {**pooled, **sequence}, world_size, local_world_size=8
+                )
+
+                plan = self._build(sharding_plan, tables, model, world_size)
+
+                self.assertEqual(
+                    plan.sharding_map,
+                    {
+                        _fqn(module, name): expected_types[sharding]
+                        for module, group in (("ebc", pooled), ("ec", sequence))
+                        for name, (_rows, sharding) in group.items()
+                        if sharding != ShardingType.DATA_PARALLEL
+                    },
+                )
+                self.assertEqual(plan.table_row_wise_group_size, 8)
+                self.assertGreater(len(set(plan.table_row_wise_group_map.values())), 1)
+                self._assert_row_blocks_match(plan, sharding_plan, model, world_size)
+                for name in ("zch_media", "zch_author"):
+                    spec = _planned(sharding_plan, name).sharding_spec
+                    assert isinstance(spec, EnumerableShardingSpec)
+                    self.assertEqual(
+                        calculate_shard_sizes_and_offsets(
+                            torch.empty(pooled[name][0], 4, device="meta"),
+                            world_size,
+                            8,
+                            ShardingType.ROW_WISE.value,
+                            num_buckets=2880,
+                        ),
+                        (
+                            [shard.shard_sizes for shard in spec.shards],
+                            [shard.shard_offsets for shard in spec.shards],
+                        ),
+                        name,
+                    )
