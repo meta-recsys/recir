@@ -29,6 +29,7 @@ from recir.torchax.ops.onehot_segment_sum import (
     onehot_gather_enabled,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
+    onehot_window_segment_sum,
 )
 from recir.torchax.ops.weight_norm import weight_norm, weight_norm_backward
 
@@ -1568,9 +1569,10 @@ def _packed_position_add_backward(
     if onehot_segment_sum_enabled(max(position.shape[0], time.shape[0])):
         # No sort: the sorted segment sum spends 5 ms per table on 328k tokens,
         # mostly serializing the runs of equal indices that sorting creates.
-        dp = onehot_segment_sum(dv, pi, position.shape[0]).astype(position.dtype)
-        dt = onehot_segment_sum(dv, ti, time.shape[0]).astype(time.dtype)
-        return dv, dp, dt
+        # Positions and time buckets change little along a sequence.
+        dp = onehot_window_segment_sum(dv, pi, position.shape[0])
+        dt = onehot_window_segment_sum(dv, ti, time.shape[0])
+        return dv, dp.astype(position.dtype), dt.astype(time.dtype)
     # Sorting (index, row) pairs yields the sorted indices with the order, which
     # spares the scalar gathers index[order] (2.4 ms each on 328k tokens).
     rows = jnp.arange(pi.shape[0], dtype=jnp.int32)
