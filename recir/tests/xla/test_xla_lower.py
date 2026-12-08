@@ -739,3 +739,56 @@ class DeferLateGraphBreaksTest(unittest.TestCase):
             "the dispatch was moved past an in-place write to the base of the "
             "view it reads, so it now reads post-mutation values",
         )
+
+
+def _small_ints(*shape: int) -> torch.Tensor:
+    return torch.randint(-3, 4, shape, generator=torch.Generator().manual_seed(0)).to(
+        torch.float32
+    )
+
+
+class MatmulPerSplitPieceTest(unittest.TestCase):
+    def _rewrite(self, fn, *inputs) -> tuple:
+        from recir.lowering.xla_lower import _matmul_per_split_piece
+
+        gm = make_fx(fn, tracing_mode="fake")(*inputs)
+        rewritten = _matmul_per_split_piece(gm)
+        gm.graph.lint()
+        # Small integers keep every sum exact, whatever order the matmuls add in.
+        for expected, actual in zip(fn(*inputs), gm(*inputs), strict=True):
+            self.assertTrue(torch.equal(expected, actual))
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        return rewritten, targets
+
+    def test_addmm_split_becomes_an_addmm_per_piece(self) -> None:
+        def fn(x, w, b):
+            u, v, q, k = torch.addmm(b, x, w).split([128, 128, 128, 128], dim=1)
+            return u * 2, v, q.view(-1, 2, 64), k
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(64, 256), _small_ints(256, 512), _small_ints(512)
+        )
+        self.assertEqual(rewritten, 1)
+        self.assertNotIn(torch.ops.aten.split_with_sizes.default, targets)
+        self.assertEqual(targets.count(torch.ops.aten.addmm.default), 4)
+
+    def test_mm_split_through_a_view(self) -> None:
+        def fn(x, w):
+            return torch.mm(x, w).view(4, 16, 512).split(256, dim=-1)
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(64, 256), _small_ints(256, 512)
+        )
+        self.assertEqual(rewritten, 1)
+        self.assertNotIn(torch.ops.aten.split.Tensor, targets)
+        self.assertEqual(targets.count(torch.ops.aten.mm.default), 2)
+
+    def test_keeps_the_split_when_rereading_x_costs_more(self) -> None:
+        def fn(x, w, b):
+            return torch.addmm(b, x, w).split(128, dim=1)
+
+        rewritten, targets = self._rewrite(
+            fn, _small_ints(64, 1024), _small_ints(1024, 512), _small_ints(512)
+        )
+        self.assertEqual(rewritten, 0)
+        self.assertEqual(targets.count(torch.ops.aten.addmm.default), 1)

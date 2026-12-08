@@ -13,7 +13,7 @@ import logging
 import operator
 import os
 import weakref
-from typing import Any, Callable, Generator, List, Optional, Set, Tuple
+from typing import Any, Callable, cast, Generator, List, Optional, Set, Tuple
 
 import jax  # @manual
 import jax.numpy as jnp  # @manual
@@ -2119,6 +2119,153 @@ def _writes_to(node: torch.fx.Node, values: Set[torch.fx.Node]) -> bool:
     return False
 
 
+_VIEW_OPS = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default)
+_MATMUL_OPS = (torch.ops.aten.addmm.default, torch.ops.aten.mm.default)
+
+
+def _split_matmul(
+    split: torch.fx.Node,
+) -> Optional[Tuple[torch.fx.Node, torch.fx.Node]]:
+    """``split``'s input and the matmul behind it, through at most one view, when
+    each feeds only the next and all carry tensor metadata."""
+    split_in = split.args[0]
+    if not isinstance(split_in, torch.fx.Node):
+        return None
+    mm = split_in
+    if mm.target in _VIEW_OPS and len(mm.users) == 1:
+        mm = mm.args[0]
+    if not isinstance(mm, torch.fx.Node):
+        return None
+    if mm.target not in _MATMUL_OPS or len(mm.users) != 1:
+        return None
+    nodes = (*mm.args, split_in)
+    if not all(
+        isinstance(a, torch.fx.Node) and isinstance(a.meta.get("val"), torch.Tensor)
+        for a in nodes
+    ):
+        return None
+    return split_in, mm
+
+
+def _split_sizes(arg: Any, n: int) -> Optional[List[int]]:
+    """The piece widths of a split of ``n`` columns by ``arg`` (a size or sizes)."""
+    if isinstance(arg, int):
+        return [min(arg, n - start) for start in range(0, n, arg)]
+    if isinstance(arg, (list, tuple)) and all(isinstance(a, int) for a in arg):
+        return [int(a) for a in arg]
+    return None
+
+
+def _matmul_split_pieces(split: torch.fx.Node) -> Optional[List[int]]:
+    """The piece widths if ``split`` takes its matmul's output apart along the
+    output columns and one matmul per piece reads less than the split copies."""
+    found = _split_matmul(split)
+    if found is None:
+        return None
+    split_in, mm = found
+    *bias, _, w = cast(List[torch.fx.Node], list(mm.args))
+    out_val = split_in.meta["val"]
+    k, n = w.meta["val"].shape
+    dim = split.args[2] if len(split.args) > 2 else split.kwargs.get("dim", 0)
+    if not isinstance(dim, int) or dim % out_val.dim() != out_val.dim() - 1:
+        return None
+    if out_val.shape[-1] != n or (bias and bias[0].meta["val"].shape[-1] not in (1, n)):
+        return None
+    # The weight and bias are sliced by global columns, so they must be whole.
+    if any(
+        v.meta.get("is_fsdp_sharded") or v.meta.get("is_batch_input")
+        for v in (w, *bias)
+    ):
+        return None
+    sizes = _split_sizes(split.args[1], n)
+    if sizes is None or any(size % 128 for size in sizes):
+        return None
+    if (len(sizes) - 1) * k >= 2 * n:
+        return None
+    if not all(
+        u.target is operator.getitem and isinstance(u.args[1], int) for u in split.users
+    ):
+        return None
+    return sizes
+
+
+def _rewrite_matmul_split(
+    gm: torch.fx.GraphModule, split: torch.fx.Node, sizes: List[int]
+) -> None:
+    """Replace ``split``'s pieces with one matmul each (see
+    ``_matmul_per_split_piece``) and erase the split and its matmul."""
+    aten = torch.ops.aten
+    view: Optional[torch.fx.Node] = cast(torch.fx.Node, split.args[0])
+    mm = cast(torch.fx.Node, view)
+    if mm.target in _VIEW_OPS:
+        mm = cast(torch.fx.Node, mm.args[0])
+    else:
+        view = None
+    *bias, x, w = cast(List[torch.fx.Node], list(mm.args))
+    created: List[torch.fx.Node] = []
+
+    def _call(target: Any, *args: Any, **kwargs: Any) -> torch.fx.Node:
+        node = gm.graph.call_function(target, args, kwargs)
+        node.meta["val"] = target(
+            *(a.meta["val"] if isinstance(a, torch.fx.Node) else a for a in args),
+            **kwargs,
+        )
+        created.append(node)
+        return node
+
+    pieces = []
+    start = 0
+    with gm.graph.inserting_before(split):
+        for size in sizes:
+            end = start + size
+            piece_bias = bias
+            if bias and bias[0].meta["val"].shape[-1] > 1:
+                b_dim = bias[0].meta["val"].dim() - 1
+                piece_bias = [_call(aten.slice.Tensor, bias[0], b_dim, start, end)]
+            w_piece = _call(aten.slice.Tensor, w, 1, start, end)
+            piece = _call(mm.target, *piece_bias, x, w_piece, **mm.kwargs)
+            if view is not None:
+                shape = [*view.meta["val"].shape[:-1], size]
+                piece = _call(view.target, piece, shape)
+            pieces.append(piece)
+            start = end
+    for getitem in list(split.users):
+        piece = pieces[cast(int, getitem.args[1])]
+        val = piece.meta["val"]
+        piece.meta.update(getitem.meta)
+        piece.meta.pop("tensor_meta", None)
+        piece.meta["val"] = val
+        getitem.replace_all_uses_with(piece)
+        gm.graph.erase_node(getitem)
+    for node in [split, view, mm, *reversed(created)]:
+        if node is not None and not node.users:
+            gm.graph.erase_node(node)
+
+
+def _matmul_per_split_piece(gm: torch.fx.GraphModule) -> int:
+    """Rewrite ``split(addmm(bias, x, w))`` along the output columns, optionally
+    through one view that keeps the last dim, into one ``addmm`` per piece on the
+    piece's columns of ``w`` and ``bias``; same for ``mm``. Returns the number of
+    splits rewritten.
+
+    XLA writes the whole matmul output and then copies every piece out of it; a
+    matmul per piece writes each piece once, at the cost of reading ``x`` once per
+    piece. Splits where those reads cost more than the copies stay as they are.
+    """
+    split_ops = (torch.ops.aten.split.Tensor, torch.ops.aten.split_with_sizes.default)
+    rewritten = 0
+    for split in list(gm.graph.nodes):
+        if split.op != "call_function" or split.target not in split_ops:
+            continue
+        sizes = _matmul_split_pieces(split)
+        if sizes is not None:
+            _rewrite_matmul_split(gm, split, sizes)
+            rewritten += 1
+    if rewritten:
+        gm.recompile()
+    return rewritten
+
+
 def partial_lower_xla(
     gm: torch.fx.GraphModule,
     backend_type: BackendType = BackendType.XLA_SHARD_MAP,
@@ -2154,6 +2301,11 @@ def partial_lower_xla(
     propagate_fsdp_sharded_meta(gm)
     if os.environ.get("RECIR_LATE_BACKWARD_DISPATCH", "0") == "1":
         _defer_late_graph_breaks(gm)
+    if os.environ.get("RECIR_MATMUL_PER_SPLIT_PIECE", "0") == "1":
+        logger.info(
+            "partial_lower_xla: %d matmul splits rewritten to a matmul per piece",
+            _matmul_per_split_piece(gm),
+        )
     gspmd_fsdp_axis_size = getattr(gm, "meta", {}).get("gspmd_fsdp_axis_size")
 
     def _module_factory(sub_gm: torch.fx.GraphModule) -> _XLAModule:
