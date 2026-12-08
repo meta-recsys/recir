@@ -57,6 +57,11 @@ def _fwd_kernel(
     sub = rows // chunks
     lw = lw_ref[...].astype(jnp.float32)
     lb = lb_ref[...].astype(jnp.float32)
+    # bf16(f32(a) + f32(b)) of two bf16 numbers is their exact sum rounded once
+    # to bf16 (f32 keeps 24 >= 2 * 8 + 2 bits, so the intermediate rounding is
+    # innocuous), which is what the VPU's bf16 add computes: one add on the
+    # packed product instead of widening it and the bias, adding and narrowing.
+    bf16_sum = all(r.dtype == jnp.bfloat16 for r in (*out_refs, b_ref))
     for c in range(chunks):
         part = slice(c * sub, (c + 1) * sub)
         centered, rstd = _statistics(x_ref[part, :].astype(jnp.float32), eps)
@@ -67,10 +72,13 @@ def _fwd_kernel(
                 normed, w_ref[:, cols], preferred_element_type=jnp.float32
             )
             # Rounded before the bias is added, as XLA's addmm does.
-            out_ref[part, :] = (
-                product.astype(out_ref.dtype).astype(jnp.float32)
-                + b_ref[:, cols].astype(jnp.float32)
-            ).astype(out_ref.dtype)
+            rounded = product.astype(out_ref.dtype)
+            if bf16_sum:
+                out_ref[part, :] = rounded + b_ref[:, cols]
+            else:
+                out_ref[part, :] = (
+                    rounded.astype(jnp.float32) + b_ref[:, cols].astype(jnp.float32)
+                ).astype(out_ref.dtype)
 
 
 def _bwd_kernel(
@@ -111,6 +119,17 @@ def _bwd_kernel(
     lw = lw_ref[...].astype(jnp.float32)
     lb = lb_ref[...].astype(jnp.float32)
     sub = rows // chunks
+    # The normalization of every chunk first: it needs none of the matmuls, and
+    # issued ahead of the chunk loop it packs around the first chunk's
+    # input-gradient matmuls (0.5% at RankFM's shapes).
+    stats = []
+    for c in range(chunks):
+        part = slice(c * sub, (c + 1) * sub)
+        centered, rstd = _statistics(x_ref[part, :].astype(jnp.float32), eps)
+        xhat = centered * rstd
+        # The weight gradient contracts over rows: one transpose of the
+        # normalized chunk serves every piece.
+        stats.append((rstd, xhat, (xhat * lw + lb).astype(x_ref.dtype).T))
     for c in range(chunks):
         part = slice(c * sub, (c + 1) * sub)
         grads = [r[part, :] for r in grad_refs]
@@ -121,8 +140,7 @@ def _bwd_kernel(
                 wt_ref[offsets[i] : offsets[i + 1], :],
                 preferred_element_type=jnp.float32,
             )
-        centered, rstd = _statistics(x_ref[part, :].astype(jnp.float32), eps)
-        xhat = centered * rstd
+        rstd, xhat, normed_t = stats[c]
         a = g * lw
         sum_a = jnp.sum(a, axis=-1, keepdims=True)
         sum_ax = jnp.sum(a * xhat, axis=-1, keepdims=True)
@@ -132,9 +150,6 @@ def _bwd_kernel(
         dx_ref[part, :] = dx.astype(dx_ref.dtype)
         dlw_acc[...] += jnp.sum(g * xhat, axis=0, keepdims=True)
         dlb_acc[...] += jnp.sum(g, axis=0, keepdims=True)
-        # The weight gradient contracts over rows: one transpose of the
-        # normalized chunk serves every piece.
-        normed_t = (xhat * lw + lb).astype(x_ref.dtype).T
         for i, grad in enumerate(grads):
             cols = slice(offsets[i], offsets[i + 1])
             db_acc[:, cols] += jnp.sum(grad.astype(jnp.float32), axis=0, keepdims=True)
@@ -188,12 +203,16 @@ def hstu_preprocess_fwd(
     *,
     eps: float,
     widths: Sequence[int],
-    rows: int = 2048,
-    chunks: int = 4,
+    rows: int = 4096,
+    chunks: int = 8,
     interpret: bool = False,
 ) -> list[Any]:
     """The pieces of ``layer_norm(x) @ weight + bias``, ``x`` [n, dim], ``weight``
-    [dim, sum(widths)], in ``x``'s dtype."""
+    [dim, sum(widths)], in ``x``'s dtype.
+
+    Rows are independent here, so the tile only sets the step count: 4096-row
+    tiles of 512-row chunks halve the per-step ramp and drain of 2048-row ones
+    (6% at RankFM's shapes) and give the same bits."""
     _check(x, weight, widths, rows, chunks)
     n, dim = x.shape
     total = sum(widths)
