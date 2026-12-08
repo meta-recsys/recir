@@ -386,10 +386,16 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                     step_j = jnp.full(
                         (L,), jnp.sum(jnp.where(lanes == j, step, 0.0)), jnp.float32
                     )
-                    # Random bits per (step and device, row, column).
+                    # Random bits per (step and device, row, column). The row by a
+                    # masked sum, as step_j: a gather of lane 0 by constant indices
+                    # read another value of rows_vmem than its first lane.
+                    row_j = jnp.full(
+                        (L,),
+                        jnp.sum(jnp.where(lanes == j, rows_vmem[...], 0)),
+                        jnp.int32,
+                    )
                     row_key = key_vmem[...] ^ _hash32(
-                        plsc.load_gather(rows_vmem, (jnp.full((L,), j, jnp.int32),))
-                        * jnp.int32(-1640531535)  # 0x9E3779B1
+                        row_j * jnp.int32(-1640531535)  # 0x9E3779B1
                     )
 
                     # pl.loop traces its body right away, so j, step_j and row_key
