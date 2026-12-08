@@ -84,6 +84,34 @@ def _sigmoid(u: Any) -> Any:
     return 1 / (1 + jnp.exp(-u))
 
 
+def _tanh_silu_enabled() -> bool:
+    """``RECIR_HSTU_POSTPROC_TANH_SILU=1``: ``silu(u)`` as ``h + h * tanh(h)``
+    with ``h = u / 2``, and the sigmoid as ``(1 + tanh(h)) / 2``: one EUP op
+    instead of an exponential and a divide (the projection kernels' forward
+    -5.5%, backward -1.5% at 6144 rows/host). Rounding differs (outputs move by
+    about 2e-5 relative RMS), so it is opt-in."""
+    value = os.environ.get("RECIR_HSTU_POSTPROC_TANH_SILU", "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"Invalid RECIR_HSTU_POSTPROC_TANH_SILU: {value!r}")
+    return value == "1"
+
+
+def _silu_sigmoid(u: Any, tanh: bool) -> tuple[Any, Any]:
+    """``(silu(u), sigmoid(u))`` for the backward kernels."""
+    sig = 0.5 + 0.5 * jnp.tanh(u * 0.5) if tanh else _sigmoid(u)
+    return u * sig, sig
+
+
+def _silu(u: Any, tanh: bool) -> Any:
+    """``silu(u)`` for the forward kernels: ``h + h * tanh(h)``, ``h = u / 2``,
+    is the cheapest tanh form there (the backward also needs the sigmoid, so it
+    takes ``u * sigmoid(u)``; the two differ in rounding only)."""
+    if tanh:
+        h = u * 0.5
+        return h + h * jnp.tanh(h)
+    return u * _sigmoid(u)
+
+
 def _paired_masks() -> bool:
     """``RECIR_DROPOUT_MASK_BITS=16``: two of a tile's three masks from the two
     16-bit halves of one PRNG word, as in recir/torchax/ops/jrandom.py."""
@@ -134,6 +162,7 @@ def _fwd_kernel(
     scale: float,
     dropout: bool,
     paired: bool,
+    tanh: bool,
 ) -> None:
     rows, dim = x_ref.shape
     x = x_ref[...].astype(jnp.float32)
@@ -141,7 +170,7 @@ def _fwd_kernel(
     centered, rstd = _statistics(x, eps)
     w = w_ref[...].astype(jnp.float32)
     normed = centered * rstd * w + b_ref[...].astype(jnp.float32)
-    silu_u = u * _sigmoid(u)
+    silu_u = _silu(u, tanh)
     pieces = (silu_u, x, silu_u * normed)
     if dropout:
         multipliers = _keep_scales(
@@ -173,6 +202,7 @@ def _bwd_kernel(
     dropout: bool,
     paired: bool,
     total_rows: int,
+    tanh: bool,
 ) -> None:
     rows, dim = x_ref.shape
     step = pl.program_id(0)
@@ -188,8 +218,7 @@ def _bwd_kernel(
     centered, rstd = _statistics(x, eps)
     xhat = centered * rstd
     normed = xhat * w + b_ref[...].astype(jnp.float32)
-    sig = _sigmoid(u)
-    silu_u = u * sig
+    silu_u, sig = _silu_sigmoid(u, tanh)
     grads = [g_ref[:, i * dim : (i + 1) * dim].astype(jnp.float32) for i in range(3)]
     if dropout:
         multipliers = _keep_scales(
@@ -280,6 +309,7 @@ def hstu_postproc_fwd(
         scale=keep_scale(keep_prob),
         dropout=keep_prob < 1.0,
         paired=_paired_masks(),
+        tanh=_tanh_silu_enabled(),
     )
     return pl.pallas_call(
         kernel,
@@ -327,6 +357,7 @@ def hstu_postproc_bwd(
         dropout=keep_prob < 1.0,
         paired=_paired_masks(),
         total_rows=n,
+        tanh=_tanh_silu_enabled(),
     )
     dx, du, dw, db = pl.pallas_call(
         kernel,
@@ -371,6 +402,34 @@ def hstu_postproc_bwd(
     return dx, du, dw.reshape(dim), db.reshape(dim)
 
 
+def _draw_bits(
+    row0: Any, key: Any, tile: Any, rows: int, dim: int, draws: int, dst: Any
+) -> None:
+    """The PRNG words of row tile ``tile``, seeded and drawn as ``_keep_scales``
+    draws them, into ``dst[j]``."""
+    pltpu.prng_seed(key, row0 + tile * rows)
+    for j in range(draws):
+        dst[j] = pltpu.prng_random_bits((rows, dim))
+
+
+def _stored_keep_scales(
+    bits: Any, part: Any, threshold: int, scale: float, paired: bool
+) -> list[Any]:
+    """``_keep_scales`` of rows ``part`` of a tile from its ``_draw_bits`` words."""
+    high = jnp.uint32(threshold << 16)
+
+    def word(j: int) -> Any:
+        return pltpu.bitcast(bits[j, part, :], jnp.uint32)
+
+    if paired:
+        first, second = word(0), word(1)
+        low = first & jnp.uint32(0xFFFF)
+        keep = [first < high, low < jnp.uint32(threshold), second < high]
+    else:
+        keep = [word(j) < high for j in range(3)]
+    return [jnp.where(k, scale, 0.0) for k in keep]
+
+
 def _proj_fwd_kernel(
     row0_ref: Any,
     key_ref: Any,
@@ -381,46 +440,80 @@ def _proj_fwd_kernel(
     b_ref: Any,
     wo_ref: Any,
     out_ref: Any,
-    *,
+    *bits: Any,
     eps: float,
     threshold: int,
     scale: float,
     dropout: bool,
     paired: bool,
     chunks: int,
+    tanh: bool,
 ) -> None:
     rows, dim = x_ref.shape
-    w = w_ref[...].astype(jnp.float32)
-    b = b_ref[...].astype(jnp.float32)
-    multipliers = (
-        _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired)
-        if dropout
-        else None
-    )
-    sub = rows // chunks
-    for c in range(chunks):
-        part = slice(c * sub, (c + 1) * sub)
-        x = x_ref[part, :].astype(jnp.float32)
-        u = u_ref[part, :].astype(jnp.float32)
-        centered, rstd = _statistics(x, eps)
-        normed = centered * rstd * w + b
-        silu_u = u * _sigmoid(u)
-        pieces = (silu_u, x, silu_u * normed)
-        if multipliers is not None:
-            pieces = tuple(p * m[part, :] for p, m in zip(pieces, multipliers))
-        # Accumulated through the matmuls' accumulator operand rather than
-        # summed after them: the MXU keeps the partial products.
-        product = jnp.zeros((sub, wo_ref.shape[1]), jnp.float32)
-        for i, p in enumerate(pieces):
-            product += jnp.dot(
-                p.astype(x_ref.dtype),
-                wo_ref[i * dim : (i + 1) * dim, :],
-                preferred_element_type=jnp.float32,
-            )
-        out_ref[part, :] = (
-            product.astype(out_ref.dtype).astype(jnp.float32)
-            + res_ref[part, :].astype(jnp.float32)
-        ).astype(out_ref.dtype)
+    step = pl.program_id(0)
+    draws = 2 if paired else 3
+    # bf16(f32(a) + f32(b)) of two bf16 numbers is their exact sum rounded once
+    # to bf16 (rounding through f32 first is harmless: 24 >= 2 * 8 + 2 bits),
+    # which is what the VPU's bf16 add computes: one add on the packed vregs
+    # instead of widening both terms, adding and narrowing the sum.
+    bf16_sum = res_ref.dtype == jnp.bfloat16 and out_ref.dtype == jnp.bfloat16
+
+    def body(cur: Any, nxt: Any) -> None:
+        w = w_ref[...].astype(jnp.float32)
+        b = b_ref[...].astype(jnp.float32)
+        if nxt is not None:
+            # The next tile's PRNG words. The hardware PRNG issues a word every
+            # other bundle; drawn for this tile, its ~4k-bundle chain gated
+            # the masks and the matmuls behind them. Nothing in this step reads
+            # these words, so the draws fill slots around this tile's work.
+            _draw_bits(row0_ref[0], key_ref[0], step + 1, rows, dim, draws, nxt)
+        sub = rows // chunks
+        for c in range(chunks):
+            part = slice(c * sub, (c + 1) * sub)
+            x = x_ref[part, :].astype(jnp.float32)
+            u = u_ref[part, :].astype(jnp.float32)
+            centered, rstd = _statistics(x, eps)
+            normed = centered * rstd * w + b
+            silu_u = _silu(u, tanh)
+            pieces = (silu_u, x, silu_u * normed)
+            if cur is not None:
+                multipliers = _stored_keep_scales(cur, part, threshold, scale, paired)
+                pieces = tuple(p * m for p, m in zip(pieces, multipliers))
+            # Accumulated through the matmuls' accumulator operand rather than
+            # summed after them: the MXU keeps the partial products.
+            product = jnp.zeros((sub, wo_ref.shape[1]), jnp.float32)
+            for i, p in enumerate(pieces):
+                product += jnp.dot(
+                    p.astype(x_ref.dtype),
+                    wo_ref[i * dim : (i + 1) * dim, :],
+                    preferred_element_type=jnp.float32,
+                )
+            if bf16_sum:
+                out_ref[part, :] = product.astype(out_ref.dtype) + res_ref[part, :]
+            else:
+                out_ref[part, :] = (
+                    product.astype(out_ref.dtype).astype(jnp.float32)
+                    + res_ref[part, :].astype(jnp.float32)
+                ).astype(out_ref.dtype)
+
+    if not dropout:
+        body(None, None)
+        return
+
+    @pl.when(step == 0)
+    def _first() -> None:
+        _draw_bits(row0_ref[0], key_ref[0], 0, rows, dim, draws, bits[0])
+
+    # One copy of the body per buffer parity: with static addresses the
+    # scheduler sees that this tile's reads and the next tile's writes never
+    # meet (indexing one buffer by the parity serializes them: +40%).
+    @pl.when(step % 2 == 0)
+    def _even() -> None:
+        body(bits[0], bits[1])
+
+    @pl.when(step % 2 == 1)
+    def _odd() -> None:
+        body(bits[1], bits[0])
 
 
 def _proj_bwd_kernel(
@@ -431,7 +524,7 @@ def _proj_bwd_kernel(
     u_ref: Any,
     w_ref: Any,
     b_ref: Any,
-    wo_ref: Any,
+    wo_t_ref: Any,
     dx_ref: Any,
     du_ref: Any,
     dw_ref: Any,
@@ -439,8 +532,7 @@ def _proj_bwd_kernel(
     dwo_ref: Any,
     dw_acc: Any,
     db_acc: Any,
-    dwo_acc: Any,
-    *,
+    *bits: Any,
     eps: float,
     threshold: int,
     scale: float,
@@ -448,6 +540,7 @@ def _proj_bwd_kernel(
     paired: bool,
     total_rows: int,
     chunks: int,
+    tanh: bool,
 ) -> None:
     rows, dim = x_ref.shape
     step = pl.program_id(0)
@@ -456,7 +549,11 @@ def _proj_bwd_kernel(
     def _init() -> None:
         dw_acc[...] = jnp.zeros_like(dw_acc)
         db_acc[...] = jnp.zeros_like(db_acc)
-        dwo_acc[...] = jnp.zeros_like(dwo_acc)
+        # The weight gradient accumulates in its output block, which stays in
+        # VMEM until the last step (its block index is constant).
+        dwo_ref[...] = jnp.zeros_like(dwo_ref)
+        if bits:
+            _draw_bits(row0_ref[0], key_ref[0], 0, rows, dim, 2, bits[0])
 
     # Rows past the end of the last tile are unspecified: zeroed, they add
     # nothing to the weight and bias gradients.
@@ -468,65 +565,91 @@ def _proj_bwd_kernel(
         for ref in (g_ref, x_ref, u_ref):
             ref[...] = jnp.where(past, jnp.zeros((), ref.dtype), ref[...])
 
-    w = w_ref[...].astype(jnp.float32)
-    b = b_ref[...].astype(jnp.float32)
-    multipliers = (
-        _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired)
-        if dropout
-        else None
-    )
-    sub = rows // chunks
-    for c in range(chunks):
-        part = slice(c * sub, (c + 1) * sub)
-        g = g_ref[part, :]
-        x = x_ref[part, :].astype(jnp.float32)
-        u = u_ref[part, :].astype(jnp.float32)
-        centered, rstd = _statistics(x, eps)
-        xhat = centered * rstd
-        normed = xhat * w + b
-        sig = _sigmoid(u)
-        silu_u = u * sig
-        masks = (
-            [jnp.ones((), jnp.float32)] * 3
-            if multipliers is None
-            else [m[part, :] for m in multipliers]
-        )
-        g_t = g.T
-        for i, p in enumerate((silu_u, x, silu_u * normed)):
-            # The prologue output as the forward multiplied it.
-            y = (p * masks[i]).astype(x_ref.dtype)
-            dwo_acc[:, i * dim : (i + 1) * dim] += jnp.dot(
-                g_t, y, preferred_element_type=jnp.float32
+    def body(cur: Any, nxt: Any) -> None:
+        w = w_ref[...].astype(jnp.float32)
+        b = b_ref[...].astype(jnp.float32)
+        multipliers = None
+        if nxt is not None:
+            # The next tile's PRNG words, as in the forward: drawn for this
+            # tile, the ~1.5k serial draws before its first chunk's last mask
+            # held up that chunk's weight-gradient matmuls and epilogue.
+            _draw_bits(row0_ref[0], key_ref[0], step + 1, rows, dim, 2, nxt)
+        elif dropout:
+            multipliers = _keep_scales(
+                row0_ref[0], key_ref[0], rows, dim, threshold, scale, paired
             )
-        g_silu, g_x, g_prod = (
-            jax.lax.dot_general(
-                g,
-                wo_ref[i * dim : (i + 1) * dim, :],
-                (((1,), (1,)), ((), ())),
-                preferred_element_type=jnp.float32,
+
+        def data_grads(part: Any) -> list[Any]:
+            # The output weight comes transposed, [out_dim, 3 * dim]: plain
+            # row-major matmuls against its column blocks. The MXU runs them
+            # in program order, and the vector work after them waits on their
+            # results: g_prod, which most of it needs, first and g_x, which
+            # only dx's last add needs, last, so that the work overlaps the
+            # later matmuls instead of all of it following the third.
+            g = g_ref[part, :]
+            grads: list[Any] = [None] * 3
+            for i in (2, 0, 1):
+                grads[i] = jnp.dot(
+                    g,
+                    wo_t_ref[:, i * dim : (i + 1) * dim],
+                    preferred_element_type=jnp.float32,
+                ).astype(g_ref.dtype)
+            return grads
+
+        sub = rows // chunks
+        for c in range(chunks):
+            part = slice(c * sub, (c + 1) * sub)
+            g = g_ref[part, :]
+            x = x_ref[part, :].astype(jnp.float32)
+            u = u_ref[part, :].astype(jnp.float32)
+            centered, rstd = _statistics(x, eps)
+            xhat = centered * rstd
+            normed = xhat * w + b
+            silu_u, sig = _silu_sigmoid(u, tanh)
+            if cur is not None:
+                masks = _stored_keep_scales(cur, part, threshold, scale, paired)
+            elif multipliers is not None:
+                masks = [m[part, :] for m in multipliers]
+            else:
+                masks = [jnp.ones((), jnp.float32)] * 3
+            g_t = g.T
+            for i, p in enumerate((silu_u, x, silu_u * normed)):
+                # The prologue output as the forward multiplied it.
+                y = (p * masks[i]).astype(x_ref.dtype)
+                dwo_ref[:, i * dim : (i + 1) * dim] += jnp.dot(
+                    g_t, y, preferred_element_type=jnp.float32
+                )
+            g_silu, g_x, g_prod = (
+                gd.astype(jnp.float32) * m for gd, m in zip(data_grads(part), masks)
             )
-            .astype(g_ref.dtype)
-            .astype(jnp.float32)
-            * masks[i]
-            for i in range(3)
-        )
-        total = g_silu + g_prod * normed
-        du = (total * sig) * (u * (1 - sig) + 1)
-        g_normed = g_prod * silu_u
-        a = g_normed * w
-        sum_a = jnp.sum(a, axis=-1, keepdims=True)
-        sum_ax = jnp.sum(a * xhat, axis=-1, keepdims=True)
-        dx = g_x + (rstd * (1.0 / dim)) * ((a * dim - sum_a) - xhat * sum_ax)
-        dx_ref[part, :] = dx.astype(dx_ref.dtype)
-        du_ref[part, :] = du.astype(du_ref.dtype)
-        dw_acc[...] += jnp.sum(g_normed * xhat, axis=0, keepdims=True)
-        db_acc[...] += jnp.sum(g_normed, axis=0, keepdims=True)
+            total = g_silu + g_prod * normed
+            du = (total * sig) * (u * (1 - sig) + 1)
+            g_normed = g_prod * silu_u
+            a = g_normed * w
+            sum_a = jnp.sum(a, axis=-1, keepdims=True)
+            sum_ax = jnp.sum(a * xhat, axis=-1, keepdims=True)
+            dx = g_x + (rstd * (1.0 / dim)) * ((a * dim - sum_a) - xhat * sum_ax)
+            dx_ref[part, :] = dx.astype(dx_ref.dtype)
+            du_ref[part, :] = du.astype(du_ref.dtype)
+            dw_acc[...] += jnp.sum(g_normed * xhat, axis=0, keepdims=True)
+            db_acc[...] += jnp.sum(g_normed, axis=0, keepdims=True)
+
+    if not bits:
+        body(None, None)
+    else:
+        # One copy of the body per buffer parity, as in the forward.
+        @pl.when(step % 2 == 0)
+        def _even() -> None:
+            body(bits[0], bits[1])
+
+        @pl.when(step % 2 == 1)
+        def _odd() -> None:
+            body(bits[1], bits[0])
 
     @pl.when(step == pl.num_programs(0) - 1)
     def _finish() -> None:
         dw_ref[...] = dw_acc[...]
         db_ref[...] = db_acc[...]
-        dwo_ref[...] = dwo_acc[...]
 
 
 def _check_proj(x: Any, u: Any, out_weight: Any, rows: int, chunks: int) -> None:
@@ -567,15 +690,21 @@ def hstu_postproc_proj_fwd(
     _check_proj(x, u, out_weight, rows, chunks)
     n, dim = x.shape
     out_dim = out_weight.shape[1]
+    dropout = keep_prob < 1.0
+    paired = _paired_masks()
     kernel = functools.partial(
         _proj_fwd_kernel,
         eps=eps,
         threshold=keep_threshold(keep_prob),
         scale=keep_scale(keep_prob),
-        dropout=keep_prob < 1.0,
-        paired=_paired_masks(),
+        dropout=dropout,
+        paired=paired,
         chunks=chunks,
+        tanh=_tanh_silu_enabled(),
     )
+    # Each step draws the next tile's PRNG words into the other buffer, so the
+    # steps run in order.
+    bits = [pltpu.VMEM((2 if paired else 3, rows, dim), jnp.int32)] * 2
     return pl.pallas_call(
         kernel,
         name="hstu_postproc_proj_fwd",
@@ -592,8 +721,9 @@ def hstu_postproc_proj_fwd(
                 pl.BlockSpec((3 * dim, out_dim), lambda i, *_: (0, 0)),
             ],
             out_specs=_row_spec(rows, out_dim),
+            scratch_shapes=bits if dropout else [],
         ),
-        compiler_params=_params(pltpu.PARALLEL),
+        compiler_params=_params(pltpu.ARBITRARY if dropout else pltpu.PARALLEL),
         interpret=_interpret_mode(interpret),
     )(
         *_scalars(row0, key),
@@ -629,20 +759,29 @@ def hstu_postproc_proj_bwd(
     _check_proj(x, u, out_weight, rows, chunks)
     n, dim = x.shape
     out_dim = out_weight.shape[1]
+    dropout = keep_prob < 1.0
+    paired = _paired_masks()
     kernel = functools.partial(
         _proj_bwd_kernel,
         eps=eps,
         threshold=keep_threshold(keep_prob),
         scale=keep_scale(keep_prob),
-        dropout=keep_prob < 1.0,
-        paired=_paired_masks(),
+        dropout=dropout,
+        paired=paired,
         total_rows=n,
         chunks=chunks,
+        tanh=_tanh_silu_enabled(),
     )
-    weight_spec = pl.BlockSpec((3 * dim, out_dim), lambda i, *_: (0, 0))
+    # The weight and its gradient keep one block for the whole call: single
+    # buffers, which with the gradient accumulated in its output block make
+    # room for the next tile's PRNG words (16-bit masks only: three words a
+    # row would not fit).
+    one = {"pipeline_mode": pl.Buffered(1)}
+    bits = [pltpu.VMEM((2, rows, dim), jnp.int32)] * 2 if dropout and paired else []
+    weight_spec = pl.BlockSpec((out_dim, 3 * dim), lambda i, *_: (0, 0), **one)
     # The weight gradient is accumulated transposed: one transpose of each
     # gradient chunk instead of one of each of its three prologue pieces.
-    weight_grad_spec = pl.BlockSpec((out_dim, 3 * dim), lambda i, *_: (0, 0))
+    weight_grad_spec = pl.BlockSpec((out_dim, 3 * dim), lambda i, *_: (0, 0), **one)
     dx, du, dw, db, dwo_t = pl.pallas_call(
         kernel,
         name="hstu_postproc_proj_bwd",
@@ -674,8 +813,8 @@ def hstu_postproc_proj_bwd(
             scratch_shapes=[
                 pltpu.VMEM((1, dim), jnp.float32),
                 pltpu.VMEM((1, dim), jnp.float32),
-                pltpu.VMEM((out_dim, 3 * dim), jnp.float32),
-            ],
+            ]
+            + bits,
         ),
         compiler_params=_params(pltpu.ARBITRARY),
         interpret=_interpret_mode(interpret),
@@ -686,7 +825,7 @@ def hstu_postproc_proj_bwd(
         u,
         weight.reshape(1, dim),
         bias.reshape(1, dim),
-        out_weight.astype(x.dtype),
+        out_weight.astype(x.dtype).T,
     )
     return dx, du, dw.reshape(dim), db.reshape(dim), dwo_t.T
 
