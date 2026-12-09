@@ -21,6 +21,7 @@ from recir.torchax.ops.onehot_segment_sum import (
     onehot_gather_enabled,
     onehot_segment_sum,
     onehot_segment_sum_enabled,
+    onehot_segment_sums,
     onehot_window_segment_sum,
 )
 
@@ -194,6 +195,46 @@ class OnehotWindowSegmentSumTest(unittest.TestCase):
                     np.testing.assert_array_equal(
                         np.asarray(out)[2], np.full(128, bad, np.float32)
                     )
+
+
+class OnehotSegmentSumMaskTest(unittest.TestCase):
+    def test_mask_matches_summing_the_masked_rows(self) -> None:
+        rng = np.random.default_rng(3)
+        n, segments = 5000, 300
+        ids = np.sort(rng.integers(0, segments, n)).astype(np.int32)
+        valid = rng.random(n) < 0.8
+        for dtype in (jnp.bfloat16, jnp.float32):
+            values = rng.normal(size=(n, 256)).astype(np.float32)
+            # Masked rows can hold anything, NaN included.
+            values[~valid] = np.nan
+            values = jnp.asarray(values, dtype)
+            mask = jnp.asarray(valid)
+            with pltpu.force_tpu_interpret_mode():
+                fn = jax.jit(onehot_segment_sum, static_argnums=2)
+                got = fn(values, jnp.asarray(ids), segments, mask)
+                want = fn(
+                    jnp.where(mask[:, None], values, 0), jnp.asarray(ids), segments
+                )
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+class OnehotSegmentSumsTest(unittest.TestCase):
+    def test_one_pass_matches_each_table(self) -> None:
+        rng = np.random.default_rng(5)
+        n, segments = 4500, (200, 1100, 37)
+        ids = [jnp.asarray(rng.integers(-3, s + 3, n), jnp.int32) for s in segments]
+        for dtype in (jnp.bfloat16, jnp.float32):
+            values = jnp.asarray(rng.normal(size=(n, 224)), dtype)
+            with pltpu.force_tpu_interpret_mode():
+                got = jax.jit(onehot_segment_sums, static_argnums=2)(
+                    values, ids, segments
+                )
+                want = [
+                    jax.jit(onehot_segment_sum, static_argnums=2)(values, i, s)
+                    for i, s in zip(ids, segments)
+                ]
+            for a, b in zip(got, want):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
 class OnehotGatherTest(unittest.TestCase):

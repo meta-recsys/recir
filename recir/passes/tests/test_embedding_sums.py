@@ -131,6 +131,38 @@ class FuseEmbeddingSumsTest(unittest.TestCase):
         self.assertEqual(gm.code, before)
         self.assertEqual(gm.meta["embedding_sum_fusion_count"], 0)
 
+    def test_table_gradients_of_one_gradient_become_one_op(self) -> None:
+        def step(i0, i1, i2, other, grad, grad2):
+            backward = torch.ops.aten.embedding_dense_backward
+            return (
+                backward(grad, i0, 5, -1, False),
+                backward(grad, i1, 9, -1, False),
+                backward(grad, i2, 4, -1, False),
+                # Another gradient, and other indices shapes, stay apart.
+                backward(grad2, i0, 5, -1, False),
+                backward(grad, other, 5, -1, False),
+            )
+
+        tables, indices, base = _inputs()
+        other = indices[0].reshape(7, 1)
+        grad2 = base * 2
+        gm = make_fx(step, tracing_mode="fake")(*indices, other, base, grad2)
+        fuse_embedding_sums(gm)
+
+        self.assertEqual(gm.meta["embedding_grad_fusion_count"], 1)
+        fused = [
+            node
+            for node in gm.graph.nodes
+            if node.target == torch.ops.recir.embedding_dense_backward_sums.default
+        ]
+        self.assertEqual([len(node.args[1]) for node in fused], [3])
+        self.assertEqual(_count(gm, torch.ops.aten.embedding_dense_backward.default), 2)
+        for actual, expected in zip(
+            gm(*indices, other, base, grad2),
+            step(*indices, other, base, grad2),
+        ):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_backend_adds_the_pass_after_the_concat_row_sum_split(self) -> None:
         self.assertEqual(
             XLAGSPMDBackend(fuse_embedding_sums=True).optimize_passes,

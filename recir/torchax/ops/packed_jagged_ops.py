@@ -1173,8 +1173,11 @@ def _packed_add_backward(
     groups, valid = _valid_rows(offsets, grad.shape[0], max_len)
     dv = jnp.where(valid[:, None], grad, 0)
     if onehot_segment_sum_enabled(bias.shape[0]):
-        # The sorted scatter takes 2.4 ms on RankFM's [325619, 512] -> 257.
-        return dv, onehot_segment_sum(dv, groups, bias.shape[0]).astype(bias.dtype)
+        # The sorted scatter takes 2.4 ms on RankFM's [325619, 512] -> 257. The
+        # kernel masks the rows itself: the packed projections' backward only
+        # needs the bias gradient, and a masked copy costs 0.6 ms per call.
+        db = onehot_segment_sum(grad, groups, bias.shape[0], valid=valid)
+        return dv, db.astype(bias.dtype)
     db = jax.ops.segment_sum(
         dv.astype(jnp.float32),
         groups,

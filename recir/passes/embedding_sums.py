@@ -7,6 +7,7 @@
 """Fuse sums of embedding lookups into one ``recir::gather_rows_sum``."""
 
 import logging
+import operator
 from typing import Any
 
 import recir.ops.packed_jagged_ops  # noqa: F401
@@ -17,6 +18,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 _ADD: tuple[Any, ...] = (torch.ops.aten.add.Tensor, torch.ops.aten.add_.Tensor)
 _EMBEDDING: Any = torch.ops.aten.embedding.default
+_EMBEDDING_BACKWARD: Any = torch.ops.aten.embedding_dense_backward.default
 _ZEROS: tuple[Any, ...] = (
     torch.ops.aten.zeros_like.default,
     torch.ops.aten.zeros.default,
@@ -138,8 +140,54 @@ def fuse_embedding_sums(gm: fx.GraphModule) -> fx.GraphModule:
             graph.erase_node(n)
             erased.add(n)
         fused += 1
+    grads = _fuse_table_gradients(graph)
     graph.lint()
     gm.recompile()
     gm.meta["embedding_sum_fusion_count"] = fused
-    logger.info("[EMBEDDING_SUMS] fused=%d", fused)
+    gm.meta["embedding_grad_fusion_count"] = grads
+    logger.info("[EMBEDDING_SUMS] fused=%d table_gradients=%d", fused, grads)
     return gm
+
+
+def _fuse_table_gradients(graph: fx.Graph) -> int:
+    """Rewrite the ``aten.embedding_dense_backward`` of tables looked up at the
+    same rows, with one gradient, as one ``recir::embedding_dense_backward_sums``
+    whose segment sums read the gradient once."""
+    groups: dict[tuple[fx.Node, tuple[int, ...]], list[fx.Node]] = {}
+    for node in graph.nodes:
+        if (
+            node.target == _EMBEDDING_BACKWARD
+            and not node.kwargs
+            and len(node.args) == 5
+            and node.args[3] == -1
+            and node.args[4] is False
+            and isinstance(node.args[0], fx.Node)
+            and isinstance(_value(node.args[1]), torch.Tensor)
+        ):
+            key = (node.args[0], tuple(_value(node.args[1]).shape))
+            groups.setdefault(key, []).append(node)
+    fused = 0
+    for (grad, _), nodes in groups.items():
+        if len(nodes) < 2:
+            continue
+        # Earlier groups inserted nodes, so the order is taken again.
+        order = {node: i for i, node in enumerate(graph.nodes)}
+        last = max([grad, *(n.args[1] for n in nodes)], key=order.__getitem__)
+        if not isinstance(last, fx.Node) or any(
+            order[u] <= order[last] for n in nodes for u in n.users
+        ):
+            continue
+        with graph.inserting_after(last):
+            summed = graph.call_function(
+                torch.ops.recir.embedding_dense_backward_sums.default,
+                (grad, [n.args[1] for n in nodes], [n.args[2] for n in nodes]),
+            )
+        summed.meta["val"] = [_value(n) for n in nodes]
+        for i, node in enumerate(nodes):
+            with graph.inserting_after(summed):
+                item = graph.call_function(operator.getitem, (summed, i))
+            item.meta = node.meta.copy()
+            node.replace_all_uses_with(item)
+            graph.erase_node(node)
+        fused += 1
+    return fused
