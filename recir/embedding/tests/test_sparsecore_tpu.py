@@ -162,6 +162,7 @@ def _trace(
     opt: torch.optim.Optimizer,
     values: torch.Tensor,
     lengths: torch.Tensor,
+    backward: bool = True,
 ) -> Tuple[Any, List[Any]]:
     fake = FakeTensorMode()
     params = dict(wrapper.named_parameters(remove_duplicate=False))
@@ -173,8 +174,9 @@ def _trace(
             _rematerialize_optimizer(opt, states, params),
         ):
             loss = wrapper(values, lengths)
-            loss.backward()
-            opt.step()
+            if backward:
+                loss.backward()
+                opt.step()
             return loss, params, buffers, states
 
     with fake, _enable_compile():
@@ -185,7 +187,11 @@ def _trace(
 
 
 def _run(
-    used: List[str], lower: bool, bf16: bool = False, overlap: bool = False
+    used: List[str],
+    lower: bool,
+    bf16: bool = False,
+    overlap: bool = False,
+    eval_graph: bool = False,
 ) -> Dict[str, Any]:
     torch.manual_seed(0)
     tables = [
@@ -235,6 +241,10 @@ def _run(
     dispatcher.install_eager(wrapper)
     gm, flat_state = _trace(wrapper, opt, values, lengths)
     gm, _ = dispatcher.install_graph(gm, flat_state)
+    if eval_graph:
+        # A forward-only graph on the same tables, installed after the step.
+        egm, eval_state = _trace(wrapper, opt, values, lengths, backward=False)
+        dispatcher.install_graph(egm, eval_state)
     if lower:
         mesh, axis, _ = _gspmd_mesh(jax.devices(), len(jax.devices()))
         sparsecore.jax_sharding = NamedSharding(mesh, P(axis, None))
@@ -301,6 +311,9 @@ class SparseCoreInGraphTest(unittest.TestCase):
 
     def test_eager_step_matches_torch(self) -> None:
         self._check(_run(["f0", "f1", "f2"], lower=False), [[0, 1]])
+
+    def test_step_keeps_its_gradients_after_a_forward_only_graph(self) -> None:
+        self._check(_run(["f0", "f1", "f2"], lower=False, eval_graph=True), [[0, 1]])
 
     def test_eager_unused_feature_counts_as_zero_gradient(self) -> None:
         self._check(_run(["f0", "f2"], lower=False), [[0]])
