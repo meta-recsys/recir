@@ -356,6 +356,11 @@ class TPUSparseArch(nn.Module):
         mesh, axis, hybrid = _gspmd_mesh(devices, len(devices))
         assert not hybrid
         limit = int(os.environ.get("RECIR_SPARSECORE_MAX_IDS_PER_PARTITION", "12288"))
+        # The kernel stages a partition's unique rows in SparseCore SPMEM, which
+        # bounds this one well below what max_ids_per_partition can take.
+        unique_limit = int(
+            os.environ.get("RECIR_SPARSECORE_MAX_UNIQUE_IDS_PER_PARTITION", limit)
+        )
         self.sparsecore = SparseCoreRowwiseTables(
             self._sparsecore_tables,
             mesh=mesh,
@@ -363,7 +368,7 @@ class TPUSparseArch(nn.Module):
             eps=eps,
             lr=lr,
             max_ids_per_partition=limit,
-            max_unique_ids_per_partition=limit,
+            max_unique_ids_per_partition=unique_limit,
             grad_scale=grad_scale,
         )
         self.sparsecore.initialize(
