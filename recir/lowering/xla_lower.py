@@ -35,6 +35,7 @@ from recir.lowering.lowering_utils import (
     ExtractedSubgraph,
     has_meta_kernel,
     LazilyBuiltModule,
+    MIN_ATEN_OPS_TO_LOWER,
     segment_and_lower,
     strip_profiler_nodes,
 )
@@ -550,6 +551,8 @@ class _XLAModule(LazilyBuiltModule):
         self.torch_output_indices: Optional[set[int]] = None
         # Outputs consumed as jax arrays by device-resident graph-break calls.
         self.device_output_indices: set[int] = set()
+        # Outputs consumed by any graph-break call.
+        self.break_input_indices: set[int] = set()
         self.final_output_indices: set[int] = set()
         self.safe_donate_indices: Optional[set[int]] = None
         # AOT (ahead-of-time) build state. Populated by ``_build_xla_executable``
@@ -845,9 +848,10 @@ class _XLAModule(LazilyBuiltModule):
           with replicated P() specs so ``jax.lax.psum`` etc. can
           reference the ``"torch_dist"`` axis.
         - **XLA_SHARD_MAP without collectives**: plain ``jax.jit`` on a
-          single device, unless the subgraph exchanges values with a
-          device-resident graph break: those are per-device blocks, so it runs
-          in ``shard_map`` too.
+          single device, unless the subgraph has batch inputs, exchanges
+          values with a device-resident graph break, or hands values to or
+          from another subgraph: those are per-device blocks, so it runs in
+          ``shard_map`` too.
         - **XLA_GSPMD**: ``jax.jit`` with explicit ``in_shardings`` /
           ``out_shardings`` read from per-node ``node.meta`` attributes.
 
@@ -881,6 +885,11 @@ class _XLAModule(LazilyBuiltModule):
             self._has_collective_ops()
             or self.device_output_indices
             or any(isinstance(a, jax.Array) for a in args)
+            or any(
+                n.meta.get("xla_handoff", False)
+                or (n.op == "placeholder" and n.meta.get("is_batch_input", False))
+                for n in gm.graph.nodes
+            )
         ):
             lowered, run = self._jit_shard_map(jax_fn, args, input_device)
         else:
@@ -1123,17 +1132,37 @@ class _XLAModule(LazilyBuiltModule):
         fsdp_host_shard_count = len(devices) // local_device_count
         mesh: Any = Mesh(devices, axis_names=("torch_dist",))
         placeholders = [n for n in self.gm.graph.nodes if n.op == "placeholder"]
+
         is_batch: List[bool] = [
             n.meta.get("is_batch_input", False) for n in placeholders
+        ]
+        # An untagged handoff arrives as each device's block stacked on dim 0,
+        # as ``_own_block_out_spec`` sends it.
+        handoff_in: List[bool] = [
+            not is_batch[i] and n.meta.get("xla_handoff", False)
+            for i, n in enumerate(placeholders)
         ]
         is_fsdp: List[bool] = [get_state_layout(n) is not None for n in placeholders]
         # FSDP weights are fed as /N per-device shards (Shard(0)); the baked
         # all-gather in the traced body reconstructs the full weight. Batch
-        # inputs are Shard(0) along the batch dim. Everything else replicated.
+        # inputs are sharded along their batch_dim. Everything else replicated.
         # Without the is_fsdp branch, weights get P() (replicated) and the
-        # body's all-gather double-expands them to N*full.
+        # body's all-gather double-expands them to N*full. A graph break's input
+        # arrives stacked on dim 0, as the break reads it.
+        batch_dims = [
+            n.meta.get("batch_dim", 0)
+            if is_batch[i] and not n.meta.get("xla_break_input", False)
+            else 0
+            for i, n in enumerate(placeholders)
+        ]
+        is_batch = [
+            b or (h and _node_ndim(n) >= 1)
+            for b, h, n in zip(is_batch, handoff_in, placeholders)
+        ]
         in_specs = tuple(
-            P("torch_dist") if (is_batch[i] or is_fsdp[i]) else P()
+            P(*[None] * batch_dims[i], "torch_dist")
+            if (is_batch[i] or is_fsdp[i])
+            else P()
             for i in range(len(placeholders))
         )
         # Output specs mirror ``_jit_gspmd``: FSDP-derived outputs (e.g. the
@@ -1147,16 +1176,26 @@ class _XLAModule(LazilyBuiltModule):
         torch_indices: set[int] = self.torch_output_indices or set()
         out_leaves, out_treedef = jax.tree.flatten(output_node.args[0])
         placeholder_indices = {n: k for k, n in enumerate(placeholders)}
-
-        def _leaf_ndim(node: Any) -> int:
-            val = (
-                node.meta.get("val", None) if isinstance(node, torch.fx.Node) else None
-            )
-            return val.ndim if hasattr(val, "ndim") else 0
-
+        handoff_out = [
+            isinstance(leaf, torch.fx.Node)
+            and leaf.meta.get("xla_handoff", False)
+            and not leaf.meta.get("is_batch_input", False)
+            for leaf in out_leaves
+        ]
+        per_device = (
+            bool(self.device_output_indices)
+            or any(isinstance(a, jax.Array) for a in args)
+            or any(is_batch)
+            or any(handoff_out)
+        )
+        _log_handoffs(handoff_in, placeholders, handoff_out, out_leaves)
         out_spec_list: List[Any] = []
         for i, leaf in enumerate(out_leaves):
-            ndim = _leaf_ndim(leaf)
+            ndim = _node_ndim(leaf)
+            own_block = self._own_block_out_spec(i, leaf, ndim, mesh, per_device)
+            if own_block is not None:
+                out_spec_list.append(own_block)
+                continue
             out_val = (
                 leaf.meta.get("val", None) if isinstance(leaf, torch.fx.Node) else None
             )
@@ -1176,10 +1215,6 @@ class _XLAModule(LazilyBuiltModule):
             # Other user outputs preserve the historical replicated contract.
             if i in torch_indices and fsdp_src is None:
                 out_spec_list.append(P())
-                continue
-            # A device-resident graph break reads each device's own block.
-            if i in self.device_output_indices and ndim >= 1:
-                out_spec_list.append(P("torch_dist", *([None] * (ndim - 1))))
                 continue
             if fsdp_src is not None and ndim >= 1:
                 out_spec_list.append(P("torch_dist", *([None] * (ndim - 1))))
@@ -1240,6 +1275,7 @@ class _XLAModule(LazilyBuiltModule):
                 mesh,
                 is_batch_input=is_batch[j],
                 is_fsdp_tensor=is_fsdp[j],
+                input_batch_dim=batch_dims[j],
                 fsdp_host_shard_count=fsdp_host_shard_count,
             )
             for j, a in enumerate(args)
@@ -1262,6 +1298,7 @@ class _XLAModule(LazilyBuiltModule):
                     mesh,
                     is_batch_input=is_batch[j],
                     is_fsdp_tensor=is_fsdp[j],
+                    input_batch_dim=batch_dims[j],
                     fsdp_host_shard_count=fsdp_host_shard_count,
                 )
                 for j, a in enumerate(run_args)
@@ -1330,6 +1367,28 @@ class _XLAModule(LazilyBuiltModule):
             return self._postprocess_jax_output(jax_out, input_device)
 
         return lowered, run
+
+    def _own_block_out_spec(
+        self, index: int, leaf: Any, ndim: int, mesh: Mesh, per_device: bool
+    ) -> Optional[P]:
+        """The shard_map out-spec of an output that holds each device's own
+        block, else None. In a subgraph that runs per device (``per_device``), a
+        graph break reads each device's block stacked on dim 0, tagged batch or
+        not, and any other batch value handed to the rest of the step leaves
+        sharded along its batch_dim, as ``_jit_gspmd`` hands it over. An
+        untagged handoff to another subgraph leaves on dim 0, where the
+        consumer reads it."""
+        if not per_device:
+            return None
+        if index in self.break_input_indices and ndim >= 1:
+            return P("torch_dist", *([None] * (ndim - 1)))
+        if index not in self.final_output_indices:
+            sharding = self._batch_boundary_output_sharding(leaf, mesh)
+            if sharding is not None:
+                return sharding.spec
+            if ndim >= 1 and leaf.meta.get("xla_handoff", False):
+                return P("torch_dist", *([None] * (ndim - 1)))
+        return None
 
     @staticmethod
     def _batch_boundary_output_sharding(
@@ -1806,6 +1865,34 @@ class _XLAModule(LazilyBuiltModule):
             except Exception as e:  # diagnostics must never break training
                 logger.warning("[RECIR_DUMP_GRAPHS] dump failed: %s", e)
             return result
+
+
+def _node_ndim(node: Any) -> int:
+    val = node.meta.get("val", None) if isinstance(node, torch.fx.Node) else None
+    return val.ndim if hasattr(val, "ndim") else 0
+
+
+def _log_handoffs(
+    handoff_in: List[bool],
+    placeholders: List[torch.fx.Node],
+    handoff_out: List[bool],
+    out_leaves: List[Any],
+) -> None:
+    logger.info(
+        "shard_map: untagged handoffs on dim 0: %d in, %d out; "
+        "0-d handoffs read as device 0's value: %d in, %d out",
+        sum(h and _node_ndim(n) >= 1 for h, n in zip(handoff_in, placeholders)),
+        sum(h and _node_ndim(l) >= 1 for h, l in zip(handoff_out, out_leaves)),
+        sum(h and _node_ndim(n) == 0 for h, n in zip(handoff_in, placeholders)),
+        sum(h and _node_ndim(l) == 0 for h, l in zip(handoff_out, out_leaves)),
+    )
+    zero_d_out = [
+        f"{l.name}={l.target}({', '.join(map(str, l.args))})"
+        for h, l in zip(handoff_out, out_leaves)
+        if h and _node_ndim(l) == 0
+    ]
+    if zero_d_out:
+        logger.info("shard_map: 0-d handoffs out: %s", "; ".join(zero_d_out))
 
 
 def _is_xla_compatible(node: torch.fx.Node) -> Tuple[bool, str]:
@@ -2486,6 +2573,11 @@ def partial_lower_xla(
         subgraph_predicate=subgraph_predicate,
         dumper=dumper,
         on_subgraph_extracted=on_subgraph_extracted,
+        # The parent graph holds global arrays while a shard_map trace is per
+        # device, so an unlowered op there would run on every device's rows.
+        min_aten_ops=(
+            1 if backend_type == BackendType.XLA_SHARD_MAP else MIN_ATEN_OPS_TO_LOWER
+        ),
     )
     _annotate_safe_donate_indices(lowered)
     _mark_companion_outputs(lowered)
