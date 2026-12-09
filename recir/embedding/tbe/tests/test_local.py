@@ -10,7 +10,12 @@ from functools import partial
 from unittest.mock import patch
 
 import torch
-from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable
+import torch.nn as nn
+from recir.embedding.tbe.local import (
+    keep_table_parameter_in_sync,
+    LocalTBEGroup,
+    LocalTBETable,
+)
 
 _INIT = partial(torch.nn.init.uniform_, a=-1.0, b=1.0)
 
@@ -440,3 +445,66 @@ class MPZCHGroupTest(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaisesRegex(ValueError, name):
                     _mpzch_group(tables, feature_table_map)
+
+
+class CacheStateDictHookOrderTest(unittest.TestCase):
+    def test_load_resets_cache_after_tbe_buffers_when_groups_last(self) -> None:
+        group = _mpzch_group((_mpzch_table("t0", 8),), feature_table_map=(0,))
+
+        class _Holder(nn.Module):
+            def __init__(self, g: LocalTBEGroup) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(
+                    g.split_embedding_weights()[0], requires_grad=False
+                )
+                keep_table_parameter_in_sync(self, "weight", g)
+
+        class _Model(nn.Module):
+            def __init__(self, g: LocalTBEGroup) -> None:
+                super().__init__()
+                self.table = _Holder(g)
+                self.dense = nn.Linear(4, 4)
+                self.groups = nn.ModuleDict({"0": g})
+
+        with patch.object(group, "_caches_rows", return_value=True):
+            model = _Model(group)
+            events: list[str] = []
+            with (
+                patch.object(
+                    group.tbe, "flush", side_effect=lambda: events.append("flush")
+                ),
+                patch.object(
+                    group.tbe,
+                    "reset_cache_states",
+                    side_effect=lambda: events.append("reset"),
+                ),
+            ):
+                group.mark_cache_dirty()
+                state = model.state_dict()
+                # Flushes once despite both group and holder hooks.
+                self.assertEqual(events, ["flush"])
+
+                # Partial load of dense weights does not reset the cache.
+                events.clear()
+                model.load_state_dict(
+                    {"dense.weight": torch.zeros_like(model.dense.weight)},
+                    strict=False,
+                )
+                self.assertEqual(events, [])
+
+                # Full load resets on holder AND again after group.tbe loads its
+                # cache buffers so stale cache lines cannot overwrite the reset.
+                events.clear()
+                model.load_state_dict(state)
+                self.assertGreaterEqual(len(events), 2)
+                self.assertEqual(events[-1], "reset")
+
+                # Loading a checkpoint saved under a different cache_load_factor
+                # (different lxu_cache_* shape) succeeds and resets the cache.
+                events.clear()
+                resized = dict(state)
+                for key in list(resized):
+                    if ".tbe.lxu_cache_" in key:
+                        resized[key] = torch.zeros((999, 1), dtype=resized[key].dtype)
+                model.load_state_dict(resized)
+                self.assertEqual(events[-1], "reset")

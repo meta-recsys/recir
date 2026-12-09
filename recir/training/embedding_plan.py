@@ -24,10 +24,12 @@ Framework-agnostic: torch + recir.distributed.sharding_plan + the EmbeddingTable
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from typing import Any, Dict, Iterable, Mapping, Optional, Protocol, Set
 
 import torch
 from recir.distributed.sharding_plan import (
+    EmbeddingCacheParams,
     EmbeddingShardingPlan,
     EmbeddingShardingType,
     row_block,
@@ -117,6 +119,37 @@ def should_row_wise_shard(
     )
 
 
+_COMPUTE_KERNEL_TO_LOCATION: Dict[str, str] = {
+    "fused": "HBM",
+    "dense": "HBM",
+    "fused_uvm": "UVM",
+    "fused_uvm_caching": "UVM_CACHING",
+}
+
+
+def _planned_location(
+    fqn: str,
+    parameter_sharding: ParameterSharding,
+    declared_location: str | None,
+) -> str | None:
+    """Resolve storage location from TorchRec's ``compute_kernel`` and verify
+    consistency with any ``declared_location`` on ``EmbeddingTable``."""
+    planned_location = _COMPUTE_KERNEL_TO_LOCATION.get(
+        parameter_sharding.compute_kernel
+    )
+    if (
+        declared_location is not None
+        and planned_location is not None
+        and declared_location != planned_location
+    ):
+        raise ValueError(
+            f"Embedding parameter {fqn!r} declares {declared_location} location, "
+            "but the sharding plan uses compute kernel "
+            f"{parameter_sharding.compute_kernel!r} ({planned_location})."
+        )
+    return declared_location if declared_location is not None else planned_location
+
+
 def _planned_placement(
     fqn: str,
     name: str,
@@ -193,6 +226,51 @@ def _resolve_sharding(
     return None
 
 
+def _algorithm_name(algorithm: object) -> Optional[str]:
+    """``algorithm``, an FBGEMM ``CacheAlgorithm`` or its name, by name."""
+    if algorithm is None or isinstance(algorithm, str):
+        return algorithm
+    if isinstance(algorithm, Enum):
+        return algorithm.name
+    raise TypeError(f"Expected an FBGEMM CacheAlgorithm, got {algorithm!r}.")
+
+
+def _cache_params_map(
+    location_map: Mapping[str, str],
+    matched_tables: Mapping[str, tuple[str, torch.Size]],
+    embedding_tables: Mapping[str, EmbeddingTable] | None,
+    planned: Mapping[str, ParameterSharding] | None,
+    defaults: EmbeddingCacheParams | None,
+) -> Dict[str, EmbeddingCacheParams]:
+    """The cache settings of the ``UVM_CACHING`` tables in ``location_map``:
+    TorchRec's planned ones, else the table's own, each completed from
+    ``defaults``. Tables without any keep FBGEMM's defaults."""
+    defaults = defaults or EmbeddingCacheParams()
+    cache_params_map: Dict[str, EmbeddingCacheParams] = {}
+    for fqn, location in location_map.items():
+        if location != "UVM_CACHING":
+            continue
+        name = matched_tables[fqn][0]
+        if planned is not None:
+            own = planned[name].cache_params
+            load_factor = None if own is None else own.load_factor
+            algorithm = None if own is None else own.algorithm
+        else:
+            # Table configs may optionally declare per-table cache settings.
+            table = (embedding_tables or {}).get(name)
+            load_factor = getattr(table, "cache_load_factor", None)
+            algorithm = getattr(table, "cache_algorithm", None)
+        cache_params = EmbeddingCacheParams(
+            load_factor=defaults.load_factor if load_factor is None else load_factor,
+            algorithm=defaults.algorithm
+            if algorithm is None
+            else _algorithm_name(algorithm),
+        )
+        if cache_params != EmbeddingCacheParams():
+            cache_params_map[fqn] = cache_params
+    return cache_params_map
+
+
 def _assign_by_bytes(
     tables: Iterable[tuple[int, list[str]]], bin_count: int
 ) -> Dict[str, int]:
@@ -228,6 +306,7 @@ def _planned_shardings(sharding_plan: ShardingPlan) -> Dict[str, ParameterShardi
 def _imported_plan(
     sharding_map: Dict[str, EmbeddingShardingType],
     location_map: Dict[str, str],
+    cache_params_map: Dict[str, EmbeddingCacheParams],
     planned: Mapping[str, ParameterSharding],
     matched_tables: Mapping[str, tuple[str, torch.Size]],
     world_size: int,
@@ -256,6 +335,7 @@ def _imported_plan(
         table_wise_rank_map=owners,
         table_row_wise_group_map=nodes,
         table_row_wise_group_size=next(iter(node_sizes), None),
+        cache_params_map=cache_params_map,
     )
     for fqn in sharding_map:
         name, shape = matched_tables[fqn]
@@ -326,6 +406,7 @@ def build_embedding_plan(
     embedding_tables: Optional[Mapping[str, EmbeddingTable]] = None,
     local_world_size: Optional[int] = None,
     sharding_plan: Optional[ShardingPlan] = None,
+    default_cache_params: Optional[EmbeddingCacheParams] = None,
 ) -> EmbeddingShardingPlan:
     """Resolve row-wise, table-wise, table-row-wise and replicated placements.
 
@@ -353,6 +434,12 @@ def build_embedding_plan(
     sharded table is stored in the plan's ``location_map`` so the compile path
     can pick the right allocator (UVM vs HBM) when materializing meta-device
     shards.
+
+    A ``UVM_CACHING`` table's cache settings come from the TorchRec plan's
+    ``cache_params`` when there is a plan, as TorchRec takes them, or else from
+    the table's optional ``cache_load_factor`` and ``cache_algorithm`` fields.
+    Settings that neither gives come from ``default_cache_params``, as TorchRec
+    takes them from its sharder's fused parameters.
     """
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}.")
@@ -391,13 +478,19 @@ def build_embedding_plan(
                     fqn, name, param, table, world_size, local_world_size, planned
                 )
                 resolved_sharding[fqn] = sharding
-                if table is not None:
-                    resolved_locations[fqn] = table.location.value
+                declared_location = table.location.value if table is not None else None
+                location = (
+                    _planned_location(fqn, planned[name], declared_location)
+                    if planned is not None
+                    else declared_location
+                )
+                if location is not None:
+                    resolved_locations[fqn] = location
                 if sharding is None:
                     break
                 sharding_map[fqn] = sharding
-                if table is not None:
-                    location_map[fqn] = table.location.value
+                if location is not None:
+                    location_map[fqn] = location
                 unassigned = {
                     EmbeddingShardingType.TABLE_WISE: table_wise_tables,
                     EmbeddingShardingType.TABLE_ROW_WISE: table_row_wise_tables,
@@ -418,9 +511,17 @@ def build_embedding_plan(
         "No embedding params matched the configured table names. The FQN "
         "format produced by ECSparseArch may have changed."
     )
+    cache_params_map = _cache_params_map(
+        location_map, matched_tables, embedding_tables, planned, default_cache_params
+    )
     if planned is not None:
         return _imported_plan(
-            sharding_map, location_map, planned, matched_tables, world_size
+            sharding_map,
+            location_map,
+            cache_params_map,
+            planned,
+            matched_tables,
+            world_size,
         )
     node_count = world_size // (local_world_size or world_size)
     return EmbeddingShardingPlan(
@@ -431,4 +532,5 @@ def build_embedding_plan(
             table_row_wise_tables.values(), node_count
         ),
         table_row_wise_group_size=local_world_size if table_row_wise_tables else None,
+        cache_params_map=cache_params_map,
     )

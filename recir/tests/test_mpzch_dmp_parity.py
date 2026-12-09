@@ -29,6 +29,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
+from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
 from recir.compiler.runtime import COMPILED_OBJECT_KEY
 from recir.ops.fake.managed_collision import patch_mc_ebc_for_tracing
 from recir.training.compile import (
@@ -56,7 +57,13 @@ from torchrec.distributed.model_parallel import DistributedModelParallel
 from torchrec.distributed.planner import EmbeddingShardingPlanner, Topology
 from torchrec.distributed.planner.types import ParameterConstraints
 from torchrec.distributed.test_utils.test_sharding import copy_state_dict
-from torchrec.distributed.types import ModuleSharder, ShardingEnv, ShardingType
+from torchrec.distributed.types import (
+    CacheParams,
+    ModuleSharder,
+    ShardingEnv,
+    ShardingPlan,
+    ShardingType,
+)
 from torchrec.modules import hash_mc_evictions
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
@@ -88,6 +95,9 @@ _MPZCH_STATE: tuple[str, ...] = ("_hash_zch_identities", "_hash_zch_metadata")
 _SPARSE_LR: float = 0.1
 _DENSE_LR: float = 0.05
 _EPS: float = 1.0e-8
+# A cache too small for every row a run trains, so that some evicted rows are
+# cached and some are not.
+_CACHE_PARAMS: CacheParams = CacheParams(load_factor=0.5, algorithm=CacheAlgorithm.LRU)
 
 # (values, lengths, labels)
 _Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -95,6 +105,7 @@ _Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 class _Location(Enum):
     HBM = "HBM"
+    UVM_CACHING = "UVM_CACHING"
 
 
 @dataclass(frozen=True)
@@ -237,9 +248,11 @@ def _train_recir(
     batches: Sequence[_Batch],
     hours: Sequence[int],
     device: torch.device,
+    sharding_plan: ShardingPlan,
+    location: _Location,
 ) -> _Run:
     """Train ``model`` through RecIR's TBE path on the legacy compile path,
-    without Inductor."""
+    without Inductor, with DMP's ``sharding_plan`` and its cache settings."""
     patch_mc_ebc_for_tracing(model)
     world_size = dist.get_world_size()
     plan = build_embedding_plan(
@@ -247,9 +260,10 @@ def _train_recir(
         {name for name, _, _ in _TABLES},
         world_size=world_size,
         embedding_tables={
-            name: _PlanTable(num_embeddings=rows, embedding_dim=_DIM)
+            name: _PlanTable(num_embeddings=rows, embedding_dim=_DIM, location=location)
             for name, rows, _ in _TABLES
         },
+        sharding_plan=sharding_plan,
     )
     sparse_opt = TensorLRRowWiseAdagrad(
         [model.get_parameter(fqn) for fqn in plan.param_fqns],
@@ -300,8 +314,20 @@ def _train_recir(
                     name: tensor.clone()
                     for name, tensor in _recir_state(compiled)[1].items()
                 }
-    state, sums = _recir_state(compiled)
+    state, sums = _trained_state(compiled, model)
     return _Run(losses, state, first_step_sums, sums, initial_mpzch)
+
+
+def _trained_state(
+    compiled: Any, model: _ToyModel
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """``_recir_state``, with each table's rows from the model's state dict,
+    which writes the rows a UVM_CACHING cache holds back first, as DMP's
+    does."""
+    state, sums = _recir_state(compiled)
+    model_state = model.state_dict()
+    tables = {_table_fqn(name): model_state[_table_fqn(name)] for name, _, _ in _TABLES}
+    return state | tables, sums
 
 
 def _recir_state(
@@ -320,18 +346,7 @@ def _recir_state(
     return state, sums
 
 
-def _train_dmp(
-    model: _ToyModel,
-    batches: Sequence[_Batch],
-    hours: Sequence[int],
-    device: torch.device,
-) -> _Run:
-    """Train ``model`` with TorchRec DMP, sharding its MPZCH tables row-wise as
-    MVAI does, with fused row-wise Adagrad and sparse gradients summed over
-    ranks."""
-    initial_state = {
-        name: value.detach().clone() for name, value in model.state_dict().items()
-    }
+def _dmp_sharders() -> list[ModuleSharder[nn.Module]]:
     fused_params = {
         "optimizer": EmbOptimType.EXACT_ROWWISE_ADAGRAD,
         "learning_rate": _SPARSE_LR,
@@ -339,7 +354,7 @@ def _train_dmp(
         "stochastic_rounding": False,
         "output_dtype": SparseType.FP32,
     }
-    sharders = [
+    return [
         cast(
             ModuleSharder[nn.Module],
             ManagedCollisionEmbeddingBagCollectionSharder(
@@ -348,9 +363,20 @@ def _train_dmp(
             ),
         )
     ]
+
+
+def _dmp_plan(model: _ToyModel, location: _Location) -> ShardingPlan:
+    """DMP's plan: the MPZCH tables row-wise, with the fused kernel of their
+    ``location``."""
     pg = dist.GroupMember.WORLD
     assert pg is not None
     world_size = dist.get_world_size()
+    cached = location == _Location.UVM_CACHING
+    kernel = (
+        EmbeddingComputeKernel.FUSED_UVM_CACHING
+        if cached
+        else EmbeddingComputeKernel.FUSED
+    )
     planner = EmbeddingShardingPlanner(
         topology=Topology(
             world_size=world_size, local_world_size=world_size, compute_device="cuda"
@@ -358,16 +384,34 @@ def _train_dmp(
         constraints={
             name: ParameterConstraints(
                 sharding_types=[ShardingType.ROW_WISE.value],
-                compute_kernels=[EmbeddingComputeKernel.FUSED.value],
+                compute_kernels=[kernel.value],
+                cache_params=_CACHE_PARAMS if cached else None,
             )
             for name, _, _ in _TABLES
         },
     )
+    return planner.collective_plan(model, _dmp_sharders(), pg)
+
+
+def _train_dmp(
+    model: _ToyModel,
+    batches: Sequence[_Batch],
+    hours: Sequence[int],
+    device: torch.device,
+    sharding_plan: ShardingPlan,
+) -> _Run:
+    """Train ``model`` with TorchRec DMP on ``sharding_plan``, with fused
+    row-wise Adagrad and sparse gradients summed over ranks."""
+    initial_state = {
+        name: value.detach().clone() for name, value in model.state_dict().items()
+    }
+    pg = dist.GroupMember.WORLD
+    assert pg is not None
     dmp = DistributedModelParallel(
         model,
         env=ShardingEnv.from_process_group(pg),
-        plan=planner.collective_plan(model, sharders, pg),
-        sharders=sharders,
+        plan=sharding_plan,
+        sharders=_dmp_sharders(),
         device=device,
     )
     # DMP rebuilds MPZCH modules built on `meta` with empty state.
@@ -452,13 +496,17 @@ def _prefill(model: _ToyModel, step: int) -> None:
 
 
 def _check_parity(
-    test: DTensorTestBase, *, mpzch_on_meta: bool = False, prefill: bool = False
+    test: DTensorTestBase,
+    *,
+    mpzch_on_meta: bool = False,
+    prefill: bool = False,
+    location: _Location = _Location.HBM,
 ) -> None:
     """Train five steps that make every bucket of `table_0` evict an ID; with
     ``prefill``, three steps without evictions from MPZCH state that each rank
     filled with other IDs. With ``mpzch_on_meta``, the MPZCH modules are built
-    on `meta`, as MVAI builds them, and each leg creates each rank's state
-    empty, at its local size."""
+    on `meta`, and each leg creates each rank's state empty, at its local
+    size. The tables are stored in ``location``."""
     device = torch.device(f"cuda:{test.rank}")
     torch.manual_seed(0)
     model = _ToyModel(
@@ -475,8 +523,9 @@ def _check_parity(
     hours = (_HOUR,) * 3 if prefill else _EVICTING_HOURS
     batches = _batches(len(hours), device)
 
-    expected = _train_dmp(reference, batches, hours, device)
-    run = _train_recir(model, batches, hours, device)
+    sharding_plan = _dmp_plan(reference, location)
+    expected = _train_dmp(reference, batches, hours, device, sharding_plan)
+    run = _train_recir(model, batches, hours, device, sharding_plan, location)
 
     # Both legs shard the same MPZCH state; a prefilled one keeps its IDs.
     for name in _mpzch_state_fqns():
@@ -545,6 +594,11 @@ class MPZCHDMPParityOneGPUTest(DTensorTestBase):
     def test_evicted_rows_restart_as_in_dmp(self) -> None:
         _check_parity(self)
 
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_evicted_cached_rows_restart_as_in_dmp(self) -> None:
+        _check_parity(self, location=_Location.UVM_CACHING)
+
 
 class MPZCHDMPParityTwoGPUTest(DTensorTestBase):
     @property
@@ -555,6 +609,11 @@ class MPZCHDMPParityTwoGPUTest(DTensorTestBase):
     @with_comms
     def test_modules_built_on_meta_evict_as_in_dmp(self) -> None:
         _check_parity(self, mpzch_on_meta=True)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_evicted_cached_rows_restart_as_in_dmp(self) -> None:
+        _check_parity(self, location=_Location.UVM_CACHING)
 
     @skip_if_lt_x_gpu(2)
     @with_comms

@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, Optional, Set
@@ -49,6 +50,29 @@ class EmbeddingShardingType(Enum):
     TABLE_ROW_WISE = "table_row_wise"
 
 
+@dataclass(frozen=True)
+class EmbeddingCacheParams:
+    """Cache settings of a ``UVM_CACHING`` table's TBE, as TorchRec's
+    ``CacheParams`` holds them, with ``algorithm`` the name of an FBGEMM
+    ``CacheAlgorithm``: "LRU" or "LFU". None keeps FBGEMM's default: load
+    factor 0.2, LRU."""
+
+    load_factor: Optional[float] = None
+    algorithm: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.algorithm not in (None, "LRU", "LFU"):
+            raise ValueError(
+                f"Cache algorithm must be 'LRU' or 'LFU', got {self.algorithm!r}."
+            )
+        if self.load_factor is not None and (
+            not math.isfinite(self.load_factor) or not (0.0 < self.load_factor <= 1.0)
+        ):
+            raise ValueError(
+                f"Cache load_factor must be in (0, 1], got {self.load_factor!r}."
+            )
+
+
 @dataclass
 class EmbeddingShardingPlan:
     """Maps embedding parameter FQNs to their sharding strategy.
@@ -71,6 +95,9 @@ class EmbeddingShardingPlan:
     ``table_row_wise_group_map`` assigns it: node ``g`` holds ranks
     ``[g * size, (g + 1) * size)``. A node need not match a physical host.
 
+    ``cache_params_map`` holds the cache settings of ``UVM_CACHING`` tables that
+    have them.
+
     The plan validates its placements: ``__post_init__`` what holds for every
     world, and ``row_ranks`` what depends on the world size.
     """
@@ -80,6 +107,7 @@ class EmbeddingShardingPlan:
     table_wise_rank_map: Dict[str, int] = field(default_factory=dict)
     table_row_wise_group_map: Dict[str, int] = field(default_factory=dict)
     table_row_wise_group_size: Optional[int] = None
+    cache_params_map: Dict[str, EmbeddingCacheParams] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         unexpected_locations = sorted(set(self.location_map) - set(self.sharding_map))
@@ -87,6 +115,15 @@ class EmbeddingShardingPlan:
             raise ValueError(
                 "Embedding storage locations must reference sharded parameters: "
                 f"unexpected={unexpected_locations}."
+            )
+        uncached = sorted(
+            fqn
+            for fqn in self.cache_params_map
+            if self.location_map.get(fqn) != "UVM_CACHING"
+        )
+        if uncached:
+            raise ValueError(
+                f"Cache settings must reference UVM_CACHING tables: {uncached}."
             )
         table_wise_fqns = {
             fqn

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import torch
 from recir.distributed.data_parallel import DataParallelStyle, shard_params_by_plan
 from recir.distributed.sharding_plan import (
+    EmbeddingCacheParams,
     EmbeddingShardingPlan,
     EmbeddingShardingType,
     row_block,
@@ -151,6 +152,19 @@ class EmbeddingShardingPlanTest(unittest.TestCase):
                         ),
                         table_row_wise_group_size=node_size,
                     )
+
+    def test_cache_settings_must_reference_caching_tables(self) -> None:
+        with self.assertRaisesRegex(ValueError, "UVM_CACHING tables"):
+            EmbeddingShardingPlan(
+                sharding_map={"emb.weight": EmbeddingShardingType.ROW_WISE},
+                location_map={"emb.weight": "UVM"},
+                cache_params_map={"emb.weight": EmbeddingCacheParams(0.5)},
+            )
+
+    def test_cache_algorithm_must_name_an_fbgemm_algorithm(self) -> None:
+        self.assertEqual(EmbeddingCacheParams(algorithm="LFU").algorithm, "LFU")
+        with self.assertRaisesRegex(ValueError, "'LRU' or 'LFU'"):
+            EmbeddingCacheParams(algorithm="FIFO")
 
     def test_rejects_location_for_unsharded_parameter(self) -> None:
         with self.assertRaisesRegex(ValueError, "sharded parameters"):

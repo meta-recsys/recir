@@ -24,6 +24,7 @@ from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
+from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
 from fbgemm_gpu.tbe.config.embedding_config import (
     ComputeDevice,
     EmbeddingLocation,
@@ -193,6 +194,19 @@ def _pack_weights(
     return torch.cat(tuple(weights))
 
 
+DEFAULT_CACHE_LOAD_FACTOR: float = 0.2
+DEFAULT_CACHE_ALGORITHM: str = "LRU"
+
+
+def _cache_algorithm(algorithm: CacheAlgorithm | str | None) -> CacheAlgorithm:
+    """``algorithm``, by value or name; None is FBGEMM's default, LRU."""
+    if algorithm is None:
+        return CacheAlgorithm[DEFAULT_CACHE_ALGORITHM]
+    if isinstance(algorithm, str):
+        return CacheAlgorithm[algorithm]
+    return algorithm
+
+
 def _validate_pooled_offset_spans(
     feature_indices: Sequence[torch.Tensor],
     feature_offsets: Sequence[torch.Tensor],
@@ -226,7 +240,9 @@ class LocalTBEGroup(torch.nn.Module):
 
     The module owns embedding weights and RowWiseAdagrad state. Its backward
     updates touched rows inside FBGEMM; callers must not put these weights in a
-    separate ``torch.optim.Optimizer``.
+    separate ``torch.optim.Optimizer``. ``cache_load_factor`` and
+    ``cache_algorithm``, a ``CacheAlgorithm`` or its name, set up the cache of
+    its ``UVM_CACHING`` tables; None keeps FBGEMM's defaults, 0.2 and LRU.
 
     A pooled group of MPZCH tables, each looked up by one feature in table
     order, takes raw IDs and remaps them to rows before its lookup.
@@ -246,6 +262,8 @@ class LocalTBEGroup(torch.nn.Module):
         stochastic_rounding: bool = True,
         segments_per_feature: int = 1,
         pooling_mode: str = "none",
+        cache_load_factor: float | None = None,
+        cache_algorithm: CacheAlgorithm | str | None = None,
     ) -> None:
         super().__init__()
         resolved_pooling_mode = _pooling_mode(pooling_mode)
@@ -325,6 +343,12 @@ class LocalTBEGroup(torch.nn.Module):
                 learning_rate=learning_rate,
                 eps=eps,
                 stochastic_rounding=stochastic_rounding,
+                cache_load_factor=(
+                    DEFAULT_CACHE_LOAD_FACTOR
+                    if cache_load_factor is None
+                    else cache_load_factor
+                ),
+                cache_algorithm=_cache_algorithm(cache_algorithm),
                 device=device,
                 table_names=list(self.table_names),
             )
@@ -356,6 +380,56 @@ class LocalTBEGroup(torch.nn.Module):
             name for name, _ in self.tbe.named_parameters()
         ) + tuple(name for name, _ in self.tbe.named_buffers())
         self._recir_handle: int = register_tbe_group(self)
+        self._cache_dirty: bool = False
+        self._register_cache_state_dict_hooks()
+
+    def _caches_rows(self) -> bool:
+        return bool(self.tbe.get_buffer("lxu_cache_weights").numel())
+
+    def _register_cache_state_dict_hooks(self) -> None:
+        """Keep the group's UVM cache consistent even when ``state_dict`` or
+        ``load_state_dict`` visits this group before or after table parameters."""
+        reset_after_load: list[bool] = [False]
+
+        def _flush(_module: torch.nn.Module, *_: object) -> None:
+            if self._caches_rows():
+                self.flush_cache()
+
+        def _track_cache_load(
+            _module: torch.nn.Module,
+            state_dict: dict[str, object],
+            prefix: str,
+            *_: object,
+        ) -> None:
+            if not self._caches_rows():
+                reset_after_load[0] = False
+                return
+            loaded_cache = False
+            for buf_name, current in self.tbe.named_buffers():
+                if not buf_name.startswith("lxu_cache_"):
+                    continue
+                key = f"{prefix}tbe.{buf_name}"
+                if key not in state_dict:
+                    continue
+                loaded_cache = True
+                incoming = state_dict[key]
+                if (
+                    isinstance(incoming, torch.Tensor)
+                    and incoming.shape != current.shape
+                ):
+                    state_dict[key] = current
+            reset_after_load[0] = loaded_cache
+
+        def _reset_loaded_cache(
+            _module: torch.nn.Module, _incompatible: object
+        ) -> None:
+            if reset_after_load[0]:
+                reset_after_load[0] = False
+                self.reset_cache_states()
+
+        self.register_state_dict_pre_hook(_flush)
+        self.register_load_state_dict_pre_hook(_track_cache_load)
+        self.register_load_state_dict_post_hook(_reset_loaded_cache)
 
     def forward(
         self,
@@ -499,23 +573,27 @@ class LocalTBEGroup(torch.nn.Module):
     def _reset_rows_impl(self, table_index: int, rows: torch.Tensor) -> None:
         """Reset local ``rows`` of table ``table_index`` as TorchRec resets the
         rows MPZCH evicts: zero their weights and Adagrad state, then write
-        their table's ``init_fn`` values to the weights' storage."""
+        their table's ``init_fn`` values to the weights' backing storage. A
+        ``UVM_CACHING`` table keeps the zeroed copy of a row its cache holds,
+        so lookups of that row restart from zero, as in TorchRec."""
         # TorchRec skips the reset when nothing was evicted.
         if rows.numel() == 0:
             return
         init_fn, logical_table_ids, buffer_ids = self._row_resets[table_index]
+        n = rows.numel()
         self.tbe.reset_embedding_weight_momentum(
             pruned_indices=rows,
-            pruned_indices_offsets=torch.tensor(
-                [0, rows.numel()], dtype=torch.int64, device=rows.device
+            pruned_indices_offsets=torch.arange(
+                0, 2 * n, n, dtype=torch.int64, device=rows.device
             ),
-            logical_table_ids=logical_table_ids,
-            buffer_ids=buffer_ids,
+            logical_table_ids=logical_table_ids.to(rows.device),
+            buffer_ids=buffer_ids.to(rows.device),
         )
         weight = self.tbe.split_embedding_weights()[table_index]
         reset = weight[rows]
         initialized = init_fn(reset)
         weight[rows] = reset if initialized is None else initialized
+        self._cache_dirty = True
 
     def _tbe_state(self) -> list[torch.Tensor]:
         """The TBE's parameters and buffers, in ``_recir_tbe_state_names``
@@ -529,11 +607,30 @@ class LocalTBEGroup(torch.nn.Module):
         offsets: torch.Tensor,
         per_sample_weights: torch.Tensor | None,
     ) -> torch.Tensor:
+        self._cache_dirty = True
         return self.tbe(
             indices=indices,
             offsets=offsets,
             per_sample_weights=per_sample_weights,
         )
+
+    def mark_cache_dirty(self) -> None:
+        """Record that cached rows may hold updates not yet flushed to storage."""
+        self._cache_dirty = True
+
+    def reset_cache_states(self) -> None:
+        """Invalidate UVM cache lines without writing cached rows back."""
+        if self._caches_rows():
+            self.tbe.reset_cache_states()
+        self._cache_dirty = False
+
+    def flush_cache(self) -> None:
+        """Write cached rows of UVM_CACHING tables back to backing storage once
+        per cache-touching operation."""
+        if not self._cache_dirty:
+            return
+        self.tbe.flush()
+        self._cache_dirty = False
 
     @torch.no_grad()
     def load_table_weights(self, weights: Sequence[torch.Tensor]) -> None:
@@ -552,6 +649,7 @@ class LocalTBEGroup(torch.nn.Module):
             destination.copy_(
                 source.to(device=destination.device, dtype=destination.dtype)
             )
+        self.reset_cache_states()
 
     def split_embedding_weights(self) -> list[torch.Tensor]:
         """Return per-table views into TBE-owned embedding storage."""
@@ -564,3 +662,50 @@ class LocalTBEGroup(torch.nn.Module):
     def set_learning_rate(self, learning_rate: float) -> None:
         """Update the learning rate used by subsequent fused backward calls."""
         self.get_buffer("_recir_learning_rate").fill_(learning_rate)
+
+
+def keep_table_parameter_in_sync(
+    owner: torch.nn.Module, name: str, group: LocalTBEGroup
+) -> None:
+    """Keep the state dict of ``owner.<name>``, a parameter that views the
+    storage of one of ``group``'s tables, consistent with the group's cache.
+    The hooks run for ``state_dict`` and ``load_state_dict`` on ``owner`` and on
+    any module above it.
+
+    A UVM_CACHING group keeps updated rows in its cache until eviction, so
+    ``state_dict`` writes them back first. A load whose state dict holds the
+    parameter empties the group's cache without writing it back, as TorchRec's
+    sharded modules do: DCP loads into the tensors ``state_dict`` returned
+    before it calls ``load_state_dict``, and a write-back would undo that load.
+    The cache holds the rows of every table in the group, so a raw partial load
+    of one table also drops the other tables' cached rows. Call ``state_dict``
+    or flush the group first if those rows matter.
+
+    ``load_state_dict(assign=True)`` raises: it would replace the parameter.
+    """
+    caches_rows = group._caches_rows()
+
+    def flush(_owner: torch.nn.Module, *_: object) -> None:
+        group.flush_cache()
+
+    def drop_loaded_rows(
+        module: torch.nn.Module,
+        state_dict: dict[str, object],
+        prefix: str,
+        local_metadata: dict[str, object],
+        *_: object,
+    ) -> None:
+        if prefix + name not in state_dict:
+            return
+        if local_metadata.get("assign_to_params_buffers", False):
+            raise RuntimeError(
+                f"{type(module).__name__}.{name} views TBE table storage; "
+                "load_state_dict(assign=True) would replace it. Load without "
+                "assign."
+            )
+        if caches_rows:
+            group.reset_cache_states()
+
+    if caches_rows:
+        owner.register_state_dict_pre_hook(flush)
+    owner.register_load_state_dict_pre_hook(drop_loaded_rows)
