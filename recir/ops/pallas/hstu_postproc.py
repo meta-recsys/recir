@@ -1,0 +1,355 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-3-Clause license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Fused HSTU output prologue: ``dropout(cat([silu(u), x, silu(u) * norm(x)]))``.
+
+Hammer's PyTorch ``norm_mul_dropout`` with ``mul_u_activation_type="silu"``,
+``silu_u``, ``concat_u`` and ``concat_x``, where ``x`` is the attention output
+and ``norm`` a layer norm over its last dimension. XLA materializes f32 copies of
+``x``, ``silu(u)``, the product and the gradient of the concatenation; these
+kernels read each input once per pass and keep the rest in VMEM. The backward
+recomputes the layer-norm statistics and ``silu(u)`` from the bf16 inputs.
+
+The dropout mask comes from the TPU's hardware PRNG, seeded per row tile with
+the dropout key and the tile's first row in the whole batch, so the backward
+draws the same bits as the forward without storing them. A hash of each
+element's position (``RECIR_DROPOUT_PRNG_IMPL=hash``) costs more VPU work than
+the rest of either kernel. The keep probability is ``round(keep_prob * 65536) /
+65536``, as with the hash.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_ROWS = 2048
+_LANES = 128
+_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _in_32bit_index_mode(fn: Any) -> Any:
+    """Trace the kernels with 32-bit integer defaults (see jagged_hstu_attention)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        previous = jax.config.values["jax_enable_x64"]
+        if not previous:
+            return fn(*args, **kwargs)
+        jax.config.update("jax_enable_x64", False)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            jax.config.update("jax_enable_x64", previous)
+
+    return wrapper
+
+
+def keep_threshold(keep_prob: float) -> int:
+    return int(np.round(np.float32(keep_prob) * np.float32(65536)))
+
+
+def keep_scale(keep_prob: float) -> float:
+    return float(np.float32(1) / np.float32(keep_prob))
+
+
+def _statistics(x: Any, eps: float) -> tuple[Any, Any]:
+    dim = x.shape[-1]
+    mean = jnp.sum(x, axis=-1, keepdims=True) * (1.0 / dim)
+    centered = x - mean
+    var = jnp.sum(centered * centered, axis=-1, keepdims=True) * (1.0 / dim)
+    return centered, jax.lax.rsqrt(var + eps)
+
+
+def _sigmoid(u: Any) -> Any:
+    return 1 / (1 + jnp.exp(-u))
+
+
+def _keep_scales(
+    row0: Any, key: Any, rows: int, dim: int, threshold: int, scale: float
+) -> list[Any]:
+    """The dropout multipliers of the three [rows, dim] pieces of this row tile."""
+    pltpu.prng_seed(key, row0 + pl.program_id(0) * rows)
+    multipliers = []
+    for _ in range(3):
+        bits = pltpu.bitcast(pltpu.prng_random_bits((rows, dim)), jnp.uint32)
+        keep = (bits >> 16) < jnp.uint32(threshold)
+        multipliers.append(jnp.where(keep, scale, 0.0))
+    return multipliers
+
+
+def _fwd_kernel(
+    row0_ref: Any,
+    key_ref: Any,
+    x_ref: Any,
+    u_ref: Any,
+    w_ref: Any,
+    b_ref: Any,
+    y_ref: Any,
+    *,
+    eps: float,
+    threshold: int,
+    scale: float,
+    dropout: bool,
+) -> None:
+    rows, dim = x_ref.shape
+    x = x_ref[...].astype(jnp.float32)
+    u = u_ref[...].astype(jnp.float32)
+    centered, rstd = _statistics(x, eps)
+    w = w_ref[...].astype(jnp.float32)
+    normed = centered * rstd * w + b_ref[...].astype(jnp.float32)
+    silu_u = u * _sigmoid(u)
+    pieces = (silu_u, x, silu_u * normed)
+    if dropout:
+        multipliers = _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale)
+        pieces = tuple(p * m for p, m in zip(pieces, multipliers))
+    for i, p in enumerate(pieces):
+        y_ref[:, i * dim : (i + 1) * dim] = p.astype(y_ref.dtype)
+
+
+def _bwd_kernel(
+    row0_ref: Any,
+    key_ref: Any,
+    g_ref: Any,
+    x_ref: Any,
+    u_ref: Any,
+    w_ref: Any,
+    b_ref: Any,
+    dx_ref: Any,
+    du_ref: Any,
+    dw_ref: Any,
+    db_ref: Any,
+    dw_acc: Any,
+    db_acc: Any,
+    *,
+    eps: float,
+    threshold: int,
+    scale: float,
+    dropout: bool,
+    total_rows: int,
+) -> None:
+    rows, dim = x_ref.shape
+    step = pl.program_id(0)
+
+    @pl.when(step == 0)
+    def _init() -> None:
+        dw_acc[...] = jnp.zeros_like(dw_acc)
+        db_acc[...] = jnp.zeros_like(db_acc)
+
+    x = x_ref[...].astype(jnp.float32)
+    u = u_ref[...].astype(jnp.float32)
+    w = w_ref[...].astype(jnp.float32)
+    centered, rstd = _statistics(x, eps)
+    xhat = centered * rstd
+    normed = xhat * w + b_ref[...].astype(jnp.float32)
+    sig = _sigmoid(u)
+    silu_u = u * sig
+    grads = [g_ref[:, i * dim : (i + 1) * dim].astype(jnp.float32) for i in range(3)]
+    if dropout:
+        multipliers = _keep_scales(row0_ref[0], key_ref[0], rows, dim, threshold, scale)
+        grads = [g * m for g, m in zip(grads, multipliers)]
+    g_silu, g_x, g_prod = grads
+    total = g_silu + g_prod * normed
+    du = (total * sig) * (u * (1 - sig) + 1)
+    g_normed = g_prod * silu_u
+    a = g_normed * w
+    sum_a = jnp.sum(a, axis=-1, keepdims=True)
+    sum_ax = jnp.sum(a * xhat, axis=-1, keepdims=True)
+    dx = g_x + (rstd * (1.0 / dim)) * ((a * dim - sum_a) - xhat * sum_ax)
+    dx_ref[...] = dx.astype(dx_ref.dtype)
+    du_ref[...] = du.astype(du_ref.dtype)
+    valid = (
+        jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) + step * rows
+    ) < total_rows
+    dw_acc[...] += jnp.sum(
+        jnp.where(valid, g_normed * xhat, 0.0), axis=0, keepdims=True
+    )
+    db_acc[...] += jnp.sum(jnp.where(valid, g_normed, 0.0), axis=0, keepdims=True)
+
+    @pl.when(step == pl.num_programs(0) - 1)
+    def _finish() -> None:
+        dw_ref[...] = dw_acc[...]
+        db_ref[...] = db_acc[...]
+
+
+def _row_spec(rows: int, width: int) -> Any:
+    return pl.BlockSpec((rows, width), lambda i, *_: (i, 0))
+
+
+def _vector_spec(width: int) -> Any:
+    return pl.BlockSpec((1, width), lambda i, *_: (0, 0))
+
+
+def _check(x: Any, u: Any) -> tuple[int, int]:
+    n, dim = x.shape
+    if u.shape != x.shape or dim % _LANES:
+        raise ValueError(f"unsupported shapes x={x.shape} u={u.shape}")
+    return n, dim
+
+
+def _scalars(row0: Any, key: Any) -> tuple[Any, Any]:
+    return (
+        jnp.asarray(row0, jnp.int32).reshape(1),
+        jnp.asarray(key).astype(jnp.int32).reshape(1),
+    )
+
+
+def _interpret_mode(interpret: bool) -> Any:
+    # The generic interpreter has no hardware PRNG; TPU interpret mode runs it
+    # (its bits are not the hardware's).
+    return pltpu.InterpretParams() if interpret else False
+
+
+def _params(semantics: pltpu.GridDimensionSemantics) -> Any:
+    return pltpu.CompilerParams(
+        dimension_semantics=(semantics,), vmem_limit_bytes=_VMEM_LIMIT_BYTES
+    )
+
+
+@_in_32bit_index_mode
+def hstu_postproc_fwd(
+    x: Any,
+    u: Any,
+    weight: Any,
+    bias: Any,
+    key: Any,
+    *,
+    eps: float,
+    keep_prob: float,
+    row0: Any = 0,
+    rows: int = _ROWS,
+    interpret: bool = False,
+) -> Any:
+    """``y`` [n, 3 * dim] for ``x`` and ``u`` [n, dim].
+
+    ``row0`` is the batch row of ``x[0]``; ``key`` an int32 dropout seed.
+    """
+    n, dim = _check(x, u)
+    kernel = functools.partial(
+        _fwd_kernel,
+        eps=eps,
+        threshold=keep_threshold(keep_prob),
+        scale=keep_scale(keep_prob),
+        dropout=keep_prob < 1.0,
+    )
+    return pl.pallas_call(
+        kernel,
+        name="hstu_postproc_fwd",
+        out_shape=jax.ShapeDtypeStruct((n, 3 * dim), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(pl.cdiv(n, rows),),
+            in_specs=[
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+            ],
+            out_specs=_row_spec(rows, 3 * dim),
+        ),
+        compiler_params=_params(pltpu.PARALLEL),
+        interpret=_interpret_mode(interpret),
+    )(*_scalars(row0, key), x, u, weight.reshape(1, dim), bias.reshape(1, dim))
+
+
+@_in_32bit_index_mode
+def hstu_postproc_bwd(
+    grad: Any,
+    x: Any,
+    u: Any,
+    weight: Any,
+    bias: Any,
+    key: Any,
+    *,
+    eps: float,
+    keep_prob: float,
+    row0: Any = 0,
+    rows: int = _ROWS,
+    interpret: bool = False,
+) -> tuple[Any, Any, Any, Any]:
+    """``(dx, du, dweight, dbias)``; the last two are f32 sums over the rows of
+    this call. ``key``, ``row0`` and ``rows`` must be the forward's."""
+    n, dim = _check(x, u)
+    kernel = functools.partial(
+        _bwd_kernel,
+        eps=eps,
+        threshold=keep_threshold(keep_prob),
+        scale=keep_scale(keep_prob),
+        dropout=keep_prob < 1.0,
+        total_rows=n,
+    )
+    dx, du, dw, db = pl.pallas_call(
+        kernel,
+        name="hstu_postproc_bwd",
+        out_shape=(
+            jax.ShapeDtypeStruct((n, dim), x.dtype),
+            jax.ShapeDtypeStruct((n, dim), u.dtype),
+            jax.ShapeDtypeStruct((1, dim), jnp.float32),
+            jax.ShapeDtypeStruct((1, dim), jnp.float32),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(pl.cdiv(n, rows),),
+            in_specs=[
+                _row_spec(rows, 3 * dim),
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+            ],
+            out_specs=[
+                _row_spec(rows, dim),
+                _row_spec(rows, dim),
+                _vector_spec(dim),
+                _vector_spec(dim),
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((1, dim), jnp.float32),
+                pltpu.VMEM((1, dim), jnp.float32),
+            ],
+        ),
+        compiler_params=_params(pltpu.ARBITRARY),
+        interpret=_interpret_mode(interpret),
+    )(
+        *_scalars(row0, key),
+        grad,
+        x,
+        u,
+        weight.reshape(1, dim),
+        bias.reshape(1, dim),
+    )
+    return dx, du, dw.reshape(dim), db.reshape(dim)
+
+
+def hstu_postproc_reference(
+    x: Any,
+    u: Any,
+    weight: Any,
+    bias: Any,
+    keep: Any = None,
+    *,
+    eps: float,
+    keep_prob: float = 1.0,
+) -> Any:
+    """The forward in plain JAX, as XLA computes Hammer's PyTorch version, with
+    an explicit [n, 3 * dim] keep mask."""
+    xf, uf = x.astype(jnp.float32), u.astype(jnp.float32)
+    mean = jnp.mean(xf, axis=1, keepdims=True)
+    var = jnp.var(xf, axis=1, keepdims=True)
+    normed = (xf - mean) * jax.lax.rsqrt(var + eps) * weight.astype(
+        jnp.float32
+    ) + bias.astype(jnp.float32)
+    silu_u = uf * _sigmoid(uf)
+    z = jnp.concatenate([silu_u, xf, silu_u * normed], axis=1)
+    if keep is not None:
+        z = z * jnp.where(keep, jnp.float32(keep_scale(keep_prob)), jnp.float32(0))
+    return z.astype(x.dtype)
