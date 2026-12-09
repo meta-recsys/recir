@@ -199,3 +199,13 @@ class HstuPostprocTest(unittest.TestCase):
             with self.subTest(pair=(i, j)):
                 joint = float((kept[i] & kept[j]).sum()) / n
                 self.assertAlmostEqual(joint, keep_prob**2, delta=3e-3)
+
+    def test_keep_threshold_fits_sixteen_bits_just_below_one(self) -> None:
+        # A keep probability within 1/65536 of 1 rounds to 65536, which
+        # overflows uint32 once shifted up by 16.
+        self.assertEqual(int(np.round(np.float32(0.999999) * np.float32(65536))), 65536)
+        for keep_prob in (0.999999, 0.9999999, 1.0 - 1e-9):
+            with self.subTest(keep_prob=keep_prob):
+                threshold = keep_threshold(keep_prob)
+                self.assertEqual(threshold, 0xFFFF)
+                self.assertLess(threshold << 16, 1 << 32)
