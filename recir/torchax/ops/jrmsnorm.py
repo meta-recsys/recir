@@ -6,10 +6,11 @@
 
 """XLA lowering for recir::rmsnorm_fwd and recir::rmsnorm_backward.
 
-``RECIR_RMSNORM_KERNEL=1`` (default off) runs both as the single-pass Pallas
-kernels in ``recir/ops/pallas/rmsnorm.py`` where they apply (no weight or a
-``[D]`` one, D a multiple of 128, f32 or bf16, rows divisible by the device
-count).
+``RECIR_RMSNORM_KERNEL=1`` (default off) runs both as single-pass Pallas
+kernels where they apply (f32 or bf16, rows divisible by the device count):
+``recir/ops/pallas/rmsnorm.py`` for no weight or a ``[D]`` one with D a
+multiple of 128, ``recir/ops/pallas/batched_rmsnorm.py`` for an ``[H, D]``
+one.
 """
 
 import os
@@ -20,7 +21,10 @@ import jax.numpy as jnp
 import recir.ops.rmsnorm_op  # noqa: F401
 import torch
 from jax.sharding import Mesh, PartitionSpec as P
-from recir.ops.pallas import rmsnorm as pallas_rmsnorm
+from recir.ops.pallas import (
+    batched_rmsnorm as pallas_batched_rmsnorm,
+    rmsnorm as pallas_rmsnorm,
+)
 from recir.torchax.ops.decorators import op
 
 _AXIS = "torch_dist"
@@ -32,13 +36,14 @@ def _kernel_enabled(x: Any, weight: Optional[Any]) -> bool:
         raise ValueError(f"Invalid RECIR_RMSNORM_KERNEL: {value!r}")
     if value == "0" or x.ndim < 2 or x.size == 0:
         return False
-    if weight is not None and weight.ndim != 1:
-        return False
-    rows = x.size // x.shape[-1]
-    return (
-        pallas_rmsnorm.supported(x.shape[-1], x.dtype)
-        and rows % len(jax.devices()) == 0
-    )
+    if weight is not None and weight.ndim == 2:
+        heads, d = weight.shape
+        supported = pallas_batched_rmsnorm.supported(heads, d, x.dtype)
+        rows = x.size // (heads * d)
+    else:
+        supported = pallas_rmsnorm.supported(x.shape[-1], x.dtype)
+        rows = x.size // x.shape[-1]
+    return supported and rows % len(jax.devices()) == 0
 
 
 def _row_sharded(fn: Callable[..., Any], row_args: int, out_specs: Any) -> Any:
@@ -66,7 +71,41 @@ def _interpret() -> bool:
     return jax.default_backend() == "cpu"
 
 
+def _per_head_kernel_fwd(x: Any, weight: Any, eps: float, silu: bool) -> Any:
+    def fwd(x2d: Any, w: Any) -> Any:
+        return pallas_batched_rmsnorm.rmsnorm_fwd(
+            x2d, w, eps, silu, interpret=_interpret()
+        )
+
+    y, rstd = _row_sharded(fwd, 1, (P(_AXIS), P(_AXIS)))(
+        x.reshape(-1, weight.size), weight
+    )
+    return y.reshape(x.shape), rstd.reshape(x.shape[:-1])
+
+
+def _per_head_kernel_backward(
+    grad: Any, x: Any, weight: Any, rstd: Any, silu: bool
+) -> tuple[Any, Any]:
+    def bwd(g: Any, x2d: Any, r: Any, w: Any) -> Any:
+        dx, dweight = pallas_batched_rmsnorm.rmsnorm_backward(
+            g, x2d, w, r, silu, interpret=_interpret()
+        )
+        return dx, dweight[None]
+
+    heads = weight.shape[0]
+    dx, dweight = _row_sharded(bwd, 3, (P(_AXIS), P(_AXIS)))(
+        grad.reshape(-1, weight.size),
+        x.reshape(-1, weight.size),
+        rstd.reshape(-1, heads),
+        weight,
+    )
+    return dx.reshape(x.shape), jnp.sum(dweight, axis=0).astype(weight.dtype)
+
+
 def _kernel_fwd(x: Any, weight: Optional[Any], eps: float, silu: bool) -> Any:
+    if weight is not None and weight.ndim == 2:
+        return _per_head_kernel_fwd(x, weight, eps, silu)
+
     def fwd(x2d: Any, w: Optional[Any]) -> Any:
         return pallas_rmsnorm.rmsnorm_fwd(x2d, w, eps, silu, interpret=_interpret())
 
@@ -79,6 +118,9 @@ def _kernel_fwd(x: Any, weight: Optional[Any], eps: float, silu: bool) -> Any:
 def _kernel_backward(
     grad: Any, x: Any, weight: Optional[Any], rstd: Any, silu: bool
 ) -> tuple[Any, Any]:
+    if weight is not None and weight.ndim == 2:
+        return _per_head_kernel_backward(grad, x, weight, rstd, silu)
+
     def bwd(g: Any, x2d: Any, r: Any, w: Optional[Any]) -> Any:
         dx, dweight = pallas_rmsnorm.rmsnorm_backward(
             g, x2d, w, r, silu, interpret=_interpret()
