@@ -1730,9 +1730,9 @@ def _recir_packed_position_add_backward(
 
 def _take_pairs(pairs: Any, rows: Any, bound: int) -> Any:
     """``pairs[rows]`` for an int32 [batch, 2] table with entries in ``[0, bound]``.
-    With RECIR_ONEHOT_GATHER=1 and at most 512 rows, an exact one-hot matmul: the
+    With RECIR_ONEHOT_GATHER=1 and at most 1024 rows, an exact one-hot matmul: the
     TensorCore gather writes each two-word row padded to 128 lanes."""
-    if bound < 2**24 and onehot_gather_enabled(pairs.shape[0]):
+    if bound < 2**24 and onehot_gather_enabled(pairs.shape[0], pairs.shape[1]):
         flat = onehot_gather(pairs.astype(jnp.float32), rows.reshape(-1))
         return flat.astype(jnp.int32).reshape(*rows.shape, 2)
     return pairs[rows]
