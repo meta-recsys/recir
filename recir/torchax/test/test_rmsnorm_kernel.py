@@ -124,6 +124,22 @@ class RMSNormKernelTest(unittest.TestCase):
                     )
                 )
 
+    def test_flag_on_leaves_per_head_weights_to_xla(self) -> None:
+        x, _, grad = _inputs(2048, 256, jnp.float32, False)
+        x, grad = x.reshape(1024, 2, 256), grad.reshape(1024, 2, 256)
+        weight = jnp.ones((2, 256), jnp.float32)
+
+        def fwd_bwd(x: Any, w: Any, g: Any) -> Any:
+            y, rstd = jrmsnorm.rmsnorm_fwd(x, w, _EPS, False)
+            return (y, rstd) + jrmsnorm.rmsnorm_backward(g, x, w, rstd, False)
+
+        expected = fwd_bwd(x, weight, grad)
+        with mock.patch.dict(os.environ, {"RECIR_RMSNORM_KERNEL": "1"}):
+            self.assertFalse(_has_pallas_call(fwd_bwd, x, weight, grad))
+            actual = fwd_bwd(x, weight, grad)
+        for a, e in zip(actual, expected):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
+
     def test_invalid_flag_raises(self) -> None:
         x = _inputs(1024, 128, jnp.float32, False)[0]
         with mock.patch.dict(os.environ, {"RECIR_RMSNORM_KERNEL": "yes"}):
