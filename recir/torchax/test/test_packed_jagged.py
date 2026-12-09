@@ -1329,8 +1329,20 @@ class PackedJaggedTest(unittest.TestCase):
                             want = np.asarray(expected, dtype=host_type)
                             got = np.asarray(actual, dtype=host_type)
                             np.testing.assert_array_equal(got, want)
+                            # The scatter path adds into zeros, which turns -0.0
+                            # into +0.0; when the batch fits, the gather copies,
+                            # keeping the sign as torch does.
+                            signs = want
+                            if int(offsets[-1]) <= capacity:
+                                signs = np.zeros_like(got)
+                                dense = np.asarray(data, dtype=host_type)
+                                for row in range(6):
+                                    start = int(offsets[row])
+                                    n = min(int(offsets[row + 1]) - start, 129)
+                                    signs[start : start + n] = dense[row, :n]
                             np.testing.assert_array_equal(
-                                np.signbit(got[got == 0]), np.signbit(want[want == 0])
+                                np.signbit(got[got == 0]),
+                                np.signbit(signs[signs == 0]),
                             )
                             if dtype == jnp.float32:
 
