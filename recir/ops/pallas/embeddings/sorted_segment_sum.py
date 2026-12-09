@@ -118,7 +118,9 @@ def _kernel(
         # zero one-hot weight does not cancel a NaN.
         row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
         values = jnp.where(
-            row < num_rows - chunk_ref[step] * block_rows, values_ref[...], 0.0
+            row < num_rows - chunk_ref[step] * block_rows,
+            values_ref[...].astype(jnp.float32),
+            0.0,
         )
         total = acc_ref[...]
         for term in _bf16_terms(values):
@@ -147,7 +149,7 @@ def sorted_segment_sum(
     """``scale * zeros([num_segments, D]).at[segment_ids].add(values)``, summed
     in f32 and cast to ``out_dtype``, for non-decreasing ``segment_ids``.
 
-    ``values`` is [N, D] f32. Ids at or past ``num_segments`` are dropped, like
+    ``values`` is [N, D] f32 or bf16. Ids at or past ``num_segments`` are dropped, like
     the scatter's default mode, and so are negative ids.
 
     ``lane_tiles``: the sums as [num_segments, D / 128, 128], the layout in
@@ -204,7 +206,13 @@ def sorted_segment_sum(
                 scratch_shapes=[pltpu.VMEM((block_segments, d), jnp.float32)],
             ),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
-        )(block, chunk, flags, padded_ids, values.astype(jnp.float32))
+        )(
+            block,
+            chunk,
+            flags,
+            padded_ids,
+            values if values.dtype == jnp.bfloat16 else values.astype(jnp.float32),
+        )
     if out.shape[0] != num_segments:
         out = out[:num_segments]
     return out
