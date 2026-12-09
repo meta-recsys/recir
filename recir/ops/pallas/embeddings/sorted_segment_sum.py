@@ -26,6 +26,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 _BLOCK_SEGMENTS = 512
 _BLOCK_ROWS = 512
+# bf16 rows take one product per block instead of three, so the per-step cost
+# weighs more and wider segment blocks win (4.5 vs 5.0 ms for 1.96M rows of 256).
+# More rows per block would too, but it changes how a long run of one segment's
+# rows is summed.
+_BF16_BLOCK_SEGMENTS = 1024
 # Work item flags.
 _FIRST, _LAST, _ROWS = 1, 2, 4
 
@@ -117,13 +122,15 @@ def _kernel(
         # Rows past the end of the values are unspecified; zero them, since a
         # zero one-hot weight does not cancel a NaN.
         row = jax.lax.broadcasted_iota(jnp.int32, values_ref.shape, 0)
-        values = jnp.where(
-            row < num_rows - chunk_ref[step] * block_rows,
-            values_ref[...].astype(jnp.float32),
-            0.0,
-        )
+        valid = row < num_rows - chunk_ref[step] * block_rows
+        if values_ref.dtype == jnp.bfloat16:
+            terms = (jnp.where(valid, values_ref[...], 0),)
+        else:
+            terms = _bf16_terms(
+                jnp.where(valid, values_ref[...].astype(jnp.float32), 0.0)
+            )
         total = acc_ref[...]
-        for term in _bf16_terms(values):
+        for term in terms:
             total += jnp.dot(onehot, term, preferred_element_type=jnp.float32)
         acc_ref[...] = total
 
@@ -142,7 +149,7 @@ def sorted_segment_sum(
     *,
     scale: float = 1.0,
     out_dtype: Any = jnp.float32,
-    block_segments: int = _BLOCK_SEGMENTS,
+    block_segments: int | None = None,
     block_rows: int = _BLOCK_ROWS,
     lane_tiles: bool = False,
 ) -> Any:
@@ -157,6 +164,9 @@ def sorted_segment_sum(
     relayouts the whole array first (0.9 ms for [1015808, 256] bf16 on tpu7x).
     """
     n, d = values.shape
+    bf16 = values.dtype == jnp.bfloat16
+    if block_segments is None:
+        block_segments = _BF16_BLOCK_SEGMENTS if bf16 else _BLOCK_SEGMENTS
     if d % 128:
         raise ValueError(f"sorted_segment_sum needs a multiple of 128 columns, got {d}")
     rows = pl.cdiv(max(n, 1), block_rows) * block_rows
@@ -211,7 +221,7 @@ def sorted_segment_sum(
             chunk,
             flags,
             padded_ids,
-            values if values.dtype == jnp.bfloat16 else values.astype(jnp.float32),
+            values if bf16 else values.astype(jnp.float32),
         )
     if out.shape[0] != num_segments:
         out = out[:num_segments]
