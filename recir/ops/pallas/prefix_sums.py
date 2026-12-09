@@ -10,6 +10,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax._src import config as jax_config
 from jax.experimental import pallas as pl
 
 _PREFIX_BLOCK_ROWS = 512
@@ -46,7 +47,13 @@ def int32_cumsum(x: Any) -> Any:
     inside the kernel: as XLA dots in the training step they changed how XLA
     compiled its float ops, and with them the training metrics. Other platforms
     the computation is lowered for use ``jnp.cumsum``.
+
+    Under Pallas TPU interpret mode it is ``jnp.cumsum`` outright: there the
+    kernel's branch carries an ordered I/O effect that the default branch does
+    not, and ``platform_dependent``'s ``cond`` fails to lower.
     """
+    if jax_config.pallas_tpu_interpret_mode_context_manager.value is not None:
+        return jnp.cumsum(x)
     return jax.lax.platform_dependent(x, tpu=_tpu_int32_cumsum, default=jnp.cumsum)
 
 
