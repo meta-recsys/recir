@@ -356,6 +356,11 @@ class TPUSparseArch(nn.Module):
         mesh, axis, hybrid = _gspmd_mesh(devices, len(devices))
         assert not hybrid
         limit = int(os.environ.get("RECIR_SPARSECORE_MAX_IDS_PER_PARTITION", "12288"))
+        # The kernel stages a partition's unique rows in SparseCore SPMEM, which
+        # bounds this one well below what max_ids_per_partition can take.
+        unique_limit = int(
+            os.environ.get("RECIR_SPARSECORE_MAX_UNIQUE_IDS_PER_PARTITION", limit)
+        )
         self.sparsecore = SparseCoreRowwiseTables(
             self._sparsecore_tables,
             mesh=mesh,
@@ -363,7 +368,7 @@ class TPUSparseArch(nn.Module):
             eps=eps,
             lr=lr,
             max_ids_per_partition=limit,
-            max_unique_ids_per_partition=limit,
+            max_unique_ids_per_partition=unique_limit,
             grad_scale=grad_scale,
         )
         self.sparsecore.initialize(
@@ -382,6 +387,7 @@ class TPUSparseArch(nn.Module):
                 ].numpy()
                 for name, w in self._sparsecore_host_weights.items()
             },
+            seed=int(os.environ.get("RECIR_SPARSECORE_INIT_SEED", "0")),
         )
         self._sparsecore_host_weights = {}
 
@@ -742,13 +748,28 @@ def _slice_per_feature(
     lengths: torch.Tensor,
     keys: List[str],
     feature_seqlens: Dict[str, int],
+    device_major: bool = False,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+    """Per-feature ``[n_chips, T_local]`` ids and lengths from the merged KJT.
+
+    By default the merged values are feature-major (one global batch: each
+    feature for every chip, then the next feature). ``device_major``: they are
+    each chip's own feature-major block, stacked chip after chip, as one rank
+    per device stacks them."""
     total_per_chip = sum(feature_seqlens[k] for k in keys)
     assert values.shape[0] % total_per_chip == 0, (
         f"merged values size {values.shape[0]} is not a multiple of the per-chip "
         f"token total {total_per_chip} (stale/mismatched feature_seqlens?)"
     )
     n_chips = values.shape[0] // total_per_chip
+    if device_major:
+        widths = [feature_seqlens[k] for k in keys]
+        blocks = values.reshape(n_chips, total_per_chip).split(widths, dim=1)
+        per_chip = lengths.reshape(n_chips, len(keys), -1)
+        return (
+            [b.contiguous() for b in blocks],
+            [per_chip[:, i].reshape(-1) for i in range(len(keys))],
+        )
     batch = lengths.shape[0] // len(keys)
     ids_per_chip: List[torch.Tensor] = []
     lengths_1d: List[torch.Tensor] = []
@@ -816,11 +837,14 @@ class TPUSparseArchDispatcher:
         override_id: int = 1,
         num_ranks: int = 1,
         feature_seqlens: Dict[str, int] | None = None,
+        device_major: bool = False,
     ) -> None:
         self._input_kjt_keys: List[str] = input_kjt_keys
         self._override_id: int = override_id
         self._num_ranks: int = num_ranks
         self._feature_seqlens: Dict[str, int] = dict(feature_seqlens or {})
+        # How the eager slicers read the merged KJT; see ``_slice_per_feature``.
+        self._device_major: bool = device_major
         self._enabled: List[Tuple[int, TPUSparseArch]] = []
 
     def install_eager(self, model: nn.Module) -> None:
@@ -855,6 +879,7 @@ class TPUSparseArchDispatcher:
 
         keys = self._input_kjt_keys
         seqlens = self._feature_seqlens
+        device_major = self._device_major
 
         def _per_feature_fwd(
             values: torch.Tensor, lengths: torch.Tensor
@@ -862,7 +887,9 @@ class TPUSparseArchDispatcher:
             # Slice the merged KJT per feature EAGERLY and inject each
             # [n_chips, T_local] block + real [B] lengths (interleaved, matching
             # the trace-time output markers ids0, lens0, ids1, lens1, ...).
-            ids_2d, lengths_1d = _slice_per_feature(values, lengths, keys, seqlens)
+            ids_2d, lengths_1d = _slice_per_feature(
+                values, lengths, keys, seqlens, device_major
+            )
             outs: List[torch.Tensor] = []
             for ids, lens in zip(ids_2d, lengths_1d):
                 outs.append(ids)
@@ -906,7 +933,9 @@ class TPUSparseArchDispatcher:
                 lengths: torch.Tensor,
                 sc_keys: List[str] = sc_keys,
             ) -> Dict[str, np.ndarray]:
-                ids_2d, _ = _slice_per_feature(values, lengths, keys, seqlens)
+                ids_2d, _ = _slice_per_feature(
+                    values, lengths, keys, seqlens, device_major
+                )
                 return {k: ids_2d[keys.index(k)].reshape(-1).numpy() for k in sc_keys}
 
             def _sparsecore_fwd(
