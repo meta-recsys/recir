@@ -83,6 +83,10 @@ def _register_tpu_fbgemm_kernels() -> List[str]:
             f"fbgemm::{name}", "PrivateUse1"
         ):
             continue
+        if len(op._schema.returns) == 2 and isinstance(
+            op._schema.returns[1].type, torch._C.ListType
+        ):
+            continue
         if _TPU_FBGEMM_LIB is None:
             _TPU_FBGEMM_LIB = torch.library.Library("fbgemm", "IMPL")
         _TPU_FBGEMM_LIB.impl(name, fn, "PrivateUse1")
@@ -181,12 +185,13 @@ def _uses_static_compiler() -> bool:
 
 
 def _mark_collectives_spmd_safe(gm: torch.fx.GraphModule) -> int:
-    """Mark every collective in ``gm`` SPMD-safe; returns the number marked."""
-    marked = 0
+    """Mark ``gm`` SPMD-safe when it contains collectives; returns collective count."""
+    marked = sum(1 for node in gm.graph.nodes if _is_collective(node))
+    if not marked:
+        return 0
     for node in gm.graph.nodes:
-        if _is_collective(node):
+        if node.op not in ("placeholder", "get_attr", "output"):
             node.meta.setdefault("custom", {})[_SPMD_SAFE_METADATA_KEY] = True
-            marked += 1
     return marked
 
 
@@ -244,7 +249,11 @@ def _check_same_graph_on_all_ranks(gm: torch.fx.GraphModule, tag: str) -> None:
         len(gm.graph.nodes),
         dict(collectives),
     )
-    mine = torch.tensor([digest], dtype=torch.int64)
+    try:
+        dev = "tpu" if str(dist.get_backend()) in ("tpu", "tpu_dist") else "cpu"
+    except ValueError:
+        dev = "cpu"
+    mine = torch.tensor([digest], dtype=torch.int64, device=dev)
     gathered = [torch.empty_like(mine) for _ in range(dist.get_world_size())]
     dist.all_gather(gathered, mine)
     ranks_by_digest: Dict[int, List[int]] = defaultdict(list)
