@@ -816,3 +816,45 @@ class OverlapCompanionTest(unittest.TestCase):
 
         self.assertIsNone(sc.overlap_companion((1,)))
         self.assertIsNotNone(sc.overlap_companion((0, 1)))
+
+
+class UvmSyncHostRowsTest(unittest.TestCase):
+    """`_uvm_sync_host_rows` flushes each window stack's evicted rows with its
+    own row width."""
+
+    def test_each_stack_flushes_with_its_own_row_width(self) -> None:
+        devices = jax.devices()[:8]
+        widths = {"a": 4, "b": 8}
+        sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
+        sc._mesh, sc._axis, sc._world, sc._hosts = (
+            Mesh(np.array(devices), "x"),
+            "x",
+            8,
+            1,
+        )
+        sc._uvm_configs = [
+            WindowConfig(16, 1, 16, 8, widths[s], group, cap=8, prev_cap=16)
+            for group, s in enumerate(widths)
+            for _ in devices
+        ]
+        sc._uvm_pairs = [(s, d) for s in widths for d in range(len(devices))]
+        sc._uvm_exec = ThreadPoolExecutor(1)
+        self.addCleanup(sc._uvm_exec.shutdown)
+        sc._uvm_installed = 1
+        sc._uvm_evicted = collections.deque(
+            [
+                [
+                    (np.arange(8 * widths[s], dtype=np.uint32), 3)
+                    for s in widths
+                    for _ in devices
+                ]
+            ]
+        )
+        flushed: List[np.ndarray] = []
+        sc._uvm_server = cast(
+            Any, SimpleNamespace(flush=flushed.extend, state=lambda installed: [])
+        )
+
+        sc._uvm_sync_host_rows(set(widths))
+
+        self.assertEqual([w.shape for w in flushed], [(3, 4)] * 8 + [(3, 8)] * 8)
