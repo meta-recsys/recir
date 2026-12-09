@@ -7,8 +7,9 @@
 """XLA lowering for recir::rmsnorm_fwd and recir::rmsnorm_backward.
 
 ``RECIR_RMSNORM_KERNEL=1`` (default off) runs both as the single-pass Pallas
-kernels in ``recir/ops/pallas/rmsnorm.py`` where they apply (D a multiple of
-128, f32 or bf16, rows divisible by the device count).
+kernels in ``recir/ops/pallas/rmsnorm.py`` where they apply (no weight or a
+``[D]`` one, D a multiple of 128, f32 or bf16, rows divisible by the device
+count).
 """
 
 import os
@@ -25,11 +26,13 @@ from recir.torchax.ops.decorators import op
 _AXIS = "torch_dist"
 
 
-def _kernel_enabled(x: Any) -> bool:
+def _kernel_enabled(x: Any, weight: Optional[Any]) -> bool:
     value = os.environ.get("RECIR_RMSNORM_KERNEL", "0")
     if value not in ("0", "1"):
         raise ValueError(f"Invalid RECIR_RMSNORM_KERNEL: {value!r}")
     if value == "0" or x.ndim < 2 or x.size == 0:
+        return False
+    if weight is not None and weight.ndim != 1:
         return False
     rows = x.size // x.shape[-1]
     return (
@@ -130,7 +133,7 @@ def xla_rmsnorm_backward(
     if weight is None:
         return dx, jnp.zeros((0,), dtype=x.dtype)
     dweight = jnp.sum(
-        (dy * xhat).reshape(-1, x.shape[-1]), axis=0, dtype=jnp.float32
+        (dy * xhat).reshape(-1, *weight.shape), axis=0, dtype=jnp.float32
     ).astype(weight.dtype)
     return dx, dweight
 
@@ -142,7 +145,7 @@ def rmsnorm_fwd(
     eps: float,
     silu: bool,
 ) -> tuple[Any, Any]:
-    if _kernel_enabled(x):
+    if _kernel_enabled(x, weight):
         return _kernel_fwd(x, weight, eps, silu)
     return xla_rmsnorm_fwd(x, weight, eps, silu)
 
@@ -155,6 +158,6 @@ def rmsnorm_backward(
     rstd: Any,
     silu: bool,
 ) -> tuple[Any, Any]:
-    if _kernel_enabled(x):
+    if _kernel_enabled(x, weight):
         return _kernel_backward(grad, x, weight, rstd, silu)
     return xla_rmsnorm_backward(grad, x, weight, rstd, silu)

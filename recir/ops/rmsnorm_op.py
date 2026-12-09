@@ -6,8 +6,10 @@
 
 """RMSNorm over the last dim with an optional weight and fused SiLU.
 
-Matches hammer's ``triton_rms_norm``: f32 math, ``y`` in ``x``'s dtype, f32
-``rstd`` saved for the backward, ``dweight`` in the weight's dtype.
+The weight is ``[D]`` (hammer's ``triton_rms_norm``) or ``x.shape[-2:]``, one
+``[D]`` gain per head of an ``[..., H, D]`` input (hammer's ``BatchedRMSNorm``).
+Either way: f32 math, ``y`` in ``x``'s dtype, f32 ``rstd`` saved for the
+backward, ``dweight`` in the weight's dtype and summed over every other dim.
 """
 
 from typing import Any, Optional
@@ -25,12 +27,23 @@ _LIB.define(
 )
 
 
+def _check_weight(x: torch.Tensor, weight: Optional[torch.Tensor]) -> None:
+    if weight is None:
+        return
+    torch._check(
+        weight.dim() in (1, 2) and weight.shape == x.shape[x.dim() - weight.dim() :],
+        lambda: f"rmsnorm: weight {tuple(weight.shape)} must be [D] or [H, D], "
+        f"the trailing dims of x {tuple(x.shape)}",
+    )
+
+
 def _rmsnorm_fwd(
     x: torch.Tensor,
     weight: Optional[torch.Tensor],
     eps: float,
     silu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _check_weight(x, weight)
     xf = x.float()
     rstd = torch.rsqrt(xf.square().mean(-1) + eps)
     y = xf * rstd.unsqueeze(-1)
@@ -61,7 +74,7 @@ def _rmsnorm_backward(
     dx = ((wdy - xhat * c1) * rstd).to(x.dtype)
     if weight is None:
         return dx, x.new_empty((0,))
-    dweight = (dy * xhat).reshape(-1, x.shape[-1]).sum(0).to(weight.dtype)
+    dweight = (dy * xhat).reshape(-1, *weight.shape).sum(0).to(weight.dtype)
     return dx, dweight
 
 
@@ -76,6 +89,7 @@ def _rmsnorm_fwd_fake(
     eps: float,
     silu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    _check_weight(x, weight)
     return torch.empty_like(x), x.new_empty(x.shape[:-1], dtype=torch.float32)
 
 
