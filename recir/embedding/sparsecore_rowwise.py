@@ -27,6 +27,7 @@ donates them and returns them in the layout they arrived in.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 import threading
@@ -711,11 +712,16 @@ class SparseCoreRowwiseTables:
         self._prefetch_lock = threading.Lock()
         # Collects the exchange layouts the pool builds for the backward.
         self._collector: Optional[ThreadPoolExecutor] = None
-        # Prefetches build their host inputs in a child process.
+        # Prefetches build their host inputs in child processes: consecutive
+        # steps go to different ones, which build them at once.
         self._host_process_enabled: bool = (
             os.environ.get("RECIR_SPARSECORE_HOST_PROCESS", "0") == "1"
         )
-        self._host_process: Optional[HostInputProcess] = None
+        self._host_process_count: int = max(
+            1, int(os.environ.get("RECIR_SPARSECORE_HOST_PROCESSES", "1"))
+        )
+        self._host_processes: List[HostInputProcess] = []
+        self._prefetches: int = 0
         self.ev_w: Dict[str, Any] = {}
         self.momentum: Dict[str, jax.Array] = {}
 
@@ -1219,13 +1225,20 @@ class SparseCoreRowwiseTables:
         with self._prefetch_lock:
             if self._prefetcher is None:
                 self._prefetcher = ThreadPoolExecutor(
-                    1, thread_name_prefix="sparsecore-prefetch"
+                    self._host_process_count if self._host_process_enabled else 1,
+                    thread_name_prefix="sparsecore-prefetch",
                 )
             build = self._host_inputs
             if self._host_process_enabled:
-                if self._host_process is None:
-                    self._host_process = HostInputProcess()
-                build = self._remote_host_inputs
+                if not self._host_processes:
+                    self._host_processes = [
+                        HostInputProcess() for _ in range(self._host_process_count)
+                    ]
+                process = self._host_processes[
+                    self._prefetches % self._host_process_count
+                ]
+                build = functools.partial(self._remote_host_inputs, process)
+            self._prefetches += 1
             future = self._prefetcher.submit(build, host_ids, sizes, specs, exchange)
             # An entry holds its ids, so their memory cannot be reused by other
             # ids while it can still match a lookup. Without steps, the entries
@@ -1349,14 +1362,13 @@ class SparseCoreRowwiseTables:
 
     def _remote_host_inputs(
         self,
+        process: HostInputProcess,
         host_ids: Dict[str, np.ndarray],
         sizes: Dict[str, Tuple[int, int]],
         specs: Any,
         exchange: Any,
     ) -> _HostInputs:
-        """`_host_inputs`, its arrays built by the host-input process."""
-        process = self._host_process
-        assert process is not None
+        """`_host_inputs`, its arrays built by the host-input process ``process``."""
         csr, stats, slots, dest, send_rows, fill = process.build(
             tuple(sorted(sizes.items())),
             lambda: (
