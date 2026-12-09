@@ -903,8 +903,15 @@ class TPUSparseArchDispatcher:
             return
         (source, values), (_, lengths) = sources
 
-        def prefetch(outputs: Sequence[torch.Tensor]) -> None:
-            sparsecore.prefetch(host_ids(outputs[values], outputs[lengths]))
+        def prefetch(
+            outputs: Optional[Sequence[torch.Tensor]], step: Optional[int]
+        ) -> None:
+            if outputs is None:
+                assert step is not None
+                sparsecore.end_prefetch(step)
+            else:
+                ids = host_ids(outputs[values], outputs[lengths])
+                sparsecore.prefetch(ids, step=step)
 
         observe_dispatch_outputs(source, prefetch)
 
