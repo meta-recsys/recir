@@ -27,6 +27,8 @@ from recir.ops.pallas.prefix_sums import int32_cumsum
 from recir.torchax.ops.decorators import op
 
 _DP_AXIS = "torch_dist"
+# Up to this sequence length the scatter runs faster than the block-copy loop.
+_MAX_SCATTER_SEQ_LEN = 512
 
 
 def _with_sharding_constraint(x: Any, spec: Any) -> Any:
@@ -82,12 +84,30 @@ def _jax_dense_to_jagged_scatter_impl(
     if total_L is None:
         total_L = b * n
     feature = dense.shape[2:]
+    if n <= _MAX_SCATTER_SEQ_LEN:
+        # Rows past their sequence's length are sent to index total_L and dropped.
+        col = jnp.arange(n, dtype=seq_offsets.dtype)
+        starts = seq_offsets[:b, None]
+        dest = jnp.where(
+            col < seq_offsets[1 : b + 1, None] - starts, starts + col, total_L
+        )
+        return (
+            jnp.zeros((total_L,) + feature, dtype=dense.dtype)
+            .at[dest.reshape(-1)]
+            .add(dense.reshape((b * n,) + feature), mode="drop")
+        )
     zeros_tail = (jnp.zeros((), seq_offsets.dtype),) * len(feature)
     buf = jnp.zeros((total_L + n,) + feature, dtype=dense.dtype)
-    for i in range(b):
-        buf = jax.lax.dynamic_update_slice(
+    # A traced loop keeps the program size independent of b.
+    buf = jax.lax.fori_loop(
+        0,
+        b,
+        lambda i, buf: jax.lax.dynamic_update_slice(
             buf, dense[i], (seq_offsets[i],) + zeros_tail
-        )
+        ),
+        buf,
+        unroll=8,
+    )
     return jax.lax.dynamic_update_slice(
         buf,
         jnp.zeros((n,) + feature, dtype=dense.dtype),
