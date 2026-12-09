@@ -50,7 +50,9 @@ from recir.embedding.uvm_window import (
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-_CONFIG, _PLAN, _FLUSH, _STATE, _RESPONSE, _ERROR = 0, 1, 2, 3, 4, 5
+_CONFIG, _PLAN, _FLUSH, _STATE, _RESPONSE, _ERROR, _RESET = 0, 1, 2, 3, 4, 5, 6
+# A `state` step later than any plan's: the planners' current state.
+_LATEST = 2**31 - 1
 _ALIGN = 64
 _PR_SET_PDEATHSIG = 1
 
@@ -206,11 +208,17 @@ class WindowServer:
         """Write back the evicted rows of the oldest plan still owed them."""
         self._call(_FLUSH, -1, [], written)
 
-    def state(self) -> List[np.ndarray]:
+    def state(self, after: Optional[int] = None) -> List[np.ndarray]:
         """Per device, the physical row each window row holds (-1 for none) once
-        every plan is installed."""
+        the plans up to step ``after`` are installed (by default, every plan)."""
+        step = _LATEST if after is None else after
         # @lint-ignore PYTHONPICKLEISBAD trusted: this trainer and its own child, over a private socketpair
-        return pickle.loads(self._call(_STATE, -1, [], None)[1])
+        return pickle.loads(self._call(_STATE, step, [], None)[1])
+
+    def reset(self) -> None:
+        """Forget every window's rows and the evictions owed: the host rows hold
+        every row's value (they were just replaced)."""
+        self._call(_RESET, -1, [], None)
 
     def _call(
         self,
@@ -304,6 +312,28 @@ class _Window:
         # The rows of the plans whose evicted values have not come back, oldest
         # first: they come with later calls, one plan's per call.
         self.pending: Deque[np.ndarray] = collections.deque()
+        # The last plans' (step, fill slots, evict slots, evict rows), to give the
+        # windows' rows before the plans made ahead of their installs.
+        self.history: Deque[Tuple[int, np.ndarray, np.ndarray, np.ndarray]] = (
+            collections.deque(maxlen=8)
+        )
+
+    def held_after(self, step: int) -> np.ndarray:
+        """The physical row each window row holds once the plans up to ``step``
+        are installed: the current rows, with later plans' slots given back."""
+        rows = self.planner.row_of_slot.copy()
+        for s, fill_slots, evict_slots, evict_rows in reversed(self.history):
+            if s <= step:
+                break
+            rows[fill_slots] = -1
+            rows[evict_slots] = evict_rows
+        return rows
+
+    def reset(self) -> None:
+        c = self.config
+        self.planner = WindowPlanner(c.rows, c.num_sc, c.shard_size, c.w_sc)
+        self.pending.clear()
+        self.history.clear()
 
     def write_back(self, values: np.ndarray) -> None:
         rows = self.pending.popleft()
@@ -369,6 +399,7 @@ class _Planning:
             prev_counts[i] = prev_fills(p, prevs[i], fill_slots, prev)
             reply[:] = p.reply
             w.pending.append(p.evict_rows)
+            w.history.append((step, p.fill_slots, p.evict_slots, p.evict_rows))
 
         list(pool.map(fill, range(len(windows)), views[0::2], views[1::2]))
         del views
@@ -448,9 +479,13 @@ def _serve(sock: socket.socket) -> None:  # noqa: C901
             if kind == _FLUSH:
                 _send(sock, _RESPONSE, b"")
             elif kind == _STATE:
-                rows = [w.planner.row_of_slot for w in state.windows]
+                rows = [w.held_after(step) for w in state.windows]
                 # @lint-ignore PYTHONPICKLEISBAD trusted: this trainer and its own child, over a private socketpair
                 _send(sock, _RESPONSE, pickle.dumps(rows))
+            elif kind == _RESET:
+                for w in state.windows:
+                    w.reset()
+                _send(sock, _RESPONSE, b"")
             else:
                 if not free:
                     outputs.append(_Buffer())

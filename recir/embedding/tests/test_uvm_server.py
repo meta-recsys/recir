@@ -258,3 +258,46 @@ class WindowServerTest(unittest.TestCase):
             cap=8192,
             seed=1,
         )
+
+    def test_state_before_the_plans_made_ahead(self) -> None:
+        run = _Run(self)
+        # Install plans until one evicts rows in every window; make it, not install it.
+        for step in range(1, 100):
+            run.request(step)
+            _, _, counts, plans = run.planned[step]
+            if all(evicts for _, evicts in counts):
+                break
+            run.install(step)
+        else:
+            self.fail("no plan evicted rows")
+
+        installed = run.server.state(after=step - 1)
+        latest = run.server.state()
+
+        for i, (ref, plan) in enumerate(zip(run.refs, plans)):
+            np.testing.assert_array_equal(latest[i], ref.row_of_slot)
+            window = installed[i]
+            # The rows the plan puts in empty slots are not held yet; the rows it
+            # evicts still are.
+            fill_only = plan.fill_slots[~np.isin(plan.fill_slots, plan.evict_slots)]
+            self.assertTrue((window[fill_only] == -1).all())
+            np.testing.assert_array_equal(window[plan.evict_slots], plan.evict_rows)
+            rest = np.ones(window.size, bool)
+            rest[plan.fill_slots] = False
+            rest[plan.evict_slots] = False
+            np.testing.assert_array_equal(window[rest], latest[i][rest])
+
+    def test_reset_forgets_every_windows_rows(self) -> None:
+        run = _Run(self)
+        run.request(1)
+        run.install(1)
+
+        run.server.reset()
+
+        for rows in run.server.state():
+            self.assertTrue((rows == -1).all())
+        # Planning starts over: the next plan fills every row it is asked for.
+        requests = [np.arange(64, dtype=np.int32)] * run.devices
+        staged, _ = run.server.plan(2, requests, None)
+        self.assertEqual([64] * run.devices, [x.fills for x in staged])
+        self.assertEqual([0] * run.devices, [x.evicts for x in staged])

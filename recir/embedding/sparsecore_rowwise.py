@@ -35,7 +35,18 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Deque,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import jax
 import jax.numpy as jnp
@@ -904,6 +915,8 @@ class SparseCoreRowwiseTables:
         # Per window stack, the last install's evicted rows, per local device: the
         # next install reads the rows it fills again before their write-back.
         self._uvm_prev_out: Dict[str, List[jax.Array]] = {}
+        # The step of the last install: the windows hold its plan's rows.
+        self._uvm_installed = -1
         # Steps between a plan request and its install: with 2, the window server
         # plans step k + 2 while the devices run step k.
         self._uvm_ahead = int(os.environ.get("RECIR_UVM_AHEAD", "1"))
@@ -1307,6 +1320,7 @@ class SparseCoreRowwiseTables:
         update, by the windows' data dependence); the next plan writes back the
         rows that leave them."""
         planned = self._uvm_plans.pop(step).result()
+        self._uvm_installed = step
         devices = self._local_order()
         mesh = self._uvm_local_mesh()
         local_sharding = NamedSharding(mesh, P(self._axis, None))
@@ -2429,6 +2443,106 @@ class SparseCoreRowwiseTables:
 
         return owner_rows, assemble, receive
 
+    def _uvm_block_programs(self, stack: str, chunk: int) -> Tuple[Any, Any, Any]:
+        """`_block_steps` as programs, for window stacks, whose rows are in host
+        memory: (owner rows, assemble, receive)."""
+        key = ("uvm-block", stack, chunk)
+        if key not in self._programs:
+            owner_rows, assemble, receive = self._block_steps(stack, chunk)
+            batch = P(self._axis)
+
+            def program(fn: Any, in_specs: Any) -> Any:
+                return jax.jit(
+                    jax.shard_map(
+                        fn,
+                        mesh=self._mesh,
+                        in_specs=in_specs,
+                        out_specs=batch,
+                        check_vma=False,
+                    )
+                )
+
+            self._programs[key] = (
+                program(owner_rows, P()),
+                program(assemble, (batch, P())),
+                program(receive, (batch, P())),
+            )
+        return self._programs[key]
+
+    def _uvm_call(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """``fn(*args)`` on the io thread, after the window plans it is running."""
+        assert self._uvm_exec is not None
+        return self._uvm_exec.submit(fn, *args).result()
+
+    def _uvm_sync_host_rows(self, stacks: Collection[str]) -> None:
+        """Write the latest value of every row of the window ``stacks`` to its host
+        row; the windows and the plans made ahead stay as they are. The evicted
+        rows still owed to host memory first, then the rows the windows hold as of
+        the last install (the planners are ahead of it by the plans made since)."""
+        server = self._uvm_server
+        assert server is not None
+        while self._uvm_evicted:
+            evicted = self._uvm_evicted.popleft()
+            # Per (stack, local device), as the configs: each stack's row width.
+            written = [
+                np.asarray(x).reshape(-1, config.width)[:n]
+                for (x, n), config in zip(evicted, self._uvm_configs)
+            ]
+            self._uvm_call(server.flush, written)
+        held = self._uvm_call(server.state, self._uvm_installed)
+        devices = self._local_order()
+        for (stack, d), rows in zip(self._uvm_pairs, held):
+            keep = rows >= 0
+            if stack not in stacks or not keep.any():
+                continue
+            window = to_host_fp16(device_order(self.ev_w[stack].table, devices)[d])
+            self._uvm_hosts[stack][d][rows[keep]] = window[keep]
+
+    def _uvm_export(self, sub: _SubTable, ranges: np.ndarray, chunk: int) -> jax.Array:
+        """`export_table`'s chunk of window sub-table ``sub`` (FP16), from its host
+        rows (`_uvm_sync_host_rows` first)."""
+        owner_rows, assemble, _ = self._uvm_block_programs(sub.stack, chunk)
+        r = jnp.asarray(ranges)
+        rows, ok = owner_rows(r)
+        devices = self._local_order()
+        host = self._uvm_hosts[sub.stack]
+
+        def gather(d: int) -> jax.Array:
+            at = np.asarray(device_order(rows, devices)[d])
+            exists = np.asarray(device_order(ok, devices)[d])
+            values = host[d][np.where(exists, at, 0)]
+            values[~exists] = 0
+            return jax.device_put(values.view(np.float16), devices[d])
+
+        with ThreadPoolExecutor(len(devices)) as pool:
+            parts = list(pool.map(gather, range(len(devices))))
+        send = jax.make_array_from_single_device_arrays(
+            (self._world * parts[0].shape[0],) + parts[0].shape[1:],
+            NamedSharding(self._mesh, P(self._axis)),
+            parts,
+        )
+        return assemble(send, r)
+
+    def _uvm_import(
+        self, sub: _SubTable, block: jax.Array, ranges: np.ndarray, chunk: int
+    ) -> None:
+        """`import_table`'s chunk of window sub-table ``sub``: into its host rows."""
+        _, _, receive = self._uvm_block_programs(sub.stack, chunk)
+        recv, rows, ok = receive(block, jnp.asarray(ranges))
+        devices = self._local_order()
+        host = self._uvm_hosts[sub.stack]
+
+        def scatter(d: int) -> None:
+            exists = np.asarray(device_order(ok, devices)[d])
+            at = np.asarray(device_order(rows, devices)[d])[exists]
+            values = np.asarray(device_order(recv, devices)[d])[exists]
+            host[d][at] = np.ascontiguousarray(values.astype(np.float16)).view(
+                np.uint32
+            )
+
+        with ThreadPoolExecutor(len(devices)) as pool:
+            list(pool.map(scatter, range(len(devices))))
+
     def _chunking(self, table: str) -> Tuple[int, int]:
         block = self.block_rows(table)
         chunk = min(
@@ -2436,22 +2550,12 @@ class SparseCoreRowwiseTables:
         )
         return chunk, -(-block // chunk)
 
-    def _check_saveable(self, table: str, part: str) -> None:
-        if part != "momentum" and any(
-            s.stack in self._uvm_stacks for s in self._subs[table]
-        ):
-            raise NotImplementedError(
-                f"[uvm] {table}'s weights are in host memory (RECIR_UVM=window), "
-                "which checkpoints do not save or load yet"
-            )
-
     def export_table(self, table: str, part: str) -> np.ndarray:
         """This host's id-order blocks of ``table``'s ``part`` ("weights", or
         "momentum" as one column): rows ``[first * block, (first + n) * block)``
         of the table padded to a multiple of the device count, for this host's n
         devices starting at mesh position ``first``. FP16 tables' weights come out
         as FP16; padding rows are zero."""
-        self._check_saveable(table, part)
         t = self._tables[table]
         momentum = part == "momentum"
         dim = 1 if momentum else t.embedding_dim
@@ -2460,6 +2564,14 @@ class SparseCoreRowwiseTables:
         sharding = NamedSharding(self._mesh, P(self._axis, None))
         positions = self._host_positions(sharding, chunk)
         dtype = np.dtype(np.float16 if t.fp16 and not momentum else np.float32)
+        # Window stacks' weights come from their host rows (momentum stays in HBM).
+        window = (
+            set()
+            if momentum
+            else {s.stack for s in self._subs[table] if s.stack in self._uvm_stacks}
+        )
+        if window:
+            self._uvm_sync_host_rows(window)
         # Allocated once and reused by every save, as the ring-shift tables'
         # host buffers are (tpu_checkpoint.HostStateBuffers).
         out = self._host_blocks.get((table, part))
@@ -2471,8 +2583,11 @@ class SparseCoreRowwiseTables:
             rows = min(chunk, block - c * chunk)
             parts = []
             for sub in self._subs[table]:
-                export, _ = self._block_programs(sub.stack, dim, chunk, dtype)
                 ranges = _block_ranges(sub, block, chunk, num_chunks, self._world)[c]
+                if sub.stack in window:
+                    parts.append(self._uvm_export(sub, ranges, chunk))
+                    continue
+                export, _ = self._block_programs(sub.stack, dim, chunk, dtype)
                 src = (
                     self.momentum[sub.stack] if momentum else self.ev_w[sub.stack].table
                 )
@@ -2501,7 +2616,6 @@ class SparseCoreRowwiseTables:
     def import_table(self, table: str, part: str, values: np.ndarray) -> None:
         """Inverse of :meth:`export_table`: set ``table``'s ``part`` from this
         host's id-order blocks (any float dtype; FP16 values load exactly)."""
-        self._check_saveable(table, part)
         t = self._tables[table]
         momentum = part == "momentum"
         dim = 1 if momentum else t.embedding_dim
@@ -2513,6 +2627,15 @@ class SparseCoreRowwiseTables:
             raise ValueError(
                 f"[sparsecore] {table} {part}: got {values.shape}, this host's "
                 f"blocks are {(n * block, dim)}"
+            )
+        window = (
+            set()
+            if momentum
+            else {s.stack for s in self._subs[table] if s.stack in self._uvm_stacks}
+        )
+        if window and (self._uvm_plans or self._uvm_installed >= 0):
+            raise RuntimeError(
+                "[uvm] tables with host-memory rows load before their first lookup"
             )
         for c in range(num_chunks):
             rows = min(chunk, block - c * chunk)
@@ -2530,6 +2653,12 @@ class SparseCoreRowwiseTables:
             # chunk overwrites it.
             chunk_array.block_until_ready()
             for sub in self._subs[table]:
+                if sub.stack in window:
+                    ranges = _block_ranges(sub, block, chunk, num_chunks, self._world)[
+                        c
+                    ]
+                    self._uvm_import(sub, chunk_array, ranges, chunk)
+                    continue
                 _, import_ = self._block_programs(sub.stack, dim, chunk, values.dtype)
                 ranges = jnp.asarray(
                     _block_ranges(sub, block, chunk, num_chunks, self._world)[c]
@@ -2543,3 +2672,10 @@ class SparseCoreRowwiseTables:
                     self.ev_w[sub.stack] = ev._replace(
                         table=import_(ev.table, chunk_array, ranges)
                     )
+        if window:
+            # The windows hold no row, and no eviction is owed: every row's value
+            # is in the new host rows.
+            assert self._uvm_server is not None
+            self._uvm_call(self._uvm_server.reset)
+            self._uvm_evicted.clear()
+            self._uvm_prev_out.clear()
