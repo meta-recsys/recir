@@ -9,6 +9,7 @@
 import copy
 import operator
 import unittest
+from typing import Any, Tuple
 
 import torch
 import torch.nn as nn
@@ -48,6 +49,65 @@ def _get_test_graph_module(device: str = "cuda") -> torch.fx.GraphModule:
 
 class TestPartialLowerXLA(unittest.TestCase):
     """Test partial_lower_xla graph segmentation and lowering."""
+
+    def test_small_segment_before_break_lowered_only_under_shard_map(self) -> None:
+        """Under shard_map the parent graph holds global arrays, so even a
+        one-op segment must run per device; GSPMD keeps it eager."""
+
+        def _break(t: torch.Tensor) -> torch.Tensor:
+            return t
+
+        for backend_type, expected in (
+            (BackendType.XLA_SHARD_MAP, 1),
+            (BackendType.XLA_GSPMD, 0),
+        ):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = torch.empty(1)
+            scalar = graph.call_function(torch.ops.aten.view.default, (x, []))
+            scalar.meta["val"] = torch.empty(())
+            out = graph.call_function(_break, (scalar,))
+            out.meta["xla_graph_break"] = True
+            graph.output(out)
+            gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+            lowered = partial_lower_xla(gm, backend_type=backend_type)
+            modules = [m for m in lowered.modules() if isinstance(m, _XLAModule)]
+            self.assertEqual(len(modules), expected, backend_type)
+            for m in modules:
+                self.assertEqual(m.break_input_indices, {0})
+            self.assertEqual(bool(scalar.meta.get("xla_break_input")), bool(expected))
+
+    def test_handoff_between_subgraphs_is_stamped(self) -> None:
+        """An output read only by later subgraphs and graph breaks is a
+        handoff; one an eager op also reads is not."""
+
+        def _break(t: torch.Tensor) -> torch.Tensor:
+            return t
+
+        graph = torch.fx.Graph()
+
+        def _node(target: Any, args: Tuple[Any, ...]) -> torch.fx.Node:
+            n = graph.call_function(target, args)
+            n.meta["val"] = torch.empty(4)
+            return n
+
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty(4)
+        a = _node(torch.ops.aten.relu.default, (x,))
+        d = _node(torch.ops.aten.neg.default, (x,))
+        b = _node(_break, (a,))
+        b.meta["xla_graph_break"] = True
+        e = _node(torch.ops.aten.abs.default, (d,))
+        c = _node(torch.ops.aten.add.Tensor, (b, a))
+        f = _node(torch.ops.aten.add.Tensor, (c, d))
+        graph.output(_node(torch.ops.aten.add.Tensor, (f, e)))
+        partial_lower_xla(
+            torch.fx.GraphModule(torch.nn.Module(), graph),
+            backend_type=BackendType.XLA_SHARD_MAP,
+            node_predicate=lambda n: n is not e,
+        )
+        self.assertTrue(a.meta.get("xla_handoff"))
+        self.assertFalse(d.meta.get("xla_handoff"))
 
     def test_subgraph_naming(self) -> None:
         """Verify XLA subgraphs are named with xla_ prefix."""

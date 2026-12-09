@@ -11,7 +11,7 @@ bind_signature validation, and the transform_inputs path.
 """
 
 import unittest
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 from unittest.mock import patch
 
 import torch
@@ -189,22 +189,11 @@ class PadJaggedLengthsOpTest(unittest.TestCase):
         self.assertEqual(int(padded_keys[0].sum().item()), 20)
         self.assertEqual(int(padded_keys[1].sum().item()), 30)
 
-    def test_trims_when_over_budget_kps1(self) -> None:
-        lengths = torch.tensor([10, 8, 7, 5], dtype=torch.long)  # sum=30
-        result = pad_jagged_lengths(lengths, per_key_budgets=[20], target_batch=4)
-        self.assertEqual(result.shape[0], 4)
-        self.assertEqual(int(result.sum().item()), 20)
-        self.assertEqual(result.tolist(), [10, 8, 2, 0])
-
-    def test_trims_when_over_budget_multi_key(self) -> None:
+    def test_raises_when_over_budget(self) -> None:
         # key0: [10, 5] sum=15, key1: [3, 2] sum=5
         lengths = torch.tensor([10, 5, 3, 2], dtype=torch.long)
-        result = pad_jagged_lengths(lengths, per_key_budgets=[12, 12], target_batch=4)
-        self.assertEqual(result.shape[0], 8)  # 2 keys * 4 samples
-        padded_keys = result.reshape(2, 4)
-        self.assertEqual(int(padded_keys[0].sum().item()), 12)
-        self.assertEqual(padded_keys[0][:2].tolist(), [10, 2])
-        self.assertEqual(int(padded_keys[1].sum().item()), 12)
+        with self.assertRaisesRegex(ValueError, "key 0 on chip 0 holds 15"):
+            pad_jagged_lengths(lengths, per_key_budgets=[12, 12], target_batch=4)
 
     def test_no_padding_needed(self) -> None:
         lengths = _random_lengths(4, 50)
@@ -258,13 +247,11 @@ class PadJaggedValuesOpTest(unittest.TestCase):
         torch.testing.assert_close(result[8:18], values[5:15])
         self.assertTrue(torch.all(result[18:24] == 0))
 
-    def test_trims_when_over_budget(self) -> None:
+    def test_raises_when_over_budget(self) -> None:
         lengths = torch.tensor([10, 15], dtype=torch.long)
         values = torch.randn(25, 4)
-        result = pad_jagged_values(values, lengths, per_key_budgets=[8, 8], dim=0)
-        self.assertEqual(result.shape, (16, 4))
-        torch.testing.assert_close(result[:8], values[:8])
-        torch.testing.assert_close(result[8:16], values[10:18])
+        with self.assertRaisesRegex(ValueError, "key 0 on chip 0 holds 10"):
+            pad_jagged_values(values, lengths, per_key_budgets=[8, 8], dim=0)
 
     def test_noop_when_exact(self) -> None:
         lengths = torch.tensor([10, 10], dtype=torch.long)
@@ -422,8 +409,9 @@ def _reference_values(
     count: Any,
     tile_pad: bool,
     dim: int,
-) -> torch.Tensor:
-    """Per key, per chip: the chip's real values cut or padded to budget // num_local."""
+) -> Optional[torch.Tensor]:
+    """Per key, per chip: the chip's real values padded to budget // num_local;
+    None when a chip's values exceed it."""
     rows = _chip_rows(lengths.shape[0] // len(budgets), num_local, count)
     parts, offset, row = [], 0, 0
     for budget in budgets:
@@ -433,8 +421,10 @@ def _reference_values(
             row += rc
             block = values.narrow(dim, offset, n)
             offset += n
-            if n >= size:
-                parts.append(block.narrow(dim, 0, size))
+            if n > size:
+                return None
+            if n == size:
+                parts.append(block)
             elif tile_pad and n > 0:
                 parts.append(block.index_select(dim, torch.arange(size) % n))
             else:
@@ -450,9 +440,9 @@ def _reference_lengths(
     target_batch: int,
     num_local: int,
     count: Any,
-) -> torch.Tensor:
-    """Per key, per chip: real lengths trimmed to the chip budget, then dummies
-    sharing the deficit evenly."""
+) -> Optional[torch.Tensor]:
+    """Per key, per chip: real lengths, then dummies sharing the deficit evenly;
+    None when a chip's lengths exceed its budget."""
     rows = _chip_rows(lengths.shape[0] // len(budgets), num_local, count)
     tpb = target_batch // num_local
     out, row = [], 0
@@ -462,7 +452,7 @@ def _reference_lengths(
             bl = lengths[row : row + rc]
             row += rc
             if int(bl.sum()) > size:
-                bl = torch.diff(bl.cumsum(0).clamp(max=size), prepend=bl.new_zeros(1))
+                return None
             deficit, dummies = size - int(bl.sum()), tpb - rc
             fill = [0] * dummies
             if deficit > 0 and dummies > 0:
@@ -507,18 +497,27 @@ class PadJaggedRandomizedTest(unittest.TestCase):
                     return_value=num_local,
                 ),
             ):
-                got = pad_jagged_values(
-                    values, lengths, budgets, dim, -1, 1, count, tile_pad
-                )
                 want = _reference_values(
                     values, lengths, budgets, num_local, count, tile_pad, dim
+                )
+                want_lengths = _reference_lengths(
+                    lengths, budgets, target_batch, num_local, count
+                )
+                self.assertEqual(want is None, want_lengths is None)
+                if want is None or want_lengths is None:
+                    with self.assertRaisesRegex(ValueError, "over its budget"):
+                        pad_jagged_values(
+                            values, lengths, budgets, dim, -1, 1, count, tile_pad
+                        )
+                    with self.assertRaisesRegex(ValueError, "over its budget"):
+                        pad_jagged_lengths(lengths, budgets, target_batch, 1, count)
+                    continue
+                got = pad_jagged_values(
+                    values, lengths, budgets, dim, -1, 1, count, tile_pad
                 )
                 self.assertTrue(torch.equal(got, want))
                 got_lengths = pad_jagged_lengths(
                     lengths, budgets, target_batch, 1, count
-                )
-                want_lengths = _reference_lengths(
-                    lengths, budgets, target_batch, num_local, count
                 )
                 self.assertTrue(torch.equal(got_lengths, want_lengths))
 

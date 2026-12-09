@@ -391,18 +391,26 @@ def _output_batch_dim_for(  # noqa: C901 -- centralized operator semantics table
             return None
         return input_batch_dim
 
-    # index / _unsafe_index / gather (shape-preserving on non-indexed dims)
-    # and index_put / _unsafe_index_put (output shape == self shape).
+    # index_put / _unsafe_index_put: the output is ``self`` updated, so it is
+    # batched exactly when ``self`` is. A buffer written at batch positions
+    # (e.g. a frequency estimator's table) stays unbatched.
+    if target in (
+        aten.index_put.default,
+        getattr(getattr(aten, "_unsafe_index_put", None), "default", None),
+    ):
+        self_node = node.args[0]
+        if isinstance(self_node, fx.Node) and self_node.meta.get("is_batch_input"):
+            return cast(int, self_node.meta.get("batch_dim", 0))
+        return None
+
+    # index / _unsafe_index / gather (shape-preserving on non-indexed dims).
     # Conservatively propagate batch_dim, assuming the advanced indexing is
     # NOT along the batch axis (true for the preprocessor's bucketize-based
-    # indexing and the HSTU jagged feature-dim scatter). ``index_put`` is the
-    # op whose replicated fallback produced the 566MB scatter-add all-reduces.
+    # indexing and the HSTU jagged feature-dim scatter).
     if target in (
         aten.index.Tensor,
         aten.gather.default,
         getattr(getattr(aten, "_unsafe_index", None), "Tensor", None),
-        aten.index_put.default,
-        getattr(getattr(aten, "_unsafe_index_put", None), "default", None),
     ):
         return input_batch_dim
 

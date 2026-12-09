@@ -409,18 +409,23 @@ def pad_jagged_lengths(
     real = slot < real_rows.unsqueeze(1)
     blocks = torch.zeros(num_keys, num_local, tpb, dtype=torch.int64, device=device)
     blocks[:, real] = lengths.reshape(num_keys, B_real).to(torch.int64)
-    # A block over its budget keeps its leading lengths up to the budget.
     budget = torch.tensor(
         [b // num_local for b in per_host_budgets], dtype=torch.int64, device=device
     ).view(num_keys, 1, 1)
-    capped = blocks.cumsum(2).clamp(max=budget)
-    trimmed = torch.diff(capped, dim=2, prepend=torch.zeros_like(capped[:, :, :1]))
+    totals = blocks.sum(2, keepdim=True)
+    over = (totals > budget).nonzero()
+    if over.numel():
+        k, c, _ = over[0].tolist()
+        raise ValueError(
+            f"pad_jagged_lengths: key {k} on chip {c} holds {int(totals[k, c, 0])} "
+            f"values, over its budget {int(budget[k, 0, 0])}"
+        )
     # The dummy rows share what is left of the block's budget, the first ones
     # one more.
-    left = budget - blocks.sum(2, keepdim=True).clamp(max=budget)
+    left = budget - totals
     dummies = (tpb - real_rows).clamp(min=1).view(1, num_local, 1)
     fill = left // dummies + ((slot - real_rows.unsqueeze(1)) < left % dummies)
-    return torch.where(real, trimmed, fill).reshape(-1).to(lengths.dtype)
+    return torch.where(real, blocks, fill).reshape(-1).to(lengths.dtype)
 
 
 @pad_jagged_lengths.register_fake  # pyre-ignore[56]
@@ -506,12 +511,17 @@ def pad_jagged_values(
         budget_pb = per_host_budgets[k] // num_local
         for c in range(num_local):
             current = block_sizes[k * num_local + c]
+            if current > budget_pb:
+                raise ValueError(
+                    f"pad_jagged_values: key {k} on chip {c} holds {current} "
+                    f"values, over its budget {budget_pb}"
+                )
             block_vals = values.narrow(dim, offset, current)
             block_out = out.narrow(dim, written, budget_pb)
             offset += current
             written += budget_pb
-            filled = min(current, budget_pb)
-            block_out.narrow(dim, 0, filled).copy_(block_vals.narrow(dim, 0, filled))
+            filled = current
+            block_out.narrow(dim, 0, filled).copy_(block_vals)
             if tile_pad and 0 < current < budget_pb:
                 # Fill this block's deficit by tiling its own real ids instead of
                 # zero-filling. For embedding id-lists (pad positions masked out
@@ -610,8 +620,8 @@ def unpad_jagged_grad(
 ) -> torch.Tensor:
     """Restore per-key gradients to original sizes.
 
-    Per key: narrow if budget >= original, zero-pad if budget < original.
-    Uses per-host budgets at runtime to match the forward.
+    Per key and block, the real prefix of its budget. Uses per-host budgets at
+    runtime to match the forward.
     """
     per_host_budgets = [b // num_processes for b in per_key_budgets]
     _, block_sizes, num_local = _PAD_JAGGED_SIZES[pad_id]
@@ -625,13 +635,7 @@ def unpad_jagged_grad(
         budget_pb = per_host_budgets[k] // num_local
         for blk in range(num_local):
             orig = block_sizes[k * num_local + blk]
-            if budget_pb >= orig:
-                parts.append(grad.narrow(dim, offset, orig).clone())
-            else:
-                block_grad = grad.narrow(dim, offset, budget_pb).clone()
-                pw = [0] * (2 * grad.ndim)
-                pw[2 * (grad.ndim - 1 - dim) + 1] = orig - budget_pb
-                parts.append(F.pad(block_grad, pw))
+            parts.append(grad.narrow(dim, offset, orig).clone())
             offset += budget_pb
     return torch.cat(parts, dim=dim)
 

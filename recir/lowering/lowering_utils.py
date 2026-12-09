@@ -140,10 +140,12 @@ def is_container_node(node: torch.fx.Node) -> bool:
     return False
 
 
-def default_subgraph_predicate(nodes: List[torch.fx.Node]) -> bool:
+def default_subgraph_predicate(
+    nodes: List[torch.fx.Node], min_aten_ops: int = MIN_ATEN_OPS_TO_LOWER
+) -> bool:
     """Filter out subgraphs with too few aten ops to be worth lowering."""
     num_aten_ops = len([n for n in nodes if str(n.target).startswith("aten.")])
-    return num_aten_ops >= MIN_ATEN_OPS_TO_LOWER
+    return num_aten_ops >= min_aten_ops
 
 
 def lower_subgraph_nodes(
@@ -238,10 +240,33 @@ def lower_subgraph_nodes(
         for idx, output in enumerate(outputs)
         if any(u.op == "output" for u in output.users)
     }
+    # A handoff reaches later lowered subgraphs, and otherwise only graph
+    # breaks. Its meta dict is shared with the consumers' placeholders.
+    for idx, output in enumerate(outputs):
+        users = [u for u in output.users if u not in visible]
+        if (
+            idx not in final_output_indices
+            and any(u in all_lowered_nodes for u in users)
+            and all(
+                u in all_lowered_nodes or u.meta.get("xla_graph_break") for u in users
+            )
+        ):
+            output.meta["xla_handoff"] = True
     subgraph_module = create_subgraph_module(inputs, body, outputs)
     readable_tag = dumper(str(subgraph_module.graph))
     module = module_factory(subgraph_module)
     module.final_output_indices = final_output_indices  # pyre-ignore[16]
+    break_input_indices = {
+        idx
+        for idx in eager_output_indices
+        if any(u.meta.get("xla_graph_break") for u in outputs[idx].users)
+    }
+    # A break reads its input stacked on dim 0, and so must a later subgraph.
+    for idx in break_input_indices:
+        outputs[idx].meta["xla_break_input"] = True
+    module.break_input_indices = (
+        break_input_indices  # pyrefly: ignore[bad-argument-type]
+    )
     if torch_output_indices:
         module.torch_output_indices = torch_output_indices  # pyre-ignore[16]
     device_output_indices = eager_output_indices - torch_output_indices
@@ -334,6 +359,7 @@ def segment_and_lower(
     subgraph_predicate: Callable[[List[torch.fx.Node]], bool] = lambda x: True,
     dumper: Callable[[str], str] = lambda x: "subgraph",
     on_subgraph_extracted: Optional[Callable[[ExtractedSubgraph], None]] = None,
+    min_aten_ops: int = MIN_ATEN_OPS_TO_LOWER,
 ) -> torch.fx.GraphModule:
     """Segment a graph into compatible subgraphs and lower each one.
 
@@ -341,7 +367,7 @@ def segment_and_lower(
     and ``partial_lower_xla()`` (XLA).
 
     1. Walk the graph and segment contiguous runs of compatible ops.
-    2. Filter subgraphs by size (``MIN_ATEN_OPS_TO_LOWER``) and user predicate.
+    2. Filter subgraphs by size (``min_aten_ops``) and user predicate.
     3. Extract each subgraph into a standalone ``fx.GraphModule``.
     4. Wrap each in a module produced by ``module_factory``.
     5. Splice the wrapped module back into the parent graph.
@@ -358,6 +384,8 @@ def segment_and_lower(
         on_subgraph_extracted: Called with each subgraph right after it is
             spliced back into ``gm``. Lowering does not guard the call, so it
             must not raise or edit the graph.
+        min_aten_ops: Smaller subgraphs stay unlowered and run eagerly in the
+            parent graph.
     """
     nodes_per_subgraph: List[List[torch.fx.Node]] = [[]]
     ptr = next(iter(gm.graph.nodes))
@@ -390,7 +418,7 @@ def segment_and_lower(
     nodes_per_subgraph = [
         nodes
         for nodes in nodes_per_subgraph
-        if subgraph_predicate(nodes) and default_subgraph_predicate(nodes)
+        if subgraph_predicate(nodes) and default_subgraph_predicate(nodes, min_aten_ops)
     ]
 
     all_lowered_nodes: Set[torch.fx.Node] = set()

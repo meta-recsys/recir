@@ -284,6 +284,23 @@ def recir_train_step(
     return all_losses.detach(), detached_named
 
 
+def _check_lr_buffers(
+    model: nn.Module, optimizers: Sequence[torch.optim.Optimizer]
+) -> None:
+    """Every tensor ``lr`` is one of ``model``'s buffers: the trace lifts a buffer
+    as state the warmup advances, but bakes any other tensor (e.g. a copy
+    ``load_state_dict`` put in its place) as a constant."""
+    buffers = {id(b) for b in model.buffers()}
+    for i, opt in enumerate(optimizers):
+        for g, group in enumerate(opt.param_groups):
+            lr = group.get("lr")
+            if isinstance(lr, torch.Tensor) and id(lr) not in buffers:
+                raise ValueError(
+                    f"optimizer {i} group {g}: lr is a tensor but not a buffer of "
+                    "the model; the trace would bake its current value"
+                )
+
+
 def _declared_tensor_attr_holders(model: nn.Module) -> Tuple[Any, ...]:
     warmup = getattr(model, WARMUP_ATTR, None)
     return () if warmup is None else (warmup,)
@@ -345,6 +362,7 @@ def compile_step(
     model_to_train = (
         model.module if isinstance(model, DistributedModelParallel) else model
     )
+    _check_lr_buffers(model_to_train, optimizers)
     tensor_attr_holders = _declared_tensor_attr_holders(model_to_train)
     for dispatcher in dispatchers:
         dispatcher.install_eager(model_to_train)
