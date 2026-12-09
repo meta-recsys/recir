@@ -8,10 +8,20 @@
 """Public rank-local TBE API."""
 
 from recir.embedding.tbe.implementation import (
+    DEFAULT_CACHE_ALGORITHM,
+    DEFAULT_CACHE_LOAD_FACTOR,
+    keep_table_parameter_in_sync,
     LocalTBEGroup,
     LocalTBETable,
     nobag_tbe_offsets,
 )
 
 
-__all__ = ["LocalTBEGroup", "LocalTBETable", "nobag_tbe_offsets"]
+__all__ = [
+    "DEFAULT_CACHE_ALGORITHM",
+    "DEFAULT_CACHE_LOAD_FACTOR",
+    "keep_table_parameter_in_sync",
+    "LocalTBEGroup",
+    "LocalTBETable",
+    "nobag_tbe_offsets",
+]

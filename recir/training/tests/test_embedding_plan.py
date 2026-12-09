@@ -12,7 +12,9 @@ from enum import Enum
 from typing import Any, cast, Optional
 
 import torch
+from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
 from recir.distributed.sharding_plan import (
+    EmbeddingCacheParams,
     EmbeddingShardingType,
     row_block,
     row_wise_local_rows,
@@ -40,6 +42,7 @@ from torchrec.distributed.sharding_plan import (
     table_wise,
 )
 from torchrec.distributed.types import (
+    CacheParams,
     EmbeddingModuleShardingPlan,
     ModuleSharder,
     ParameterSharding,
@@ -56,6 +59,7 @@ from torchrec.modules.embedding_modules import (
 class _LocationType(Enum):
     HBM = "HBM"
     UVM = "UVM"
+    UVM_CACHING = "UVM_CACHING"
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,30 @@ class _Table:
     embedding_dim: int
     sharding: Optional[ShardingType]
     location: _LocationType
+
+
+@dataclass(frozen=True)
+class _CachingTable(_Table):
+    """A table with optional per-table cache settings."""
+
+    cache_load_factor: Optional[float] = None
+    cache_algorithm: Optional[CacheAlgorithm] = None
+
+
+def _caching_table(
+    sharding: ShardingType,
+    cache_load_factor: Optional[float] = None,
+    cache_algorithm: Optional[CacheAlgorithm] = None,
+    num_embeddings: int = 8,
+) -> _CachingTable:
+    return _CachingTable(
+        num_embeddings=num_embeddings,
+        embedding_dim=4,
+        sharding=sharding,
+        location=_LocationType.UVM_CACHING,
+        cache_load_factor=cache_load_factor,
+        cache_algorithm=cache_algorithm,
+    )
 
 
 def _table(
@@ -839,6 +867,26 @@ class ShardingPlanImportTest(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "COLUMN_WISE"):
             self._build(self._with_sharding("spread", column_wise), tables=tables)
 
+    def test_derives_location_from_compute_kernel_and_rejects_mismatch(self) -> None:
+        sharding_plan = self._constructed_plan(
+            spread=row_wise(
+                compute_kernel=EmbeddingComputeKernel.FUSED_UVM_CACHING.value
+            )
+        )
+        # Without embedding_tables, location_map derives from compute_kernel.
+        plan = build_embedding_plan(
+            _ImportModel(),
+            set(_IMPORTED_TABLES),
+            world_size=8,
+            sharding_plan=sharding_plan,
+        )
+        self.assertEqual(plan.location_map[_fqn("ebc", "spread")], "UVM_CACHING")
+
+        # Conflicting EmbeddingTable.location raises.
+        tables = _table_configs(_IMPORTED_TABLES)
+        with self.assertRaisesRegex(ValueError, "declares HBM location"):
+            self._build(sharding_plan, tables=tables)
+
     def test_imports_planner_placement_of_an_xsm_like_mix(self) -> None:
         # XSM's mix: mostly table-row-wise pooled tables, a few row-wise,
         # table-wise and data-parallel ones, and row-wise sequence tables in an
@@ -905,3 +953,155 @@ class ShardingPlanImportTest(unittest.TestCase):
                         ),
                         name,
                     )
+
+
+class CacheSettingsTest(unittest.TestCase):
+    _DEFAULTS: EmbeddingCacheParams = EmbeddingCacheParams(
+        load_factor=0.1, algorithm="LRU"
+    )
+
+    def test_caching_tables_take_their_own_settings_then_the_defaults(
+        self,
+    ) -> None:
+        tables = {
+            "own": _caching_table(
+                ShardingType.ROW_WISE,
+                cache_load_factor=0.5,
+                cache_algorithm=CacheAlgorithm.LFU,
+            ),
+            "partly_own": _caching_table(ShardingType.ROW_WISE, cache_load_factor=0.3),
+            "default": _caching_table(ShardingType.ROW_WISE),
+            "uncached": _table(8, ShardingType.ROW_WISE, _LocationType.UVM),
+        }
+
+        plan = build_embedding_plan(
+            _Model(dict.fromkeys(tables, 8)),
+            set(tables),
+            world_size=2,
+            embedding_tables=cast(Any, tables),
+            default_cache_params=self._DEFAULTS,
+        )
+
+        self.assertEqual(
+            plan.cache_params_map,
+            {
+                "ec.own.weight": EmbeddingCacheParams(0.5, "LFU"),
+                "ec.partly_own.weight": EmbeddingCacheParams(0.3, "LRU"),
+                "ec.default.weight": self._DEFAULTS,
+            },
+        )
+
+    def test_caching_tables_without_settings_keep_fbgemm_defaults(self) -> None:
+        tables = {"default": _caching_table(ShardingType.ROW_WISE)}
+
+        plan = build_embedding_plan(
+            _Model({"default": 8}),
+            set(tables),
+            world_size=2,
+            embedding_tables=cast(Any, tables),
+        )
+
+        self.assertEqual(plan.location_map, {"ec.default.weight": "UVM_CACHING"})
+        self.assertEqual(plan.cache_params_map, {})
+
+    def test_imported_tables_take_the_plan_settings_then_the_defaults(self) -> None:
+        # As TorchRec's sharded TBE, which takes unplanned settings from its
+        # sharder's fused parameters, not from the table configs.
+        model = _ImportModel()
+        sharding_plan = ShardingPlan(
+            {
+                "ebc": construct_module_sharding_plan(
+                    model.ebc,
+                    {
+                        "node_0": table_row_wise(host_index=0),
+                        "node_1": table_row_wise(host_index=1),
+                        "owned": table_wise(
+                            rank=5,
+                            compute_kernel=EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
+                        ),
+                        "spread": row_wise(
+                            compute_kernel=EmbeddingComputeKernel.FUSED_UVM_CACHING.value
+                        ),
+                        "replicated": data_parallel(),
+                    },
+                    local_size=4,
+                    world_size=8,
+                    device_type="cuda",
+                )
+            }
+        )
+        _planned(sharding_plan, "spread").cache_params = CacheParams(
+            load_factor=0.3, algorithm=CacheAlgorithm.LFU
+        )
+        tables = {
+            "spread": _caching_table(
+                ShardingType.ROW_WISE,
+                cache_load_factor=0.9,
+                num_embeddings=_IMPORTED_TABLES["spread"][0],
+            ),
+            "owned": _caching_table(
+                ShardingType.TABLE_WISE,
+                cache_load_factor=0.9,
+                num_embeddings=_IMPORTED_TABLES["owned"][0],
+            ),
+        }
+
+        plan = build_embedding_plan(
+            model,
+            set(tables),
+            world_size=8,
+            embedding_tables=cast(Any, tables),
+            sharding_plan=sharding_plan,
+            default_cache_params=self._DEFAULTS,
+        )
+
+        self.assertEqual(
+            plan.cache_params_map,
+            {
+                _fqn("ebc", "spread"): EmbeddingCacheParams(0.3, "LFU"),
+                _fqn("ebc", "owned"): self._DEFAULTS,
+            },
+        )
+
+    def test_imports_cache_params_without_embedding_tables(self) -> None:
+        model = _ImportModel()
+        sharding_plan = ShardingPlan(
+            {
+                "ebc": construct_module_sharding_plan(
+                    model.ebc,
+                    {
+                        "node_0": table_row_wise(host_index=0),
+                        "node_1": table_row_wise(host_index=1),
+                        "owned": table_wise(rank=5),
+                        "spread": row_wise(
+                            compute_kernel=EmbeddingComputeKernel.FUSED_UVM_CACHING.value
+                        ),
+                        "replicated": data_parallel(),
+                    },
+                    local_size=4,
+                    world_size=8,
+                    device_type="cuda",
+                )
+            }
+        )
+        _planned(sharding_plan, "spread").cache_params = CacheParams(
+            load_factor=0.4, algorithm=CacheAlgorithm.LFU
+        )
+
+        plan = build_embedding_plan(
+            model,
+            {"spread"},
+            world_size=8,
+            sharding_plan=sharding_plan,
+        )
+
+        self.assertEqual(plan.location_map[_fqn("ebc", "spread")], "UVM_CACHING")
+        self.assertEqual(
+            plan.cache_params_map,
+            {_fqn("ebc", "spread"): EmbeddingCacheParams(0.4, "LFU")},
+        )
+
+    def test_rejects_invalid_cache_load_factor(self) -> None:
+        for bad in (0.0, -0.1, 1.5, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "load_factor"):
+                EmbeddingCacheParams(load_factor=bad)

@@ -38,12 +38,20 @@ import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
 from recir.distributed.sharding_plan import (
+    EmbeddingCacheParams,
     EmbeddingShardingPlan,
     EmbeddingShardingType,
     row_block,
     row_wise_block_rows,
 )
-from recir.embedding.tbe.local import LocalTBEGroup, LocalTBETable, nobag_tbe_offsets
+from recir.embedding.tbe.local import (
+    DEFAULT_CACHE_ALGORITHM,
+    DEFAULT_CACHE_LOAD_FACTOR,
+    keep_table_parameter_in_sync,
+    LocalTBEGroup,
+    LocalTBETable,
+    nobag_tbe_offsets,
+)
 from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
 from recir.ops.fake.managed_collision import (
     localize_mpzch_table,
@@ -1213,6 +1221,29 @@ class TBESparseEmbeddingTransform(RegionTransform):
             return "HBM"
         return self.embedding_plan.location_map.get(fqn, "HBM")
 
+    def _cache_params(self, fqn: str) -> EmbeddingCacheParams:
+        """``fqn``'s effective cache settings, normalizing unset fields to
+        FBGEMM's defaults so equivalent tables share a group."""
+        if self._embedding_location(fqn) != "UVM_CACHING":
+            return EmbeddingCacheParams()
+        params = (
+            EmbeddingCacheParams()
+            if self.embedding_plan is None
+            else self.embedding_plan.cache_params_map.get(fqn, EmbeddingCacheParams())
+        )
+        return EmbeddingCacheParams(
+            load_factor=(
+                DEFAULT_CACHE_LOAD_FACTOR
+                if params.load_factor is None
+                else params.load_factor
+            ),
+            algorithm=(
+                DEFAULT_CACHE_ALGORITHM
+                if params.algorithm is None
+                else params.algorithm
+            ),
+        )
+
     def _rank(self) -> int:
         coordinate = self.mesh.get_coordinate()
         if coordinate is None:
@@ -1281,13 +1312,6 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 raise NotImplementedError(
                     f"MPZCH table {fqn!r} must be a TBE table row-wise over every "
                     "rank: its rows and its remap state shard together by bucket."
-                )
-            # A reset would write `init_fn` values past the cache, to the backing
-            # storage.
-            if self._table_states[fqn].location == "UVM_CACHING":
-                raise NotImplementedError(
-                    f"MPZCH table {fqn!r} cannot be UVM_CACHING yet: cache settings "
-                    "that match DMP's come in a later diff."
                 )
             start, rows = row_block(
                 self.num_embeddings_map[fqn], self._row_ranks(fqn), self._rank()
@@ -1451,6 +1475,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 parameter.dtype,
                 int(parameter.shape[1]),
                 state.location,
+                # FBGEMM caches a group's tables together.
+                self._cache_params(site.fqn),
                 state.settings.learning_rate,
                 state.settings.eps,
                 state.settings.stochastic_rounding,
@@ -1467,8 +1493,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 # lookup, out of DMP's table order.
                 raise NotImplementedError(
                     f"MPZCH tables {tables} of one MC-EBC must share one TBE group: "
-                    "they need equal dimensions, dtypes, storage locations and "
-                    "optimizer settings."
+                    "they need equal dimensions, dtypes, storage locations, cache "
+                    "settings and optimizer settings."
                 )
         module = self.mod
         if module is None:
@@ -1557,6 +1583,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
         table_fqns = tuple(dict.fromkeys(site.fqn for site in sites))
         table_index = {fqn: index for index, fqn in enumerate(table_fqns)}
         first_state = self._table_states[table_fqns[0]]
+        # Grouping gives every table of a group the same cache settings.
+        cache_params = self._cache_params(table_fqns[0])
         source_weights = tuple(self._tbe_source_weight(fqn) for fqn in table_fqns)
         tables = tuple(
             self._local_tbe_table(fqn, int(source_weight.shape[0]))
@@ -1574,6 +1602,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 stochastic_rounding=first_state.settings.stochastic_rounding,
                 segments_per_feature=1 if is_pooled else self._segments_per_feature,
                 pooling_mode=pooling_mode,
+                cache_load_factor=cache_params.load_factor,
+                cache_algorithm=cache_params.algorithm,
             )
             local_tbe.load_table_weights(source_weights)
         return table_fqns, local_tbe
@@ -1771,13 +1801,17 @@ class TBESparseEmbeddingTransform(RegionTransform):
     def _install_checkpoint_parameter(
         self,
         fqn: str,
-        tbe_weight: torch.Tensor,
+        local_tbe: LocalTBEGroup,
+        table_index: int,
     ) -> nn.Parameter | None:
         if not self._owns_table(fqn):
             return None
         parent, attribute = self._parameter_parent(fqn)
-        checkpoint_parameter = nn.Parameter(tbe_weight, requires_grad=False)
+        checkpoint_parameter = nn.Parameter(
+            local_tbe.split_embedding_weights()[table_index], requires_grad=False
+        )
         setattr(parent, attribute, checkpoint_parameter)
+        keep_table_parameter_in_sync(parent, attribute, local_tbe)
         return checkpoint_parameter
 
     @staticmethod
@@ -1810,7 +1844,6 @@ class TBESparseEmbeddingTransform(RegionTransform):
         table_fqns: Sequence[str],
         local_tbe: LocalTBEGroup,
     ) -> None:
-        tbe_weights = local_tbe.split_embedding_weights()
         tbe_states = local_tbe.split_optimizer_states()
         for table_index, fqn in enumerate(table_fqns):
             state = self._table_states[fqn]
@@ -1820,8 +1853,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 tbe_states[table_index],
             )
             checkpoint_parameter = self._install_checkpoint_parameter(
-                fqn,
-                tbe_weights[table_index],
+                fqn, local_tbe, table_index
             )
             self._replace_optimizer_parameter(
                 state,

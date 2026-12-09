@@ -18,7 +18,11 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
-from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
+from recir.distributed.sharding_plan import (
+    EmbeddingCacheParams,
+    EmbeddingShardingPlan,
+    EmbeddingShardingType,
+)
 from recir.embedding.tbe.local import LocalTBEGroup
 from recir.lowering.partial_lower import _InductorModule, partial_lower
 from recir.ops.fake.kjt import patch_ebc_for_tracing
@@ -1625,14 +1629,18 @@ def _refused_mpzch_setups() -> list[tuple[str, type[Exception], Callable[[], obj
         ebc.embedding_bag_configs()[0].init_fn = None
         return _transform_mc_ebc_model(_MCEBCModel([mc_ebc], calls=(0,)))
 
-    def uvm_caching() -> object:
-        fqn = "mc_ebcs.0._embedding_module.embedding_bags.t0.weight"
+    def different_cache_settings() -> object:
+        fqns = [
+            f"mc_ebcs.0._embedding_module.embedding_bags.t{table}.weight"
+            for table in range(2)
+        ]
         plan = EmbeddingShardingPlan(
-            sharding_map={fqn: EmbeddingShardingType.ROW_WISE},
-            location_map={fqn: "UVM_CACHING"},
+            sharding_map=dict.fromkeys(fqns, EmbeddingShardingType.ROW_WISE),
+            location_map=dict.fromkeys(fqns, "UVM_CACHING"),
+            cache_params_map={fqns[0]: EmbeddingCacheParams(load_factor=0.5)},
         )
         return _transform_mc_ebc_model(
-            _MCEBCModel([_mpzch_ebc("t", (4,))], calls=(0,)), embedding_plan=plan
+            _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,)), embedding_plan=plan
         )
 
     def with_input_hash_size() -> object:
@@ -1656,13 +1664,14 @@ def _refused_mpzch_setups() -> list[tuple[str, type[Exception], Callable[[], obj
                 _MCEBCModel([_mpzch_ebc("t", (4, 8))], calls=(0,))
             ),
         ),
+        # FBGEMM caches a group's tables together.
+        ("must share one TBE group", NotImplementedError, different_cache_settings),
         (
             "must be a TBE table row-wise over every rank",
             NotImplementedError,
             table_wise,
         ),
         ("needs an init_fn", ValueError, without_init_fn),
-        ("cannot be UVM_CACHING yet", NotImplementedError, uvm_caching),
         # Eight ranks hold two rows each, but four buckets do not split over them.
         (
             "that 8 ranks divide",
@@ -1709,6 +1718,25 @@ class MPZCHTransformTest(unittest.TestCase):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(exception, error):
                     transform()
+
+    def test_explicit_default_cache_params_share_group_with_omitted(self) -> None:
+        # Table 0 declares FBGEMM's default 0.2 load factor explicitly while
+        # table 1 omits cache settings; they must group together rather than
+        # failing MPZCH grouping.
+        fqns = [
+            f"mc_ebcs.0._embedding_module.embedding_bags.t{table}.weight"
+            for table in range(2)
+        ]
+        plan = EmbeddingShardingPlan(
+            sharding_map=dict.fromkeys(fqns, EmbeddingShardingType.ROW_WISE),
+            location_map=dict.fromkeys(fqns, "UVM_CACHING"),
+            cache_params_map={fqns[0]: EmbeddingCacheParams(load_factor=0.2)},
+        )
+        with self.assertRaisesRegex(ValueError, "CPU TBE only supports host storage"):
+            _transform_mc_ebc_model(
+                _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,)),
+                embedding_plan=plan,
+            )
 
     def test_prepare_starts_mpzch_modules_built_on_meta_empty(self) -> None:
         mc_ebc = _mpzch_ebc("t", (4,), mpzch_device="meta")

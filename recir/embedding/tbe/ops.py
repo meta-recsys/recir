@@ -455,6 +455,7 @@ def tbe_backward_update(
     if context_handle != handle:
         raise RuntimeError("TBE backward context belongs to a different group.")
     torch.autograd.backward(forward_output, grad_output)
+    _get_tbe_group(handle).mark_cache_dirty()
     state_token.add_(1)
     return grad_output.new_empty((0,))
 
