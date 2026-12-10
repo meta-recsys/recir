@@ -637,6 +637,9 @@ def _compile_from_gm(  # noqa: C901 — orchestration: stages 4-8 of the pipelin
     # itself, rewritten in place).  ``_CompiledResult.gm`` is callable, so
     # we use the dispatched module here.
     final_gm = dispatched
+    if isinstance(final_gm, fx.GraphModule):
+        # Graphs compiled together with a training callable share its state.
+        final_gm.meta["is_forward_only"] = not ctx.opts and not _shard_optimizers
 
     sm = backend.device_state_manager()
     sm.state_fqns = rebuilt_state_fqns
