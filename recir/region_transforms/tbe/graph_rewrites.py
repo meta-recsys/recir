@@ -21,11 +21,20 @@ from recir.region_transforms.sparse_embedding import (
     _embedding_bag_mode,
     _is_mpzch_remap,
 )
-from recir.utils.graph import node_argument
+from recir.utils.graph import node_argument, pure_dtype_cast_target
 from torch._guards import detect_fake_mode
+from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.utils import _pytree as pytree
 
 
+# Pooled TBE groups default to FP32, matching PyTorch embedding_bag accumulation
+# and TorchRec DMP, so partial sums and their gradients travel and reduce in FP32.
+_POOLED_DTYPE: torch.dtype = torch.float32
+_TBE_OUTPUT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+)
 _PoolingMode = Literal["none", "sum", "mean"]
 
 
@@ -97,6 +106,90 @@ def _tensor_value(node: fx.Node) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
         raise RuntimeError(f"Expected node {node.name} to carry tensor metadata.")
     return value
+
+
+def _set_value(node: fx.Node, value: torch.Tensor) -> None:
+    node.meta["val"] = value
+    if "tensor_meta" in node.meta:
+        node.meta["tensor_meta"] = _extract_tensor_metadata(value)
+
+
+def _is_pure_non_aliasing(node: fx.Node) -> bool:
+    """True when ``node`` neither mutates inputs nor returns an aliasing view."""
+    if node.op == "output":
+        return True
+    if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    schema = node.target._schema
+    return not schema.is_mutable and all(
+        ret.alias_info is None for ret in schema.returns
+    )
+
+
+def _fused_unpooled_output_dtype(site: _LookupSite) -> torch.dtype | None:
+    """Return a bandwidth-safe cast dtype to fuse into an unpooled TBE lookup.
+
+    Fuse when every consumer casts to the same TBE-supported non-widening dtype
+    (e.g. FP32->BF16 or FP16->BF16), and either there is a single cast or every
+    cast consumer is pure/non-aliasing (so sharing one output cannot alias
+    in-place writes across separate casts).
+    """
+    if site.pooling != "none" or not site.output.users:
+        return None
+    src_dtype = _tensor_value(site.output).dtype
+    targets = {pure_dtype_cast_target(user) for user in site.output.users}
+    if len(targets) != 1:
+        return None
+    (target_dtype,) = targets
+    if (
+        target_dtype is None
+        or target_dtype == src_dtype
+        or target_dtype not in _TBE_OUTPUT_DTYPES
+        or target_dtype.itemsize > src_dtype.itemsize
+    ):
+        return None
+    if len(site.output.users) > 1 and not all(
+        _is_pure_non_aliasing(cu) for user in site.output.users for cu in user.users
+    ):
+        return None
+    return target_dtype
+
+
+def _rewire_site_output(
+    gm: fx.GraphModule,
+    original: fx.Node,
+    output: fx.Node,
+    output_dtype: torch.dtype,
+) -> None:
+    """Replace ``original`` with ``output`` (which carries ``output_dtype``).
+
+    Folds downstream pure casts to ``output_dtype`` directly onto ``output``
+    when safe, and inserts a lazy cast back to the traced dtype for any
+    remaining consumer.
+    """
+    orig_dtype = _tensor_value(original).dtype
+    if orig_dtype == output_dtype:
+        original.replace_all_uses_with(output)
+        gm.graph.erase_node(original)
+        return
+    if all(_is_pure_non_aliasing(user) for user in original.users):
+        single_user = len(original.users) == 1
+        for user in list(original.users):
+            if pure_dtype_cast_target(user) == output_dtype and (
+                single_user or all(_is_pure_non_aliasing(cu) for cu in user.users)
+            ):
+                user.replace_all_uses_with(output)
+                gm.graph.erase_node(user)
+    if original.users:
+        with gm.graph.inserting_after(output):
+            converted = gm.graph.call_function(
+                torch.ops.aten._to_copy.default,
+                args=(output,),
+                kwargs={"dtype": orig_dtype},
+            )
+            converted.meta = dict(original.meta)
+        original.replace_all_uses_with(converted)
+    gm.graph.erase_node(original)
 
 
 def _pooled_lookup_site(
