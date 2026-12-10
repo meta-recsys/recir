@@ -305,9 +305,11 @@ class TBEGroupRouter:
                 packed_indices,
                 cast(fx.Node, node_argument(packed_indices, "raw_indices")),
             )
-        source_lengths, _ = _inline_before(
-            gm, entry_node, _lengths_from_offsets, (packed_offsets,)
-        )
+        source_lengths = node_argument(forward, "lengths")
+        if not isinstance(source_lengths, fx.Node):
+            source_lengths, _ = _inline_before(
+                gm, entry_node, _lengths_from_offsets, (packed_offsets,)
+            )
         if not isinstance(source_lengths, fx.Node):
             raise RuntimeError("Expected pooled lengths to be an FX node.")
         # The unpooled dedup path reconstructs one output row per original ID.
@@ -418,6 +420,8 @@ class TBEGroupRouter:
         )
         set_node_argument(remap, "raw_indices", received_indices)
         set_node_argument(remap, "feature_id_counts", list(counts))
+        if node_argument(remap, "feature_lengths") is not None:
+            set_node_argument(remap, "feature_lengths", None)
         _refresh_value(remap)
         return count_nodes | {remap}
 
@@ -468,6 +472,8 @@ class TBEGroupRouter:
     ) -> set[fx.Node]:
         set_node_argument(forward, "indices", new_indices)
         set_node_argument(forward, "offsets", new_offsets)
+        if node_argument(forward, "lengths") is not None:
+            set_node_argument(forward, "lengths", None)
         if new_weights is not None:
             set_node_argument(forward, "per_sample_weights", new_weights)
         _refresh_value(forward)

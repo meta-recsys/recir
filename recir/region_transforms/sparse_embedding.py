@@ -17,7 +17,7 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, cast, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, cast, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.distributed._functional_collectives as funcol
@@ -515,12 +515,78 @@ def _calls_op(node: fx.Node, name: str) -> bool:
 
 
 def _is_mpzch_remap(node: fx.Node) -> bool:
-    return _calls_op(node, "recir::mpzch_remap")
+    return _calls_op(node, "recir::mpzch_remap") or _calls_op(
+        node, "recir::mpzch_kjt_remap"
+    )
 
 
 def _is_mpzch_lookup(node: fx.Node) -> bool:
-    """Whether ``node`` calls ``recir::mpzch_lookup``, eval's read-only remap."""
-    return _calls_op(node, "recir::mpzch_lookup")
+    """Whether ``node`` calls a read-only eval MPZCH lookup op."""
+    return _calls_op(node, "recir::mpzch_lookup") or _calls_op(
+        node, "recir::mpzch_kjt_lookup"
+    )
+
+
+def _lower_kjt_slice_group(
+    gm: fx.GraphModule,
+    key: Tuple[fx.Node, fx.Node, Optional[fx.Node], int],
+    nodes: List[fx.Node],
+) -> None:
+    """Emit one ``kjt_split_per_feature_with_offsets`` and per-feature
+    ``aten._embedding_bag`` nodes directly into ``gm`` for native lowering."""
+    from torch._guards import detect_fake_mode
+
+    values, lengths, sw, num_keys = key
+    split_op = torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default
+    fake_mode = detect_fake_mode(
+        [n.meta.get("val") for n in (values, lengths, sw) if n is not None]
+    )
+    with gm.graph.inserting_before(nodes[0]):
+        split = gm.graph.call_function(split_op, (values, lengths, sw, num_keys))
+        split_val = (
+            split_op(
+                values.meta["val"],
+                lengths.meta["val"],
+                sw.meta["val"] if sw is not None else None,
+                num_keys,
+            )
+            if fake_mode is not None
+            else None
+        )
+        if split_val is not None:
+            split.meta["val"] = split_val
+
+        def _get(idx: int) -> fx.Node:
+            gi = gm.graph.call_function(operator.getitem, (split, idx))
+            if split_val is not None:
+                gi.meta["val"] = split_val[idx]
+            return gi
+
+        for node in nodes:
+            w = cast(fx.Node, node.args[0])
+            key_idx, mode = int(cast(int, node.args[3])), int(cast(int, node.args[5]))
+            vals_k, offs_k = _get(key_idx), _get(num_keys + key_idx)
+            sw_k = _get(2 * num_keys + key_idx) if sw is not None else None
+            eb = gm.graph.call_function(
+                torch.ops.aten._embedding_bag.default,
+                (w, vals_k, offs_k, False, mode, False, sw_k, True, -1),
+            )
+            out = gm.graph.call_function(operator.getitem, (eb, 0))
+            if fake_mode is not None:
+                eb.meta["val"] = torch.ops.aten._embedding_bag.default(
+                    w.meta["val"],
+                    vals_k.meta["val"],
+                    offs_k.meta["val"],
+                    False,
+                    mode,
+                    False,
+                    sw_k.meta["val"] if sw_k is not None else None,
+                    True,
+                    -1,
+                )
+                out.meta["val"] = eb.meta["val"][0]
+            node.replace_all_uses_with(out)
+            gm.graph.erase_node(node)
 
 
 def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
@@ -679,6 +745,61 @@ class SparseEmbeddingTransform(RegionTransform):
                     "Native sparse lowering does not support an empty row-wise "
                     f"shard: {fqn!r} has {rows} rows on {self.world_size} ranks."
                 )
+
+    def transform_graph(
+        self,
+        gm: fx.GraphModule,
+        called_modules: Any,
+    ) -> None:
+        """Lower owned ``recir_torchrec::kjt_slice_embedding_bag`` nodes back
+        to ``kjt_split_per_feature_with_offsets`` + ``aten._embedding_bag`` so
+        ``finalize_compiled_graph`` rewrites them through the native path."""
+        if not self.embedding_param_fqns:
+            return
+        prefix = next(iter(called_modules), "") if called_modules else ""
+        owned_weights: Set[fx.Node] = {
+            node
+            for node in gm.graph.nodes
+            if node.op == "placeholder"
+            and isinstance((fqn := node.meta.get("fqn")), str)
+            and (
+                fqn in self.embedding_param_fqns
+                or (f"{prefix}.{fqn}" if prefix else fqn) in self.embedding_param_fqns
+            )
+        }
+        if not owned_weights:
+            return
+
+        groups: Dict[
+            Tuple[fx.Node, fx.Node, Optional[fx.Node], int], List[fx.Node]
+        ] = {}
+        for node in gm.graph.nodes:
+            if not _calls_op(node, "recir_torchrec::kjt_slice_embedding_bag"):
+                continue
+            weight, values, lengths = node.args[0], node.args[1], node.args[2]
+            num_keys = node.args[4]
+            per_sample_weights = node.args[6] if len(node.args) > 6 else None
+            if (
+                isinstance(weight, fx.Node)
+                and weight in owned_weights
+                and isinstance(values, fx.Node)
+                and isinstance(lengths, fx.Node)
+                and isinstance(num_keys, int)
+                and (
+                    per_sample_weights is None
+                    or isinstance(per_sample_weights, fx.Node)
+                )
+            ):
+                groups.setdefault(
+                    (values, lengths, per_sample_weights, num_keys), []
+                ).append(node)
+        if not groups:
+            return
+
+        for key, nodes in groups.items():
+            _lower_kjt_slice_group(gm, key, nodes)
+        gm.graph.lint()
+        gm.recompile()
 
     def finalize_compiled_graph(
         self,

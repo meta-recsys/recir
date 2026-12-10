@@ -452,7 +452,44 @@ class LocalTBEGroup(torch.nn.Module):
         feature_indices: Sequence[torch.Tensor],
         feature_offsets: Sequence[torch.Tensor] | None,
         weights: Sequence[torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        packed_lengths: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if packed_lengths is not None:
+            if feature_offsets is not None:
+                raise ValueError(
+                    "Pooled local TBE accepts either feature_offsets or packed_lengths, "
+                    "not both."
+                )
+            if len(feature_indices) != 1 or feature_indices[0].dim() != 1:
+                raise ValueError(
+                    "Packed KJT local TBE expects a single 1-D values tensor."
+                )
+            if packed_lengths.dim() != 1:
+                raise ValueError("Packed KJT lengths must be one-dimensional.")
+            num_features = len(self.feature_table_map)
+            torch._check(
+                packed_lengths.shape[0] % num_features == 0,
+                lambda: (
+                    f"Packed KJT lengths must be divisible by feature count {num_features}."
+                ),
+            )
+            flat_indices = feature_indices[0]
+            flat_weights: torch.Tensor | None = None
+            if weights is not None:
+                if len(weights) != 1 or weights[0].dim() != 1:
+                    raise ValueError(
+                        "Packed KJT local TBE expects a single 1-D weights tensor."
+                    )
+                flat_weights = weights[0]
+                if flat_weights.shape != flat_indices.shape:
+                    raise ValueError(
+                        "Packed KJT local TBE weights must match values shape."
+                    )
+            packed_offsets = torch.cat(
+                (packed_lengths.new_zeros((1,)), packed_lengths)
+            ).cumsum(dim=0)
+            return flat_indices, packed_offsets, packed_lengths, flat_weights
+
         if feature_offsets is None:
             raise ValueError("Pooled local TBE requires per-feature offsets.")
         if len(feature_offsets) != len(feature_indices):
@@ -469,14 +506,14 @@ class LocalTBEGroup(torch.nn.Module):
             )
         _validate_pooled_offset_spans(feature_indices, feature_offsets)
         flat_weights = _pack_weights(feature_indices, weights)
-        packed_lengths = torch.cat(
+        per_feature_lengths = torch.cat(
             tuple(offsets[1:] - offsets[:-1] for offsets in feature_offsets)
         )
         flat_indices = torch.cat(tuple(feature_indices))
         packed_offsets = torch.cat(
-            (packed_lengths.new_zeros((1,)), packed_lengths)
+            (per_feature_lengths.new_zeros((1,)), per_feature_lengths)
         ).cumsum(dim=0)
-        return flat_indices, packed_offsets, flat_weights
+        return flat_indices, packed_offsets, per_feature_lengths, flat_weights
 
     def forward(
         self,
@@ -486,20 +523,23 @@ class LocalTBEGroup(torch.nn.Module):
         metadata: Sequence[torch.Tensor] | None = None,
         weights: Sequence[torch.Tensor] | None = None,
         return_flat: bool = False,
+        packed_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...] | torch.Tensor:
-        """Pack per-feature routed IDs into one grouped local lookup.
+        """Pack per-feature or flat-KJT routed IDs into one grouped local lookup.
 
-        Pooled callers provide canonical ``include_last_offset=True`` offsets
-        spanning each corresponding ID tensor. RecIR's EBC tracing and routing
-        paths construct that representation before calling this module.
-        Weighted SUM callers also provide each feature's per-ID ``weights``,
-        which scale the lookups and get no gradient.
+        Pooled callers provide either canonical ``include_last_offset=True``
+        per-feature ``feature_offsets`` or a single flat KJT
+        ``(values,)`` tensor paired with feature-major ``packed_lengths``.
+        Weighted SUM callers also provide per-ID ``weights``, which scale the
+        lookups and get no gradient.
 
         A group of MPZCH tables takes raw IDs and each table's MPZCH
         ``identities`` and TTL ``metadata``, which its remap updates. Without
         ``metadata``, it looks the IDs up read-only.
         """
-        if len(feature_indices) != len(self.feature_table_map):
+        if packed_lengths is None and len(feature_indices) != len(
+            self.feature_table_map
+        ):
             raise ValueError(
                 f"Expected {len(self.feature_table_map)} feature tensors, "
                 f"got {len(feature_indices)}."
@@ -515,10 +555,17 @@ class LocalTBEGroup(torch.nn.Module):
             )
 
         if self.pooling_mode in ("sum", "mean"):
-            flat_indices, packed_offsets, flat_weights = self._pack_pooled_inputs(
-                feature_indices, feature_offsets, weights
+            flat_indices, packed_offsets, lengths, flat_weights = (
+                self._pack_pooled_inputs(
+                    feature_indices, feature_offsets, weights, packed_lengths
+                )
             )
-            id_counts = [indices.shape[0] for indices in feature_indices]
+            id_counts = (
+                []
+                if packed_lengths is not None
+                else [indices.shape[0] for indices in feature_indices]
+            )
+            mpzch_lengths = lengths if packed_lengths is not None else None
             if identities is not None and metadata is not None:
                 flat_indices = mpzch_prepare_lookup(
                     self._recir_handle,
@@ -528,18 +575,27 @@ class LocalTBEGroup(torch.nn.Module):
                     list(metadata),
                     self._recir_state_token,
                     self._tbe_state(),
+                    mpzch_lengths,
                 )
             elif identities is not None:
                 flat_indices = mpzch_lookup_group(
-                    self._recir_handle, flat_indices, id_counts, list(identities)
+                    self._recir_handle,
+                    flat_indices,
+                    id_counts,
+                    list(identities),
+                    mpzch_lengths,
                 )
-            flat_output = self.forward_flat(flat_indices, packed_offsets, flat_weights)
+            flat_output = self.forward_flat(
+                flat_indices, packed_offsets, flat_weights, lengths=lengths
+            )
             if return_flat:
                 return flat_output
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
 
-        if return_flat:
-            raise ValueError("return_flat is supported for pooled TBE groups only.")
+        if return_flat or packed_lengths is not None:
+            raise ValueError(
+                "return_flat and packed_lengths are supported for pooled TBE groups only."
+            )
         if feature_offsets is not None or weights is not None:
             raise ValueError(
                 "Unpooled local TBE does not accept feature offsets or weights."
@@ -558,6 +614,7 @@ class LocalTBEGroup(torch.nn.Module):
         indices: torch.Tensor,
         offsets: torch.Tensor,
         per_sample_weights: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run a grouped local lookup with TBE-native flat inputs."""
         if per_sample_weights is not None:
@@ -578,6 +635,7 @@ class LocalTBEGroup(torch.nn.Module):
             offsets,
             self.pooling_mode != "none",
             per_sample_weights,
+            lengths,
         )
 
     @torch.no_grad()

@@ -24,6 +24,7 @@ import operator
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import accumulate
 from typing import Any, cast
 
@@ -53,7 +54,6 @@ from recir.region_transforms.base import RegionTransform
 from recir.region_transforms.sparse_embedding import _is_mpzch_lookup
 from recir.region_transforms.tbe.collectives import _table_row_wise_group_names
 from recir.region_transforms.tbe.graph_rewrites import (
-    _bag_source,
     _coalesce_flat_output_cats,
     _CompiledGroup,
     _erase_remaps,
@@ -63,6 +63,7 @@ from recir.region_transforms.tbe.graph_rewrites import (
     _lookup_site_from_node,
     _LookupSite,
     _mpzch_remap,
+    _pack_kjt_group_inputs,
     _POOLED_DTYPE,
     _PoolingMode,
     _raise_on_split_tables,
@@ -70,6 +71,7 @@ from recir.region_transforms.tbe.graph_rewrites import (
     _rewire_site_output,
     _rewrite_relevant_kjt_permutations,
     _set_value,
+    _site_bag_source,
     _site_remaps,
     _sites_already_deduped,
     _tensor_value,
@@ -121,6 +123,17 @@ def _mean_from_pooled_sum(
 ) -> torch.Tensor:
     lengths = offsets[1:] - offsets[:-1]
     divisor = lengths.clamp_min(1).to(pooled.dtype).unsqueeze(1)
+    return pooled / divisor
+
+
+def _mean_from_kjt_pooled_sum(
+    pooled: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+) -> torch.Tensor:
+    bag_lengths = lengths.reshape(num_keys, -1)[key_index]
+    divisor = bag_lengths.clamp_min(1).to(pooled.dtype).unsqueeze(1)
     return pooled / divisor
 
 
@@ -508,7 +521,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             state = self._table_states[site.fqn]
             parameter = state.parameter
             sharding_type = self._sharding_type(site.fqn)
-            bag_source = None if site.offsets is None else _bag_source(site.offsets)
+            bag_source = _site_bag_source(site)
             is_mpzch = _mpzch_remap(site.indices) is not None
             key = (
                 is_mpzch,
@@ -696,7 +709,9 @@ class TBESparseEmbeddingTransform(RegionTransform):
             raise RuntimeError(
                 f"Forward-only graph remaps MPZCH tables {list(group.table_names)} in training mode; trace in eval mode."
             )
-        bag_sources = {_bag_source(s.offsets) for s in sites if s.offsets is not None}
+        bag_sources = {
+            source for s in sites if (source := _site_bag_source(s)) is not None
+        }
         weighted = {s.weights is not None for s in sites}
         if (
             any(self._tbe_pooling(s) != group.pooling_mode for s in sites)
@@ -793,52 +808,85 @@ class TBESparseEmbeddingTransform(RegionTransform):
         insertion_target = min(
             sites, key=lambda site: node_positions[site.output]
         ).output
+        use_flat_kjt = is_pooled and sites[0].kjt is not None
+        if use_flat_kjt and any(site.kjt is None for site in sites):
+            raise RuntimeError(
+                "TBE pooled group mixed flat-KJT and per-feature lookup sites."
+            )
         if any(
             node_positions[node] >= node_positions[insertion_target]
             for site in sites
-            for node in (site.indices, site.offsets, site.weights)
+            for node in (
+                (
+                    site.kjt.values,
+                    site.kjt.lengths,
+                    site.kjt.weights,
+                )
+                if use_flat_kjt and site.kjt is not None
+                else (site.indices, site.offsets, site.weights)
+            )
             if node is not None
         ):
             raise RuntimeError("TBE feature inputs must be available before the group.")
-        if is_pooled and any(site.offsets is None for site in sites):
+        if (
+            is_pooled
+            and not use_flat_kjt
+            and any(site.offsets is None for site in sites)
+        ):
             raise RuntimeError("Pooled TBE lookup site is missing offsets.")
-        indices = tuple(site.indices for site in sites)
         kwargs: dict[str, Any] = {}
         # Grouping keeps MPZCH and other lookups apart.
-        if (remaps := _site_remaps(sites)) is not None:
-            # The group takes each table's raw IDs and MPZCH state; a read-only
-            # lookup reads no TTL metadata.
-            indices = tuple(
-                cast(fx.Node, node_argument(remap, "values")) for remap in remaps
-            )
-            kwargs["identities"] = tuple(
-                node_argument(remap, "identities") for remap in remaps
-            )
+        remaps = _site_remaps(sites)
+        remap_state_nodes: list[fx.Node] = []
+        if remaps is not None:
+            identities = tuple(node_argument(remap, "identities") for remap in remaps)
+            kwargs["identities"] = identities
+            remap_state_nodes.extend(n for n in identities if isinstance(n, fx.Node))
             if not _is_mpzch_lookup(remaps[0]):
-                kwargs["metadata"] = tuple(
-                    node_argument(remap, "metadata") for remap in remaps
-                )
-        # Grouping keeps weighted and unweighted lookups apart.
-        if sites[0].weights is not None:
-            kwargs["weights"] = tuple(site.weights for site in sites)
+                metadata = tuple(node_argument(remap, "metadata") for remap in remaps)
+                kwargs["metadata"] = metadata
+                remap_state_nodes.extend(n for n in metadata if isinstance(n, fx.Node))
+        if any(
+            node_positions[node] >= node_positions[insertion_target]
+            for node in remap_state_nodes
+        ):
+            raise RuntimeError("MPZCH state inputs must be available before the group.")
+        if use_flat_kjt:
+            flat_values, packed_lengths, flat_weights = _pack_kjt_group_inputs(
+                gm, sites, insertion_target
+            )
+            if flat_weights is not None:
+                kwargs["weights"] = (flat_weights,)
+            call_args: tuple[Any, ...] = ((flat_values,),)
+            call_kwargs: dict[str, Any] = {
+                **kwargs,
+                "packed_lengths": packed_lengths,
+                "return_flat": True,
+            }
+        else:
+            indices = (
+                tuple(cast(fx.Node, node_argument(remap, "values")) for remap in remaps)
+                if remaps is not None
+                else tuple(site.indices for site in sites)
+            )
+            if sites[0].weights is not None:
+                kwargs["weights"] = tuple(site.weights for site in sites)
+            call_args = (
+                (indices, tuple(cast(fx.Node, site.offsets) for site in sites))
+                if is_pooled
+                else (indices,)
+            )
+            call_kwargs = {**kwargs, "return_flat": True} if is_pooled else kwargs
+
         with gm.graph.inserting_before(insertion_target):
+            grouped_output = gm.graph.call_module(
+                graph_name, args=call_args, kwargs=call_kwargs
+            )
             if is_pooled:
-                grouped_output = gm.graph.call_module(
-                    graph_name,
-                    args=(
-                        indices,
-                        tuple(cast(fx.Node, site.offsets) for site in sites),
-                    ),
-                    kwargs={**kwargs, "return_flat": True},
-                )
                 first_val = _tensor_value(sites[0].output)
                 grouped_output.meta["val"] = first_val.new_empty(
                     (first_val.shape[0], len(sites) * int(first_val.shape[1])),
                     dtype=output_dtype,
-                )
-            else:
-                grouped_output = gm.graph.call_module(
-                    graph_name, args=(indices,), kwargs=kwargs
                 )
         return insertion_target, grouped_output
 
@@ -911,10 +959,22 @@ class TBESparseEmbeddingTransform(RegionTransform):
             _set_value(output, site_value.to(output_dtype))
         # A MEAN lookup that the group summed divides by its bag lengths.
         if self._tbe_pooling(site) != site.pooling:
-            offsets = cast(fx.Node, site.offsets)
-            output, _ = _inline_before(
-                gm, insertion_target, _mean_from_pooled_sum, (output, offsets)
-            )
+            if site.kjt is not None:
+                output, _ = _inline_before(
+                    gm,
+                    insertion_target,
+                    partial(
+                        _mean_from_kjt_pooled_sum,
+                        key_index=site.kjt.key_index,
+                        num_keys=site.kjt.num_keys,
+                    ),
+                    (output, site.kjt.lengths),
+                )
+            else:
+                offsets = cast(fx.Node, site.offsets)
+                output, _ = _inline_before(
+                    gm, insertion_target, _mean_from_pooled_sum, (output, offsets)
+                )
             output.meta = dict(site.output.meta)
             if site_value.dtype != output_dtype:
                 _set_value(output, site_value.to(output_dtype))

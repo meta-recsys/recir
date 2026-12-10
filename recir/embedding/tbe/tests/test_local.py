@@ -16,6 +16,7 @@ from recir.embedding.tbe.local import (
     LocalTBEGroup,
     LocalTBETable,
 )
+from recir.embedding.tbe.ops import select_kjt_keys
 
 _INIT = partial(torch.nn.init.uniform_, a=-1.0, b=1.0)
 
@@ -518,3 +519,132 @@ class CacheStateDictHookOrderTest(unittest.TestCase):
                         resized[key] = torch.zeros((999, 1), dtype=resized[key].dtype)
                 model.load_state_dict(resized)
                 self.assertEqual(events[-1], "reset")
+
+
+class FlatKJTLocalTBEGroupTest(unittest.TestCase):
+    def test_select_kjt_keys_subset_reordered_and_repeated(self) -> None:
+        # 3 features, stride=2
+        lengths = torch.tensor([2, 0, 1, 1, 0, 2], dtype=torch.int64)
+        values = torch.tensor([10, 11, 20, 21, 30, 31], dtype=torch.int64)
+        weights = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=torch.float32)
+
+        # Subset + reordered: [2, 0]
+        sel_l, sel_v, sel_w = select_kjt_keys([2, 0], lengths, values, 3, weights)
+        torch.testing.assert_close(sel_l, torch.tensor([0, 2, 2, 0], dtype=torch.int64))
+        torch.testing.assert_close(
+            sel_v, torch.tensor([30, 31, 10, 11], dtype=torch.int64)
+        )
+        assert sel_w is not None
+        torch.testing.assert_close(
+            sel_w, torch.tensor([5.0, 6.0, 1.0, 2.0], dtype=torch.float32)
+        )
+
+        # Repeated key (shared feature across two tables): [1, 1]
+        rep_l, rep_v, rep_w = select_kjt_keys([1, 1], lengths, values, 3, None)
+        self.assertIsNone(rep_w)
+        torch.testing.assert_close(rep_l, torch.tensor([1, 1, 1, 1], dtype=torch.int64))
+        torch.testing.assert_close(
+            rep_v, torch.tensor([20, 21, 20, 21], dtype=torch.int64)
+        )
+
+        # Zero stride returns empty tensors cleanly
+        empty_l, empty_v, empty_w = select_kjt_keys(
+            [0], torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=torch.int64), 2
+        )
+        self.assertEqual(empty_l.numel(), 0)
+        self.assertEqual(empty_v.numel(), 0)
+        self.assertIsNone(empty_w)
+
+    def test_packed_lengths_matches_per_feature_plain_and_mpzch(self) -> None:
+        torch.manual_seed(7)
+        per_feat_group = LocalTBEGroupTest()._make_group(pooling_mode="sum")
+        packed_group = LocalTBEGroupTest()._make_group(pooling_mode="sum")
+        init_weights = (torch.randn(8, 4), torch.randn(6, 4))
+        per_feat_group.load_table_weights(init_weights)
+        packed_group.load_table_weights(init_weights)
+
+        f0_ids = torch.tensor([1, 2, 3], dtype=torch.int64)
+        f1_ids = torch.tensor([4, 5], dtype=torch.int64)
+        f0_off = torch.tensor([0, 2, 3], dtype=torch.int64)
+        f1_off = torch.tensor([0, 0, 2], dtype=torch.int64)
+        f0_w = torch.tensor([0.5, 1.5, 2.0], dtype=torch.float32)
+        f1_w = torch.tensor([0.25, 0.75], dtype=torch.float32)
+
+        ref = per_feat_group(
+            (f0_ids, f1_ids),
+            (f0_off, f1_off),
+            weights=(f0_w, f1_w),
+            return_flat=True,
+        )
+        flat_ids = torch.cat((f0_ids, f1_ids))
+        packed_lengths = torch.tensor([2, 1, 0, 2], dtype=torch.int64)
+        flat_w = torch.cat((f0_w, f1_w))
+        got = packed_group(
+            (flat_ids,),
+            weights=(flat_w,),
+            packed_lengths=packed_lengths,
+            return_flat=True,
+        )
+        assert isinstance(ref, torch.Tensor) and isinstance(got, torch.Tensor)
+        torch.testing.assert_close(got, ref)
+
+        grad = torch.randn_like(ref)
+        ref.backward(grad)
+        got.backward(grad)
+        for r_w, g_w in zip(
+            per_feat_group.split_embedding_weights(),
+            packed_group.split_embedding_weights(),
+        ):
+            torch.testing.assert_close(g_w, r_w)
+
+        # MPZCH group with packed_lengths (training remap + eval read-only lookup)
+        def _det_remap(
+            ids: torch.Tensor,
+            identities: torch.Tensor,
+            metadata: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            del identities, metadata
+            return ids % 8, None
+
+        mpzch_tables = (
+            LocalTBETable("t0", 8, 4, init_fn=_INIT, remap=_det_remap, buckets=2),
+            LocalTBETable("t1", 8, 4, init_fn=_INIT, remap=_det_remap, buckets=2),
+        )
+        mpzch_ref = _mpzch_group(mpzch_tables, feature_table_map=(0, 1))
+        mpzch_packed = _mpzch_group(mpzch_tables, feature_table_map=(0, 1))
+        mpzch_weights = (torch.randn(8, 4), torch.randn(8, 4))
+        mpzch_ref.load_table_weights(mpzch_weights)
+        mpzch_packed.load_table_weights(mpzch_weights)
+        id0 = torch.full((8, 1), -1, dtype=torch.int64)
+        id1 = torch.full((8, 1), -1, dtype=torch.int64)
+        meta0 = torch.zeros((8, 1), dtype=torch.int64)
+        meta1 = torch.zeros((8, 1), dtype=torch.int64)
+        out_ref = mpzch_ref(
+            (f0_ids, f1_ids),
+            (f0_off, f1_off),
+            identities=(id0.clone(), id1.clone()),
+            metadata=(meta0.clone(), meta1.clone()),
+            return_flat=True,
+        )
+        id0_p, id1_p = id0.clone(), id1.clone()
+        meta0_p, meta1_p = meta0.clone(), meta1.clone()
+        out_packed = mpzch_packed(
+            (flat_ids,),
+            identities=(id0_p, id1_p),
+            metadata=(meta0_p, meta1_p),
+            packed_lengths=packed_lengths,
+            return_flat=True,
+        )
+        assert isinstance(out_ref, torch.Tensor) and isinstance(
+            out_packed, torch.Tensor
+        )
+        torch.testing.assert_close(out_packed, out_ref)
+        # Read-only lookup (metadata=None) also accepts packed_lengths
+        out_eval = mpzch_packed(
+            (flat_ids,),
+            identities=(id0_p, id1_p),
+            packed_lengths=packed_lengths,
+            return_flat=True,
+        )
+        assert isinstance(out_eval, torch.Tensor)
+        torch.testing.assert_close(out_eval, out_packed)

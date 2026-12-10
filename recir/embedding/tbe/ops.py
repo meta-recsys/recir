@@ -206,6 +206,12 @@ def permute_2d_sparse_data(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Permute feature-major KJT data with a runtime-derived stride."""
     stride = _permute_2d_sparse_data_stride(lengths, feature_count)
+    if stride == 0:
+        return (
+            lengths.new_empty(0),
+            values.new_empty(0),
+            None if weights is None else weights.new_empty(0),
+        )
     return torch.ops.fbgemm.permute_2D_sparse_data_input1D(
         permutation,
         lengths,
@@ -213,6 +219,24 @@ def permute_2d_sparse_data(
         stride,
         weights,
         None,
+    )
+
+
+def _fake_permute_2d_result(
+    lengths: torch.Tensor,
+    values: torch.Tensor,
+    feature_count: int,
+    output_key_count: int,
+    weights: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    stride = _permute_2d_sparse_data_stride(lengths, feature_count)
+    output_lengths = lengths.new_empty((output_key_count * stride,))
+    output_size = torch.library.get_ctx().new_dynamic_size()
+    torch._check_is_size(output_size)
+    return (
+        output_lengths,
+        values.new_empty((output_size,)),
+        weights.new_empty((output_size,)) if weights is not None else None,
     )
 
 
@@ -224,19 +248,73 @@ def _fake_permute_2d_sparse_data(
     feature_count: int,
     weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    stride = _permute_2d_sparse_data_stride(lengths, feature_count)
-    output_lengths = lengths.new_empty((permutation.shape[0] * stride,))
-    output_size = torch.library.get_ctx().new_dynamic_size()
-    torch._check_is_size(output_size)
-    return (
-        output_lengths,
-        values.new_empty((output_size,)),
-        weights.new_empty((output_size,)) if weights is not None else None,
+    return _fake_permute_2d_result(
+        lengths, values, feature_count, permutation.shape[0], weights
     )
 
 
 def get_permute_2d_sparse_data_op() -> torch._ops.OpOverload:
     return torch.ops.recir.permute_2d_sparse_data.default
+
+
+@lru_cache(maxsize=None)
+def _cached_key_perm_tensor(
+    key_indices: tuple[int, ...], device: torch.device
+) -> torch.Tensor:
+    return torch.tensor(key_indices, dtype=torch.int32, device=device)
+
+
+def _key_perm_tensor(
+    key_indices: tuple[int, ...], device: torch.device
+) -> torch.Tensor:
+    if device.type == "cuda" and (
+        torch.cuda.is_current_stream_capturing()
+        or torch.cuda.current_stream(device) != torch.cuda.default_stream(device)
+    ):
+        return torch.tensor(key_indices, dtype=torch.int32, device=device)
+    return _cached_key_perm_tensor(key_indices, device)
+
+
+@torch.library.custom_op(
+    "recir::select_kjt_keys",
+    mutates_args=(),
+    schema=(
+        "(int[] key_indices, Tensor lengths, Tensor values, "
+        "SymInt feature_count, Tensor? weights=None) -> "
+        "(Tensor, Tensor, Tensor?)"
+    ),
+)
+def select_kjt_keys(
+    key_indices: list[int],
+    lengths: torch.Tensor,
+    values: torch.Tensor,
+    feature_count: int,
+    weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Select static ``key_indices`` (subset, reordered, or repeated for shared
+    features) from a feature-major KJT with FBGEMM."""
+    if not key_indices:
+        raise ValueError("select_kjt_keys requires at least one key index.")
+    if any(k < 0 or k >= feature_count for k in key_indices):
+        raise ValueError(
+            f"select_kjt_keys key_indices {key_indices} out of range for "
+            f"feature_count={feature_count}."
+        )
+    perm = _key_perm_tensor(tuple(key_indices), lengths.device)
+    return permute_2d_sparse_data(perm, lengths, values, feature_count, weights)
+
+
+@select_kjt_keys.register_fake
+def _fake_select_kjt_keys(
+    key_indices: list[int],
+    lengths: torch.Tensor,
+    values: torch.Tensor,
+    feature_count: int,
+    weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    return _fake_permute_2d_result(
+        lengths, values, feature_count, len(key_indices), weights
+    )
 
 
 def _build_static_source_to_feature_perm(
@@ -479,12 +557,14 @@ def tbe_forward(
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
     keep_context: bool = True,
+    lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Look up ``indices`` in the group's TBE. With ``keep_context``, keep the
     lookup's autograd graph until ``tbe_backward_update`` takes the returned
     context; a graph without TBE backward passes False, and the lookup records
-    no autograd."""
-    del state_token, autograd_placeholder
+    no autograd. Optional ``lengths`` carries the pre-routing pooled bag lengths
+    explicitly so distributed routing does not unwrap ``offsets``."""
+    del state_token, autograd_placeholder, lengths
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
         raise RuntimeError("TBE pooling metadata does not match the registered group.")
@@ -545,9 +625,10 @@ def _fake_tbe_forward(
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
     keep_context: bool = True,
+    lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del state_token, autograd_placeholder, tbe_state, learning_rate, per_sample_weights
-    del keep_context
+    del keep_context, lengths
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
         raise RuntimeError("TBE pooling metadata does not match the registered group.")
@@ -595,6 +676,26 @@ def _fake_tbe_backward_update(
     return grad_output.new_empty((0,))
 
 
+def _resolve_mpzch_counts(
+    feature_id_counts: list[int],
+    feature_lengths: torch.Tensor | None,
+    num_features: int,
+) -> list[int]:
+    if feature_lengths is None:
+        return feature_id_counts
+    if feature_lengths.dim() != 1 or feature_lengths.shape[0] % num_features != 0:
+        raise ValueError(
+            "MPZCH feature_lengths must be 1-D with size divisible by feature count."
+        )
+    counts = feature_lengths.reshape(num_features, -1).sum(dim=1)
+    # Citrine C6: single-rank flat-KJT MPZCH path; multi-rank routing replaces
+    # `feature_lengths` with host-side `feature_id_counts` from routing metadata.
+    return [
+        int(c)
+        for c in (counts.to("cpu").tolist() if counts.is_cuda else counts.tolist())
+    ]
+
+
 @torch.library.custom_op(
     "recir::mpzch_prepare_lookup",
     mutates_args=("identities", "metadata", "state_token"),
@@ -607,6 +708,7 @@ def mpzch_prepare_lookup(
     metadata: list[torch.Tensor],
     state_token: torch.Tensor,
     tbe_state: list[torch.Tensor],
+    feature_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Remap the raw IDs of a group of MPZCH tables, one feature per table, to
     local rows, updating each table's ``identities`` and TTL ``metadata``, and
@@ -616,11 +718,10 @@ def mpzch_prepare_lookup(
     takes the token too.
     """
     group = _get_tbe_group(handle)
+    counts = _resolve_mpzch_counts(feature_id_counts, feature_lengths, len(identities))
     state = dict(zip(group._recir_tbe_state_names, tbe_state, strict=True))
     with stateless._reparametrize_module(group.tbe, state):
-        rows = group._remap_mpzch_impl(
-            raw_indices, feature_id_counts, identities, metadata
-        )
+        rows = group._remap_mpzch_impl(raw_indices, counts, identities, metadata)
     state_token.add_(1)
     return rows
 
@@ -631,13 +732,13 @@ def mpzch_lookup_group(
     raw_indices: torch.Tensor,
     feature_id_counts: list[int],
     identities: list[torch.Tensor],
+    feature_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Remap the raw IDs of a group of MPZCH tables, one feature per table, to
     local rows, read-only: as TorchRec's eval mode does, it inserts no IDs and
     resets no rows."""
-    return _get_tbe_group(handle)._remap_mpzch_impl(
-        raw_indices, feature_id_counts, identities
-    )
+    counts = _resolve_mpzch_counts(feature_id_counts, feature_lengths, len(identities))
+    return _get_tbe_group(handle)._remap_mpzch_impl(raw_indices, counts, identities)
 
 
 @mpzch_lookup_group.register_fake
@@ -646,8 +747,9 @@ def _fake_mpzch_lookup_group(
     raw_indices: torch.Tensor,
     feature_id_counts: list[int],
     identities: list[torch.Tensor],
+    feature_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del handle, feature_id_counts, identities
+    del handle, feature_id_counts, identities, feature_lengths
     return raw_indices.new_empty(raw_indices.shape, dtype=torch.int64)
 
 
@@ -660,8 +762,10 @@ def _fake_mpzch_prepare_lookup(
     metadata: list[torch.Tensor],
     state_token: torch.Tensor,
     tbe_state: list[torch.Tensor],
+    feature_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     del handle, state_token, tbe_state, feature_id_counts, identities, metadata
+    del feature_lengths
     return raw_indices.new_empty(raw_indices.shape, dtype=torch.int64)
 
 
@@ -680,6 +784,7 @@ class TBEFunction(torch.autograd.Function):
         offsets: torch.Tensor,
         pooled: bool,
         per_sample_weights: torch.Tensor | None,
+        lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if ctx.needs_input_grad[8]:
             raise NotImplementedError(
@@ -696,6 +801,8 @@ class TBEFunction(torch.autograd.Function):
             offsets,
             pooled,
             per_sample_weights,
+            True,
+            lengths,
         )
         ctx.handle = handle
         ctx.tbe_state = tbe_state
@@ -714,4 +821,4 @@ class TBEFunction(torch.autograd.Function):
             context,
             grad_outputs[0].contiguous(),
         )
-        return None, None, None, None, None, None, None, None, None
+        return None, None, None, None, None, None, None, None, None, None

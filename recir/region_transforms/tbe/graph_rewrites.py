@@ -11,13 +11,15 @@ from __future__ import annotations
 import operator
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast, Literal
 
 import torch
 import torch.fx as fx
 from functorch import make_fx
-from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
+from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op, select_kjt_keys
 from recir.region_transforms.sparse_embedding import (
+    _calls_op,
     _embedding_bag_mode,
     _EMBEDDING_BAG_OPS,
     _is_mpzch_lookup,
@@ -80,6 +82,17 @@ class _FeatureSite:
 
 
 @dataclass(frozen=True)
+class _KJTFeatureRef:
+    """Flat-KJT coordinates of one pooled lookup feature."""
+
+    values: fx.Node
+    lengths: fx.Node
+    weights: fx.Node | None
+    num_keys: int
+    key_index: int
+
+
+@dataclass(frozen=True)
 class _LookupSite:
     output: fx.Node
     indices: fx.Node
@@ -88,6 +101,9 @@ class _LookupSite:
     pooling: _PoolingMode = "none"
     # A weighted pooled lookup's per-ID weights.
     weights: fx.Node | None = None
+    # Direct flat-KJT coordinates when the lookup came from a flat KJT op
+    # (`kjt_slice_embedding_bag` or `mpzch_kjt_remap` / `mpzch_kjt_lookup`).
+    kjt: _KJTFeatureRef | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +216,58 @@ def _rewire_site_output(
     gm.graph.erase_node(original)
 
 
+def _mpzch_kjt_ref(node: fx.Node) -> _KJTFeatureRef | None:
+    """Extract flat-KJT coordinates from a ``recir::mpzch_kjt_{remap,lookup}``
+    node, else None."""
+    if not (
+        _calls_op(node, "recir::mpzch_kjt_remap")
+        or _calls_op(node, "recir::mpzch_kjt_lookup")
+    ):
+        return None
+    values = node_argument(node, "values")
+    lengths = node_argument(node, "lengths")
+    key_index = node_argument(node, "key_index")
+    num_keys = node_argument(node, "num_keys")
+    if not (
+        isinstance(values, fx.Node)
+        and isinstance(lengths, fx.Node)
+        and isinstance(key_index, int)
+        and isinstance(num_keys, int)
+    ):
+        raise ValueError("Invalid recir::mpzch_kjt_* arguments.")
+    return _KJTFeatureRef(values, lengths, None, num_keys, key_index)
+
+
+def _kjt_slice_lookup_site(node: fx.Node, fqn: str) -> _LookupSite:
+    values = node_argument(node, "values")
+    lengths = node_argument(node, "lengths")
+    key_index = node_argument(node, "key_index")
+    num_keys = node_argument(node, "num_keys")
+    mode = node_argument(node, "mode")
+    weights = node_argument(node, "per_sample_weights")
+    if not isinstance(values, fx.Node) or len(values.meta["val"].shape) != 1:
+        raise ValueError("TBE sparse transform requires one-dimensional IDs.")
+    if not isinstance(lengths, fx.Node) or len(lengths.meta["val"].shape) != 1:
+        raise ValueError("TBE pooled transform requires one-dimensional KJT lengths.")
+    if not isinstance(key_index, int) or not isinstance(num_keys, int):
+        raise ValueError("kjt_slice_embedding_bag requires integer key metadata.")
+    if mode not in (0, 1):
+        raise NotImplementedError(
+            f"TBE pooled transform supports sum(0) and mean(1) only, got {mode!r}."
+        )
+    if weights is not None and not isinstance(weights, fx.Node):
+        raise ValueError("TBE weighted lookups need per-sample weights tensors.")
+    return _LookupSite(
+        output=node,
+        indices=values,
+        fqn=fqn,
+        offsets=None,
+        pooling="sum" if mode == 0 else "mean",
+        weights=weights,
+        kjt=_KJTFeatureRef(values, lengths, weights, num_keys, key_index),
+    )
+
+
 def _pooled_lookup_site(
     node: fx.Node,
     fqn: str,
@@ -232,18 +300,84 @@ def _pooled_lookup_site(
         offsets,
         "sum" if mode == 0 else "mean",
         weights,
+        kjt=_mpzch_kjt_ref(indices),
     )
 
 
-def _bag_source(offsets: fx.Node) -> fx.Node:
-    """The KJT split whose per-key offsets ``offsets`` is, else ``offsets``
-    itself: pooled lookups share a TBE group only when they pool one KJT, as
-    DMP builds one TBE per sharded EBC and never merges EBCs."""
+def _site_bag_source(site: _LookupSite) -> object:
+    """The common KJT or offset source that determines which pooled sites may
+    share one TBE group."""
+    if site.kjt is not None:
+        return (
+            site.kjt.values,
+            site.kjt.lengths,
+            site.kjt.weights,
+            site.kjt.num_keys,
+        )
+    offsets = site.offsets
+    if offsets is None:
+        return None
     split = offsets.args[0] if offsets.target is operator.getitem else None
-    if isinstance(split, fx.Node) and isinstance(split.target, torch._ops.OpOverload):
-        if split.target.name() == "recir_torchrec::kjt_split_per_feature_with_offsets":
-            return split
+    if isinstance(split, fx.Node) and _calls_op(
+        split, "recir_torchrec::kjt_split_per_feature_with_offsets"
+    ):
+        return split
     return offsets
+
+
+def _select_kjt_keys_for_group(
+    lengths: torch.Tensor,
+    values: torch.Tensor,
+    *maybe_weights: torch.Tensor,
+    key_indices: list[int],
+    feature_count: int,
+) -> tuple[torch.Tensor, ...]:
+    sel_lengths, sel_values, sel_weights = select_kjt_keys(
+        key_indices,
+        lengths,
+        values,
+        feature_count,
+        maybe_weights[0] if maybe_weights else None,
+    )
+    return (
+        (sel_lengths, sel_values, sel_weights)
+        if sel_weights is not None
+        else (sel_lengths, sel_values)
+    )
+
+
+def _pack_kjt_group_inputs(
+    gm: fx.GraphModule,
+    sites: Sequence[_LookupSite],
+    insertion_target: fx.Node,
+) -> tuple[fx.Node, fx.Node, fx.Node | None]:
+    """Build ``(values, packed_lengths, weights)`` for a pooled group sharing
+    one flat KJT (zero extra ops when all keys match in order, else one
+    ``recir::select_kjt_keys``)."""
+    kjts = [site.kjt for site in sites]
+    if any(kjt is None for kjt in kjts):
+        raise RuntimeError("Expected flat-KJT coordinates on every pooled group site.")
+    first = cast(_KJTFeatureRef, kjts[0])
+    key_indices = [cast(_KJTFeatureRef, kjt).key_index for kjt in kjts]
+    if key_indices == list(range(first.num_keys)):
+        return first.values, first.lengths, first.weights
+
+    inputs = (
+        (first.lengths, first.values, first.weights)
+        if first.weights is not None
+        else (first.lengths, first.values)
+    )
+    selected, _ = _inline_before(
+        gm,
+        insertion_target,
+        partial(
+            _select_kjt_keys_for_group,
+            key_indices=key_indices,
+            feature_count=first.num_keys,
+        ),
+        inputs,
+    )
+    return selected[1], selected[0], selected[2] if first.weights is not None else None
 
 
 def _mpzch_remap(ids: fx.Node) -> fx.Node | None:
@@ -363,6 +497,11 @@ def _lookup_site_from_node(
         if not isinstance(indices, fx.Node) or len(indices.meta["val"].shape) != 1:
             raise ValueError("TBE sparse transform requires one-dimensional IDs.")
         return _LookupSite(node, indices, weight_nodes[root])
+    if _calls_op(node, "recir_torchrec::kjt_slice_embedding_bag"):
+        root = _resolve_weight_placeholder(node_argument(node, "weight"), weight_nodes)
+        if root is None:
+            return None
+        return _kjt_slice_lookup_site(node, weight_nodes[root])
     if node.target not in _EMBEDDING_BAG_OPS:
         return None
 
@@ -436,6 +575,8 @@ def _lookup_dependencies(sites: Sequence[_LookupSite]) -> set[fx.Node]:
     pending = [site.indices for site in sites]
     pending.extend(site.offsets for site in sites if site.offsets is not None)
     pending.extend(site.weights for site in sites if site.weights is not None)
+    pending.extend(site.kjt.lengths for site in sites if site.kjt is not None)
+    pending.extend(site.kjt.values for site in sites if site.kjt is not None)
     while pending:
         node = pending.pop()
         if node in relevant:

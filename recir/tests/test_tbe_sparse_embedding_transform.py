@@ -38,6 +38,7 @@ from recir.pipeline_strategies import (
     sdd_pipeline_config,
     semi_sync_pipeline_config,
 )
+from recir.region_transforms.sparse_embedding import SparseEmbeddingTransform
 from recir.region_transforms.tbe.graph_rewrites import (
     _fused_unpooled_output_dtype,
     _LookupSite,
@@ -1061,19 +1062,26 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             node_predicate=lambda node: node.op == "call_function",
             subgraph_predicate=lambda _nodes: True,
         )
-        lowered_targets = {
+        transformed_targets = {
             node.target
-            for module in lowered.modules()
-            if isinstance(module, _InductorModule)
-            for node in module.gm.graph.nodes
+            for node in transformed.graph.nodes
+            if node.op == "call_function"
         }
-        self.assertIn(
+        self.assertNotIn(
             torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default,
-            lowered_targets,
+            transformed_targets,
         )
         self.assertIn(
             torch.ops.recir.permute_2d_sparse_data.default,
-            lowered_targets,
+            transformed_targets,
+        )
+        self.assertIn(
+            torch.ops.recir.select_kjt_keys.default,
+            transformed_targets,
+        )
+        self.assertNotIn(
+            torch.ops.fbgemm.permute_2D_sparse_data.default,
+            transformed_targets,
         )
         actual = lowered(weight_0, weight_1, values, lengths)
 
@@ -2648,7 +2656,7 @@ class MPZCHTransformTest(unittest.TestCase):
         )
 
         for graph, target in (
-            (gm, torch.ops.recir.mpzch_lookup.default),
+            (gm, torch.ops.recir.mpzch_kjt_lookup.default),
             (joint, torch.ops.recir.mpzch_lookup_group.default),
         ):
             lowered = partial_lower(
@@ -2721,3 +2729,342 @@ class MPZCHTransformTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "in training mode"):
             _prepare_and_transform(model, transform)
+
+
+class FlatKJTDirectConsumptionTest(unittest.TestCase):
+    def test_full_key_ebc_uses_direct_flat_kjt_and_explicit_tbe_lengths(self) -> None:
+        torch.manual_seed(11)
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="t0",
+                    embedding_dim=4,
+                    num_embeddings=10,
+                    feature_names=["f0"],
+                    pooling=PoolingType.SUM,
+                ),
+                EmbeddingBagConfig(
+                    name="t1",
+                    embedding_dim=4,
+                    num_embeddings=12,
+                    feature_names=["f1"],
+                    pooling=PoolingType.SUM,
+                ),
+            ],
+            device=torch.device("cpu"),
+        )
+        reference = deepcopy(ebc)
+        patch_ebc_for_tracing(ebc)
+        parameter_items = list(ebc.named_parameters())
+        parameter_fqns = [name for name, _ in parameter_items]
+        parameters = tuple(p for _, p in parameter_items)
+        values = torch.tensor([1, 3, 2, 4, 5], dtype=torch.int64)
+        lengths = torch.tensor([2, 0, 1, 1, 1, 0], dtype=torch.int64)
+
+        def forward(
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            vals: torch.Tensor,
+            lens: torch.Tensor,
+        ) -> torch.Tensor:
+            kjt = KeyedJaggedTensor(keys=["f0", "f1"], values=vals, lengths=lens)
+            return torch.func.functional_call(
+                ebc, dict(zip(parameter_fqns, (w0, w1))), (kjt,)
+            ).values()
+
+        expected = reference(
+            KeyedJaggedTensor(keys=["f0", "f1"], values=values, lengths=lengths)
+        ).values()
+        fake_mode, fake_params, fake_inputs = _dynamic_fake_inputs(
+            "flat_kjt_full", parameters, (values, lengths)
+        )
+        with fake_mode:
+            gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                *fake_params, *fake_inputs
+            )
+        transform = TBESparseEmbeddingTransform(
+            set(parameter_fqns),
+            _mock_mesh(1),
+            ebc,
+            num_embeddings_map={parameter_fqns[0]: 10, parameter_fqns[1]: 12},
+            stochastic_rounding=False,
+        )
+        transform.prepare_after_shard(ebc, ())
+        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+            OrderedDict({"": (ebc, (), {})})
+        )
+        transform.select_forward_root_fqns(called)
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            transform.transform_graph(gm, called)
+            with fake_mode:
+                outer = make_fx(gm, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                    *fake_params, *fake_inputs
+                )
+
+        targets = {n.target for n in outer.graph.nodes if n.op == "call_function"}
+        self.assertNotIn(
+            torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default, targets
+        )
+        self.assertNotIn(torch.ops.recir.select_kjt_keys.default, targets)
+        tbe_fwds = outer.graph.find_nodes(
+            op="call_function", target=torch.ops.recir.tbe_forward.default
+        )
+        self.assertEqual(len(tbe_fwds), 1)
+        self.assertIsInstance(node_argument(tbe_fwds[0], "lengths"), fx.Node)
+        torch.testing.assert_close(outer(*parameters, values, lengths), expected)
+
+    def test_mixed_data_parallel_and_tbe_keeps_dp_table_as_kjt_slice_op(self) -> None:
+        torch.manual_seed(19)
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="dp_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["f_dp"],
+                    pooling=PoolingType.SUM,
+                ),
+                EmbeddingBagConfig(
+                    name="tbe_table",
+                    embedding_dim=4,
+                    num_embeddings=10,
+                    feature_names=["f_tbe"],
+                    pooling=PoolingType.SUM,
+                ),
+            ],
+            device=torch.device("cpu"),
+        )
+        reference = deepcopy(ebc)
+        patch_ebc_for_tracing(ebc)
+        parameter_items = list(ebc.named_parameters())
+        parameter_fqns = [name for name, _ in parameter_items]
+        parameters = tuple(p for _, p in parameter_items)
+        values = torch.tensor([0, 2, 1, 5, 7], dtype=torch.int64)
+        lengths = torch.tensor([1, 1, 2, 1], dtype=torch.int64)
+
+        def forward(
+            w_dp: torch.Tensor,
+            w_tbe: torch.Tensor,
+            vals: torch.Tensor,
+            lens: torch.Tensor,
+        ) -> torch.Tensor:
+            kjt = KeyedJaggedTensor(keys=["f_dp", "f_tbe"], values=vals, lengths=lens)
+            return torch.func.functional_call(
+                ebc, dict(zip(parameter_fqns, (w_dp, w_tbe))), (kjt,)
+            ).values()
+
+        expected = reference(
+            KeyedJaggedTensor(keys=["f_dp", "f_tbe"], values=values, lengths=lengths)
+        ).values()
+        fake_mode, fake_params, fake_inputs = _dynamic_fake_inputs(
+            "mixed_dp_tbe", parameters, (values, lengths)
+        )
+        with fake_mode:
+            gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                *fake_params, *fake_inputs
+            )
+        tbe_fqn = parameter_fqns[1]
+        transform = TBESparseEmbeddingTransform(
+            {tbe_fqn},
+            _mock_mesh(1),
+            ebc,
+            num_embeddings_map={tbe_fqn: 10},
+            stochastic_rounding=False,
+        )
+        transform.prepare_after_shard(ebc, ())
+        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+            OrderedDict({"": (ebc, (), {})})
+        )
+        transform.select_forward_root_fqns(called)
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            transform.transform_graph(gm, called)
+
+        targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
+        self.assertNotIn(
+            torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default, targets
+        )
+        self.assertIn(torch.ops.recir_torchrec.kjt_slice_embedding_bag.default, targets)
+        self.assertIn(torch.ops.recir.select_kjt_keys.default, targets)
+        torch.testing.assert_close(gm(*parameters, values, lengths), expected)
+
+    def test_shared_feature_ebc_selects_repeated_key_and_matches_eager(self) -> None:
+        torch.manual_seed(23)
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="t0",
+                    embedding_dim=4,
+                    num_embeddings=10,
+                    feature_names=["f_shared"],
+                    pooling=PoolingType.SUM,
+                ),
+                EmbeddingBagConfig(
+                    name="t1",
+                    embedding_dim=4,
+                    num_embeddings=10,
+                    feature_names=["f_shared"],
+                    pooling=PoolingType.SUM,
+                ),
+            ],
+            device=torch.device("cpu"),
+        )
+        reference = deepcopy(ebc)
+        patch_ebc_for_tracing(ebc)
+        parameter_items = list(ebc.named_parameters())
+        parameter_fqns = [name for name, _ in parameter_items]
+        parameters = tuple(p for _, p in parameter_items)
+        values = torch.tensor([1, 4, 2], dtype=torch.int64)
+        lengths = torch.tensor([2, 1], dtype=torch.int64)
+
+        def forward(
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            vals: torch.Tensor,
+            lens: torch.Tensor,
+        ) -> torch.Tensor:
+            kjt = KeyedJaggedTensor(keys=["f_shared"], values=vals, lengths=lens)
+            return torch.func.functional_call(
+                ebc, dict(zip(parameter_fqns, (w0, w1))), (kjt,)
+            ).values()
+
+        expected = reference(
+            KeyedJaggedTensor(keys=["f_shared"], values=values, lengths=lengths)
+        ).values()
+        fake_mode, fake_params, fake_inputs = _dynamic_fake_inputs(
+            "shared_feat", parameters, (values, lengths)
+        )
+        with fake_mode:
+            gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                *fake_params, *fake_inputs
+            )
+        transform = TBESparseEmbeddingTransform(
+            set(parameter_fqns),
+            _mock_mesh(1),
+            ebc,
+            num_embeddings_map={parameter_fqns[0]: 10, parameter_fqns[1]: 10},
+            stochastic_rounding=False,
+        )
+        transform.prepare_after_shard(ebc, ())
+        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+            OrderedDict({"": (ebc, (), {})})
+        )
+        transform.select_forward_root_fqns(called)
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            transform.transform_graph(gm, called)
+
+        self.assertIn(
+            torch.ops.recir.select_kjt_keys.default,
+            {n.target for n in gm.graph.nodes if n.op == "call_function"},
+        )
+        torch.testing.assert_close(gm(*parameters, values, lengths), expected)
+
+    def test_mc_ebc_uses_flat_kjt_without_split_op(self) -> None:
+        model = _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,))
+        gm, _ = _trace_mc_ebc_model(model)
+        traced_targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
+        self.assertNotIn(
+            torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default,
+            traced_targets,
+        )
+        self.assertIn(torch.ops.recir.mpzch_kjt_remap.default, traced_targets)
+        # All MPZCH remaps must precede every embedding_bag lookup so non-placeholder
+        # state nodes (e.g. HDP DTensor wrappers) precede the grouped TBE call.
+        nodes = list(gm.graph.nodes)
+        last_remap_pos = max(
+            i
+            for i, n in enumerate(nodes)
+            if n.target is torch.ops.recir.mpzch_kjt_remap.default
+        )
+        first_bag_pos = min(
+            i
+            for i, n in enumerate(nodes)
+            if n.target is torch.ops.aten._embedding_bag.default
+        )
+        self.assertLess(last_remap_pos, first_bag_pos)
+
+        _, transformed, _ = _transform_mc_ebc_model(
+            _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,))
+        )
+        tbe_calls = [n for n in transformed.graph.nodes if n.op == "call_module"]
+        self.assertEqual(len(tbe_calls), 1)
+        self.assertIn("packed_lengths", tbe_calls[0].kwargs)
+
+    def test_sparse_embedding_transform_lowers_owned_kjt_slice_on_demand(self) -> None:
+        torch.manual_seed(29)
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="dp_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["f_dp"],
+                    pooling=PoolingType.SUM,
+                ),
+                EmbeddingBagConfig(
+                    name="rw_table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["f_rw"],
+                    pooling=PoolingType.SUM,
+                ),
+            ],
+            device=torch.device("cpu"),
+        )
+        patch_ebc_for_tracing(ebc)
+        parameter_items = list(ebc.named_parameters())
+        parameter_fqns = [name for name, _ in parameter_items]
+        parameters = tuple(p for _, p in parameter_items)
+        values = torch.tensor([0, 2, 1, 5], dtype=torch.int64)
+        lengths = torch.tensor([1, 1, 1, 1], dtype=torch.int64)
+
+        def forward(
+            w_dp: torch.Tensor,
+            w_rw: torch.Tensor,
+            vals: torch.Tensor,
+            lens: torch.Tensor,
+        ) -> torch.Tensor:
+            kjt = KeyedJaggedTensor(keys=["f_dp", "f_rw"], values=vals, lengths=lens)
+            return torch.func.functional_call(
+                ebc, dict(zip(parameter_fqns, (w_dp, w_rw))), (kjt,)
+            ).values()
+
+        fake_mode, fake_params, fake_inputs = _dynamic_fake_inputs(
+            "sparse_lower", parameters, (values, lengths)
+        )
+        with fake_mode:
+            gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                *fake_params, *fake_inputs
+            )
+        placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+        for ph, fqn in zip(placeholders[:2], parameter_fqns):
+            ph.meta["fqn"] = fqn
+
+        sparse_transform = SparseEmbeddingTransform(
+            {parameter_fqns[1]}, _mock_mesh(2), ebc
+        )
+        sparse_transform.transform_graph(gm, OrderedDict({"": (ebc, (), {})}))
+
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertEqual(
+            targets.count(torch.ops.recir_torchrec.kjt_slice_embedding_bag.default), 1
+        )
+        self.assertEqual(targets.count(torch.ops.aten._embedding_bag.default), 1)
+        self.assertEqual(
+            targets.count(
+                torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default
+            ),
+            1,
+        )
+        torch.testing.assert_close(
+            gm(parameters[0], parameters[1], values, lengths),
+            forward(parameters[0], parameters[1], values, lengths),
+        )

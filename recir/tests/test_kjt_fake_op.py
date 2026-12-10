@@ -802,6 +802,25 @@ class PatchEbcForTracingTest(unittest.TestCase):
             gm(w.detach(), v, lengths), grad_fn(w.detach(), v, lengths)
         )
 
+    def test_patch_ebc_emits_flat_kjt_slice_op_without_split(self) -> None:
+        ebc = _make_ebc()
+        patch_ebc_for_tracing(ebc)
+        keys = self.kjt.keys()
+
+        def fwd(values: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+            features = KeyedJaggedTensor(keys=keys, values=values, lengths=lengths)
+            return ebc(features).values()
+
+        gm = make_fx(fwd, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+            self.kjt.values(), self.kjt.lengths()
+        )
+        targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
+        self.assertIn(torch.ops.recir_torchrec.kjt_slice_embedding_bag.default, targets)
+        self.assertNotIn(
+            torch.ops.recir_torchrec.kjt_split_per_feature_with_offsets.default,
+            targets,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
