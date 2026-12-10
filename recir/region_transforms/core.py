@@ -44,12 +44,17 @@ logger: logging.Logger = logging.getLogger(__name__)
 def _forward_pre_hooks(
     mod: nn.Module,
     called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]],
+    modes: dict[str, dict[str, bool]] | None = None,
 ) -> Generator[None, None, None]:
     """Register forward_pre_hooks on every submodule to capture call info.
 
-    Hooks record ``{fqn: (submodule, input_args, input_kwargs)}`` into
-    *called*.  All hooks are removed when the context exits, even on
-    exception.
+    Hooks record ``{fqn: (submodule, input_args, input_kwargs)}`` of each
+    submodule's first call into *called*, and into *modes* the ``training``
+    flags of the submodule's modules (keyed by relative FQN) when the step calls
+    it, or None if the step calls it with differing flags: an eval step may
+    switch modes before the call, and reach submodules through methods other
+    than their forward.
+    All hooks are removed when the context exits, even on exception.
     """
     hooks: list[Any] = []
     for name, submod in mod.named_modules():
@@ -61,6 +66,11 @@ def _forward_pre_hooks(
             name: str = name,
         ) -> None:
             called.setdefault(name, (m, input_args, input_kwargs))
+            if modes is not None and name not in modes:
+                modes[name] = {
+                    rel_name: submodule.training
+                    for rel_name, submodule in m.named_modules()
+                }
 
         hooks.append(submod.register_forward_pre_hook(_hook, with_kwargs=True))
     try:
@@ -75,11 +85,14 @@ def _discover_called_modules(
     fake_mode: FakeTensorMode,
     func: Callable[..., Any],
     *args: Any,
+    modes: dict[str, dict[str, bool]] | None = None,
     **kwargs: Any,
 ) -> OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]]:
     """Run the train_step function under FakeTensorMode + no_grad with hooks.
     Executes ``func(*args, **kwargs)`` (the full train step) so that the
     model receives exactly the arguments the train step passes to it.
+    ``modes`` receives the ``training`` flags the step gives modules; the run
+    restores the flags the step changes.
     """
     called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
         OrderedDict()
@@ -104,8 +117,11 @@ def _discover_called_modules(
                 if value is not None and value.device.type == "meta"
             }
 
+    # Every graph's discovery runs before any trace, and the traces read these
+    # flags.
+    training = {module: module.training for module in mod.modules()}
     with (
-        _forward_pre_hooks(mod, called),
+        _forward_pre_hooks(mod, called, modes),
         fake_mode,
         torch.no_grad(),
         stateless._reparametrize_module(mod, meta_state),
@@ -120,6 +136,9 @@ def _discover_called_modules(
                 "discovery forward (expected — only forward hooks needed)",
                 exc_info=True,
             )
+        finally:
+            for module, flag in training.items():
+                module.training = flag
 
     return called
 
@@ -443,6 +462,26 @@ def replace_region(
 
 
 @contextmanager
+def _training_flags(
+    root_mod: nn.Module,
+    training: dict[str, bool] | None,
+) -> Generator[None, None, None]:
+    """Temporarily apply discovered ``training`` flags under ``root_mod``."""
+    if not training:
+        yield
+        return
+    prior = {m: m.training for m in root_mod.modules()}
+    for rel_name, module in root_mod.named_modules():
+        if rel_name in training:
+            module.training = training[rel_name]
+    try:
+        yield
+    finally:
+        for module, flag in prior.items():
+            module.training = flag
+
+
+@contextmanager
 def _apply_region_transforms(
     root_mod: nn.Module,
     fake_args: tuple[Any, ...],
@@ -452,10 +491,14 @@ def _apply_region_transforms(
     _parametrize_cm_factories: list[Callable[[], Any]] | None = None,
     _grad_scale: float | None = None,
     fake_kwargs: dict[str, Any] | None = None,
+    training: dict[str, bool] | None = None,
 ) -> Generator[None, None, None]:
     """
     Trace root_mod.forward, detect regions for each transform,
     rewrite the graph, and temporarily replace root_mod.forward.
+
+    *training* gives modules the ``training`` flags the step called them with,
+    for the trace: it runs before the step, which may switch modes first.
 
     When *_parametrize_cm_factories* is supplied (e.g. from the v2 FSDP path),
     each factory is entered as a context manager during the ``make_fx`` trace
@@ -556,6 +599,7 @@ def _apply_region_transforms(
         # Preserve ALL autograd.Functions as opaque leaves so the inner trace
         # keeps their custom backward (decomposing would lose it).
         _preserve_all_autograd_function_leaves(),
+        _training_flags(root_mod, training),
     ):
         _kwarg_leaves_refaked = tuple(
             torch.empty(v.shape, dtype=v.dtype, device=v.device)
