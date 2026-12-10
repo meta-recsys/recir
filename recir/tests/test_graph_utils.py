@@ -8,7 +8,12 @@ import os
 
 import torch
 import torch.fx as fx
-from recir.utils.graph import dump_graphs_to_files, node_argument, set_node_argument
+from recir.utils.graph import (
+    dump_graphs_to_files,
+    node_argument,
+    pure_dtype_cast_target,
+    set_node_argument,
+)
 from torch.testing._internal.common_utils import run_tests  # noqa: TCH001
 from torch.testing._internal.distributed._tensor.common_dtensor import DTensorTestBase
 
@@ -73,6 +78,30 @@ class GraphUtilsTest(DTensorTestBase):
         self.assertIs(node_argument(node, "indices"), new_indices)
         self.assertTrue(node_argument(node, "scale_grad_by_freq"))
         self.assertTrue(node_argument(node, "sparse"))
+
+    def test_pure_dtype_cast_target(self) -> None:
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        pure_to_copy = graph.call_function(
+            torch.ops.aten._to_copy.default, args=(x,), kwargs={"dtype": torch.float32}
+        )
+        explicit_none_to_copy = graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(x,),
+            kwargs={"dtype": torch.bfloat16, "device": None, "layout": None},
+        )
+        device_transfer = graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(x,),
+            kwargs={"dtype": torch.float32, "device": torch.device("cpu")},
+        )
+        convert_bf16 = graph.call_function(
+            torch.ops.prims.convert_element_type.default, args=(x, torch.bfloat16)
+        )
+        self.assertEqual(pure_dtype_cast_target(pure_to_copy), torch.float32)
+        self.assertEqual(pure_dtype_cast_target(explicit_none_to_copy), torch.bfloat16)
+        self.assertIsNone(pure_dtype_cast_target(device_transfer))
+        self.assertEqual(pure_dtype_cast_target(convert_bf16), torch.bfloat16)
 
 
 if __name__ == "__main__":
