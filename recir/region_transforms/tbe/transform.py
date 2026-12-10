@@ -55,15 +55,20 @@ from recir.region_transforms.tbe.graph_rewrites import (
     _bag_source,
     _CompiledGroup,
     _FeatureSite,
+    _fused_unpooled_output_dtype,
     _inline_before,
     _lookup_site_from_node,
     _LookupSite,
     _mpzch_remap,
+    _POOLED_DTYPE,
     _PoolingMode,
     _raise_on_split_tables,
+    _rewire_site_output,
     _rewrite_relevant_kjt_permutations,
+    _set_value,
     _site_lookup,
     _site_remaps,
+    _tensor_value,
 )
 from recir.region_transforms.tbe.router import TBEGroupRouter
 from recir.utils.graph import node_argument
@@ -254,6 +259,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 else params.algorithm
             ),
         )
+
+    def _site_output_dtype(self, site: _LookupSite) -> torch.dtype:
+        """Pooled lookups default to FP32; unpooled lookups fuse any uniform
+        non-widening downstream cast or keep their table's weight dtype."""
+        if site.pooling != "none":
+            return _POOLED_DTYPE
+        return _fused_unpooled_output_dtype(site) or _tensor_value(site.output).dtype
 
     def _rank(self) -> int:
         coordinate = self.mesh.get_coordinate()
@@ -482,6 +494,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 else site.pooling != "none",
                 bag_source,
                 site.weights is not None,
+                self._site_output_dtype(site),
                 parameter.device,
                 parameter.dtype,
                 int(parameter.shape[1]),
@@ -555,7 +568,10 @@ class TBESparseEmbeddingTransform(RegionTransform):
             for site in sites
         ):
             raise RuntimeError("TBE group mixed embedding placements or pooling modes.")
-        table_fqns, local_tbe = self._create_local_tbe_group(sites, pooling_mode)
+        output_dtype = self._site_output_dtype(sites[0])
+        table_fqns, local_tbe = self._create_local_tbe_group(
+            sites, pooling_mode, output_dtype
+        )
         owner_name = f"group_{group_index}"
         owner[owner_name] = local_tbe
         graph_name = f"_recir_tbe_group_{group_index}"
@@ -579,6 +595,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             grouped_output,
             insertion_target,
             sites,
+            output_dtype,
         )
         for lookup, remap in replaced_remaps:
             gm.graph.erase_node(lookup)
@@ -589,6 +606,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self,
         sites: Sequence[_LookupSite],
         pooling_mode: _PoolingMode,
+        output_dtype: torch.dtype,
     ) -> tuple[tuple[str, ...], LocalTBEGroup]:
         is_pooled = pooling_mode != "none"
         table_fqns = tuple(dict.fromkeys(site.fqn for site in sites))
@@ -613,6 +631,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 stochastic_rounding=first_state.settings.stochastic_rounding,
                 segments_per_feature=1 if is_pooled else self._segments_per_feature,
                 pooling_mode=pooling_mode,
+                output_dtype=output_dtype,
                 cache_load_factor=cache_params.load_factor,
                 cache_algorithm=cache_params.algorithm,
             )
@@ -701,6 +720,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         grouped_output: fx.Node,
         insertion_target: fx.Node,
         sites: Sequence[_LookupSite],
+        output_dtype: torch.dtype,
     ) -> None:
         replacements: list[tuple[fx.Node, fx.Node]] = []
         for feature_index, site in enumerate(sites):
@@ -710,11 +730,11 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 insertion_target,
                 feature_index,
                 site,
+                output_dtype,
             )
             replacements.append((site.output, output))
         for original, replacement in replacements:
-            original.replace_all_uses_with(replacement)
-            gm.graph.erase_node(original)
+            _rewire_site_output(gm, original, replacement, output_dtype)
 
     def _replacement_output(
         self,
@@ -723,12 +743,16 @@ class TBESparseEmbeddingTransform(RegionTransform):
         insertion_target: fx.Node,
         feature_index: int,
         site: _LookupSite,
+        output_dtype: torch.dtype,
     ) -> fx.Node:
+        site_value = _tensor_value(site.output)
         with gm.graph.inserting_before(insertion_target):
             output = gm.graph.call_function(
                 operator.getitem, args=(grouped_output, feature_index)
             )
             output.meta = dict(site.output.meta)
+        if site_value.dtype != output_dtype:
+            _set_value(output, site_value.to(output_dtype))
         if (
             site.pooling == "mean"
             and self._sharding_type(site.fqn) != EmbeddingShardingType.TABLE_WISE
@@ -738,6 +762,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 gm, insertion_target, _mean_from_pooled_sum, (output, offsets)
             )
             output.meta = dict(site.output.meta)
+            if site_value.dtype != output_dtype:
+                _set_value(output, site_value.to(output_dtype))
         return output
 
     def _build_compiled_group(
