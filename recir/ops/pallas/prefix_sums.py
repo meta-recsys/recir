@@ -31,6 +31,7 @@ def _lane_prefix_kernel(x_ref: Any, out_ref: Any) -> None:
         sums = jnp.dot(
             part.astype(jnp.float32).astype(jnp.bfloat16),
             upper,
+            precision=jax.lax.Precision.DEFAULT,
             preferred_element_type=jnp.float32,
         )
         within = within + (sums.astype(jnp.int32) << shift)
