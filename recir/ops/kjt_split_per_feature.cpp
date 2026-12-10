@@ -111,14 +111,15 @@ std::vector<at::Tensor> kjtSplitPerFeature(
   const auto runtimeStride = (offsets.numel() - 1) / numKeys;
   TORCH_CHECK(runtimeStride > 0, "runtime stride must be positive");
 
-  const auto cpuOffsets = offsets.cpu().contiguous();
-  std::vector<at::Tensor> result;
-  result.reserve(numKeys);
+  // Only the numKeys + 1 feature boundaries are read on the host.
+  const auto boundaries = offsets.slice(0, 0, offsets.numel(), runtimeStride)
+                              .to(at::kCPU, at::kLong)
+                              .contiguous();
+  const auto* bounds = boundaries.const_data_ptr<int64_t>();
+  std::vector<int64_t> sizes(numKeys);
   for (int64_t key = 0; key < numKeys; ++key) {
-    const auto start =
-        cpuOffsets.select(0, key * runtimeStride).item<int64_t>();
-    const auto end =
-        cpuOffsets.select(0, (key + 1) * runtimeStride).item<int64_t>();
+    const auto start = bounds[key];
+    const auto end = bounds[key + 1];
     TORCH_CHECK(
         0 <= start && start <= end && end <= values.size(0),
         "invalid value range [",
@@ -127,9 +128,13 @@ std::vector<at::Tensor> kjtSplitPerFeature(
         end,
         ") for values with size ",
         values.size(0));
-    result.push_back(values.slice(0, start, end).clone());
+    sizes[key] = end - start;
   }
-  return result;
+  // One copy for every feature; the outputs are views of it, so none of them
+  // aliases `values`.
+  return values.slice(0, bounds[0], bounds[numKeys])
+      .clone()
+      .split_with_sizes(sizes);
 }
 
 std::vector<at::Tensor> kjtLengthsPerFeature(
@@ -145,14 +150,11 @@ std::vector<at::Tensor> kjtLengthsPerFeature(
   const auto runtimeStride = (offsets.numel() - 1) / numKeys;
   const auto flatLengths =
       offsets.slice(0, 1) - offsets.slice(0, 0, offsets.numel() - 1);
-  std::vector<at::Tensor> result;
-  result.reserve(numKeys);
-  for (int64_t key = 0; key < numKeys; ++key) {
-    result.push_back(
-        flatLengths.slice(0, key * runtimeStride, (key + 1) * runtimeStride)
-            .clone());
+  if (runtimeStride == 0) {
+    return std::vector<at::Tensor>(numKeys, flatLengths);
   }
-  return result;
+  // `flatLengths` is a fresh tensor, so its views need no copy.
+  return flatLengths.split(runtimeStride);
 }
 
 at::Tensor concat2DJagged(
