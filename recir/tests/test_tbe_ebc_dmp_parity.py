@@ -265,6 +265,16 @@ class EbcDmpParityOneGpuTest(_EbcDmpParityTest):
     def test_weighted_training_matches_dmp(self) -> None:
         self._run_training(weighted=True, data_type=DataType.FP32)
 
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_fp16_training_matches_dmp(self) -> None:
+        self._run_training(weighted=False, data_type=DataType.FP16)
+
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_fp16_weighted_training_matches_dmp(self) -> None:
+        self._run_training(weighted=True, data_type=DataType.FP16)
+
 
 class EbcDmpParityTwoGpuTest(_EbcDmpParityTest):
     @property
@@ -275,3 +285,13 @@ class EbcDmpParityTwoGpuTest(_EbcDmpParityTest):
     @with_comms
     def test_weighted_training_matches_dmp(self) -> None:
         self._run_training(weighted=True, data_type=DataType.FP32)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_training_matches_dmp(self) -> None:
+        self._run_training(weighted=False, data_type=DataType.FP16)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_weighted_training_matches_dmp(self) -> None:
+        self._run_training(weighted=True, data_type=DataType.FP16)

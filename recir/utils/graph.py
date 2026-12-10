@@ -186,3 +186,23 @@ def set_node_argument(node: fx.Node, name: str, value: fx.node.Argument) -> None
         node.update_arg(position, value)
     else:
         node.update_kwarg(name, value)
+
+
+def pure_dtype_cast_target(node: fx.Node) -> torch.dtype | None:
+    """Return the destination dtype if ``node`` is a pure dtype-only cast."""
+    if node.op != "call_function":
+        return None
+    if node.target == torch.ops.prims.convert_element_type.default:
+        dtype = node_argument(node, "dtype")
+        return dtype if isinstance(dtype, torch.dtype) else None
+    if node.target != torch.ops.aten._to_copy.default:
+        return None
+    if (
+        node_argument(node, "layout") is not None
+        or node_argument(node, "device") is not None
+        or node_argument(node, "pin_memory")
+        or node_argument(node, "memory_format") not in (None, torch.preserve_format)
+    ):
+        return None
+    dtype = node_argument(node, "dtype")
+    return dtype if isinstance(dtype, torch.dtype) else None
