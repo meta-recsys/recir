@@ -114,9 +114,12 @@ class TBEGroupRouter:
         forward: fx.Node,
         group: _CompiledGroup,
         group_index: int,
+        forward_only: bool,
     ) -> None:
+        """Route ``group``'s lookup ``forward`` and, unless ``forward_only``,
+        its gradients."""
         if group.is_pooled:
-            self._route_pooled_group(gm, forward, group)
+            self._route_pooled_group(gm, forward, group, forward_only)
             return
         packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
         if packed_indices.target != torch.ops.aten.cat.default:
@@ -261,7 +264,8 @@ class TBEGroupRouter:
         split_node.args = (returned_output, original_lengths)
         lookup_nodes.add(split_node)
         mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
-
+        if forward_only:
+            return
         self._route_group_backward(
             gm,
             forward,
@@ -278,6 +282,7 @@ class TBEGroupRouter:
         gm: fx.GraphModule,
         forward: fx.Node,
         group: _CompiledGroup,
+        forward_only: bool,
     ) -> None:
         """Route a pooled group at its own lookup, the same way on every rank:
         a rank that holds none of the group's rows looks up, on its placeholder
@@ -289,9 +294,10 @@ class TBEGroupRouter:
         # An MPZCH group looks up the rows that its remap returns.
         entry_node, route_ids = forward, packed_indices
         if group.mpzch_buckets is not None:
-            if (
-                packed_indices.target
-                is not torch.ops.recir.mpzch_prepare_lookup.default
+            # Both ops take the raw IDs and each feature's count of them.
+            if packed_indices.target not in (
+                torch.ops.recir.mpzch_prepare_lookup.default,
+                torch.ops.recir.mpzch_lookup_group.default,
             ):
                 raise RuntimeError("Expected an MPZCH group to look up remapped rows.")
             entry_node, route_ids = (
@@ -376,12 +382,15 @@ class TBEGroupRouter:
                 group,
             )
         )
-        # MPZCH remaps mutate state and reset evicted rows, so leave their
-        # lookup nodes unassigned to stay in the final compute stage after the
-        # previous batch's update rather than entering semi-sync's earlier
-        # read-only lookup stage.
-        if entry_node is forward:
+        # Training MPZCH remaps mutate state and reset evicted rows, so leave
+        # their lookup nodes unassigned to stay in the final compute stage after
+        # the previous batch's update rather than entering semi-sync's earlier
+        # read-only lookup stage. Read-only eval lookups (`mpzch_lookup_group`)
+        # mutate no state and can join EMBEDDING_LOOKUP.
+        if entry_node.target is not torch.ops.recir.mpzch_prepare_lookup.default:
             mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
+        if forward_only:
+            return
         self._route_pooled_group_backward(
             gm,
             forward,

@@ -50,10 +50,12 @@ from recir.ops.fake.managed_collision import (
     mpzch_table_fqns,
 )
 from recir.region_transforms.base import RegionTransform
+from recir.region_transforms.sparse_embedding import _is_mpzch_lookup
 from recir.region_transforms.tbe.collectives import _table_row_wise_group_names
 from recir.region_transforms.tbe.graph_rewrites import (
     _bag_source,
     _CompiledGroup,
+    _erase_remaps,
     _FeatureSite,
     _fused_unpooled_output_dtype,
     _inline_before,
@@ -63,15 +65,15 @@ from recir.region_transforms.tbe.graph_rewrites import (
     _POOLED_DTYPE,
     _PoolingMode,
     _raise_on_split_tables,
+    _replaced_remaps,
     _rewire_site_output,
     _rewrite_relevant_kjt_permutations,
     _set_value,
-    _site_lookup,
     _site_remaps,
     _tensor_value,
 )
 from recir.region_transforms.tbe.router import TBEGroupRouter
-from recir.utils.graph import node_argument
+from recir.utils.graph import node_argument, set_node_argument
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor import DeviceMesh
@@ -187,6 +189,9 @@ class TBESparseEmbeddingTransform(RegionTransform):
         )
         self._table_states: dict[str, _TableState] = {}
         self._optimizers: tuple[torch.optim.Optimizer, ...] = ()
+        # The groups a training graph's transform installed, which a graph
+        # without optimizers looks its tables up through.
+        self._training_groups: nn.ModuleDict | None = None
         self._compiled_groups: list[_CompiledGroup] = []
         self._requested_forward_root_fqn: str | None = forward_root_fqn
         self._forward_root_fqn: str | None = None
@@ -320,6 +325,16 @@ class TBESparseEmbeddingTransform(RegionTransform):
     ) -> None:
         self.mod = module
         self._optimizers = tuple(optimizers)
+        groups = getattr(module, _TBE_ROOT_NAME, None)
+        # A graph without optimizers is forward-only, as
+        # `_prepare_data_parallel_trace` decides.
+        if not optimizers and isinstance(groups, nn.ModuleDict):
+            self._training_groups = groups
+            prefix = f"{_TBE_ROOT_NAME}."
+            self.embedding_param_fqns.update(
+                name for name, _ in module.named_parameters() if name.startswith(prefix)
+            )
+            return
         self._table_states = {
             fqn: self._capture_table_state(module, fqn) for fqn in self._source_fqns
         }
@@ -434,7 +449,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
     ) -> None:
         if not self._source_fqns:
             return
-        if self.mod is None or not self._table_states:
+        bound = self._training_groups is not None
+        if self.mod is None or not (bound or self._table_states):
             raise RuntimeError("prepare_after_shard must run before transform_graph.")
         if self._forward_root_fqn is None:
             raise RuntimeError("TBE forward root was not selected before tracing.")
@@ -460,13 +476,17 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 sites.append(site)
         rewritten_fqns = {site.fqn for site in sites}
         missing_fqns = self._source_fqns - rewritten_fqns
-        if missing_fqns:
+        # A forward-only graph may skip whole training groups.
+        if missing_fqns and not bound:
             raise RuntimeError(
                 "TBE sparse transform did not find lookup sites for sharded "
                 f"embedding parameters: {sorted(missing_fqns)}"
             )
         _rewrite_relevant_kjt_permutations(gm, sites)
-        self._rewrite_compatible_groups(gm, sites)
+        if self._training_groups is not None:
+            self._bind_training_groups(gm, sites, self._training_groups)
+        else:
+            self._rewrite_compatible_groups(gm, sites)
         gm.graph.eliminate_dead_code()
         gm.graph.lint()
         gm.recompile()
@@ -553,11 +573,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             raise NotImplementedError(
                 "Table-wise and table-row-wise TBE support pooled EBC lookups only."
             )
-        # Only a table-wise owner pools whole bags; partial sums pool as SUM,
-        # and the source divides.
-        pooling_mode = sites[0].pooling
-        if sharding_type != EmbeddingShardingType.TABLE_WISE and pooling_mode == "mean":
-            pooling_mode = "sum"
+        pooling_mode = self._tbe_pooling(sites[0])
         if any(
             self._sharding_type(site.fqn) != sharding_type
             or self._row_ranks(site.fqn) != ranks
@@ -583,13 +599,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites,
             is_pooled,
         )
-        # The group remaps instead. Mutating state, the remaps would survive
-        # dead code elimination.
-        replaced_remaps = [
-            (_site_lookup(site), remap)
-            for site in sites
-            if (remap := _mpzch_remap(site.indices)) is not None
-        ]
+        # The group remaps instead.
+        replaced_remaps = _replaced_remaps(sites)
         self._replace_group_outputs(
             gm,
             grouped_output,
@@ -597,10 +608,99 @@ class TBESparseEmbeddingTransform(RegionTransform):
             sites,
             output_dtype,
         )
-        for lookup, remap in replaced_remaps:
-            gm.graph.erase_node(lookup)
-            gm.graph.erase_node(remap)
+        _erase_remaps(gm, replaced_remaps)
         self._compiled_groups.append(self._build_compiled_group(sites, local_tbe))
+
+    def _tbe_pooling(self, site: _LookupSite) -> _PoolingMode:
+        """The pooling that a TBE group runs for ``site``: only a table-wise
+        owner pools whole bags. Row blocks sum a MEAN lookup's bags into partial
+        sums, and the lookup divides their total by its bag lengths."""
+        if (
+            site.pooling == "mean"
+            and self._sharding_type(site.fqn) != EmbeddingShardingType.TABLE_WISE
+        ):
+            return "sum"
+        return site.pooling
+
+    def _bind_training_groups(
+        self,
+        gm: fx.GraphModule,
+        sites: Sequence[_LookupSite],
+        groups: nn.ModuleDict,
+    ) -> None:
+        """Look ``sites`` up through the training graph's ``groups``. A group
+        takes this graph's lookups of its tables in its feature order, all or
+        none of them; lookups of one table in graph order, as training ordered
+        them."""
+        pending: dict[str, list[_LookupSite]] = {}
+        for site in sites:
+            pending.setdefault(site.fqn, []).append(site)
+        for group_index, module in enumerate(groups.values()):
+            group = cast(LocalTBEGroup, module)
+            tables = list(group.table_names)
+            if not any(pending.get(fqn) for fqn in tables):
+                continue
+            try:
+                group_sites = [
+                    pending[tables[table]].pop(0) for table in group.feature_table_map
+                ]
+            except (KeyError, IndexError) as error:
+                raise RuntimeError(
+                    "A forward-only graph must look up all or none of the features "
+                    f"of the training group of tables {tables}."
+                ) from error
+            self._check_bound_sites(group, group_sites)
+            graph_name = f"_recir_tbe_group_{group_index}"
+            gm.add_submodule(graph_name, group)
+            insertion_target, grouped_output = self._insert_group_call(
+                gm, graph_name, group_sites, group.pooling_mode != "none"
+            )
+            replaced_remaps = _replaced_remaps(group_sites)
+            self._replace_group_outputs(
+                gm,
+                grouped_output,
+                insertion_target,
+                group_sites,
+                group.output_dtype,
+            )
+            _erase_remaps(gm, replaced_remaps)
+            self._compiled_groups.append(self._build_compiled_group(group_sites, group))
+        leftover = sorted({site.fqn for left in pending.values() for site in left})
+        if leftover:
+            raise RuntimeError(
+                f"A forward-only graph looks up tables {leftover} that no training "
+                "group holds, or more often than the training graph does."
+            )
+
+    def _check_bound_sites(
+        self, group: LocalTBEGroup, sites: Sequence[_LookupSite]
+    ) -> None:
+        """Verify ``sites`` match ``group``'s MPZCH (read-only), pooling,
+        weighting, bag-source, and output-dtype invariants."""
+        remaps = _site_remaps(sites)
+        if bool(group._mpzch_remaps) != (remaps is not None):
+            raise RuntimeError(
+                f"Forward-only graph looks up {list(group.table_names)} {'without' if remaps is None else 'through'} MPZCH remaps, unlike the training graph."
+            )
+        if remaps is not None and not _is_mpzch_lookup(remaps[0]):
+            raise RuntimeError(
+                f"Forward-only graph remaps MPZCH tables {list(group.table_names)} in training mode; trace in eval mode."
+            )
+        bag_sources = {_bag_source(s.offsets) for s in sites if s.offsets is not None}
+        weighted = {s.weights is not None for s in sites}
+        if (
+            any(self._tbe_pooling(s) != group.pooling_mode for s in sites)
+            or len(weighted) > 1
+            or (True in weighted and group.pooling_mode != "sum")
+            or len(bag_sources) > 1
+            or (
+                group.pooling_mode == "none"
+                and any(self._site_output_dtype(s) != group.output_dtype for s in sites)
+            )
+        ):
+            raise RuntimeError(
+                f"Forward-only lookup for {list(group.table_names)} mismatches training pooling/output dtype/weighting or has differing bag counts."
+            )
 
     def _create_local_tbe_group(
         self,
@@ -612,11 +712,18 @@ class TBESparseEmbeddingTransform(RegionTransform):
         table_fqns = tuple(dict.fromkeys(site.fqn for site in sites))
         table_index = {fqn: index for index, fqn in enumerate(table_fqns)}
         first_state = self._table_states[table_fqns[0]]
+        is_mpzch = any(_mpzch_remap(site.indices) is not None for site in sites)
+        for site in sites:
+            if site.fqn in self._mpzch and _mpzch_remap(site.indices) is None:
+                raise RuntimeError(
+                    f"MPZCH table {site.fqn!r} was looked up without recir::mpzch_remap; "
+                    "call patch_mc_ebc_for_tracing() before compiling."
+                )
         # Grouping gives every table of a group the same cache settings.
         cache_params = self._cache_params(table_fqns[0])
         source_weights = tuple(self._tbe_source_weight(fqn) for fqn in table_fqns)
         tables = tuple(
-            self._local_tbe_table(fqn, int(source_weight.shape[0]))
+            self._local_tbe_table(fqn, int(source_weight.shape[0]), use_mpzch=is_mpzch)
             for fqn, source_weight in zip(table_fqns, source_weights)
         )
         with unset_fake_temporarily():
@@ -638,9 +745,11 @@ class TBESparseEmbeddingTransform(RegionTransform):
             local_tbe.load_table_weights(source_weights)
         return table_fqns, local_tbe
 
-    def _local_tbe_table(self, fqn: str, local_rows: int) -> LocalTBETable:
+    def _local_tbe_table(
+        self, fqn: str, local_rows: int, *, use_mpzch: bool = True
+    ) -> LocalTBETable:
         state = self._table_states[fqn]
-        mpzch = self._mpzch.get(fqn)
+        mpzch = self._mpzch.get(fqn) if use_mpzch else None
         return LocalTBETable(
             name=fqn,
             local_rows=local_rows,
@@ -685,16 +794,18 @@ class TBESparseEmbeddingTransform(RegionTransform):
         kwargs: dict[str, Any] = {}
         # Grouping keeps MPZCH and other lookups apart.
         if (remaps := _site_remaps(sites)) is not None:
-            # The group takes each table's raw IDs and MPZCH state.
+            # The group takes each table's raw IDs and MPZCH state; a read-only
+            # lookup reads no TTL metadata.
             indices = tuple(
                 cast(fx.Node, node_argument(remap, "values")) for remap in remaps
             )
             kwargs["identities"] = tuple(
                 node_argument(remap, "identities") for remap in remaps
             )
-            kwargs["metadata"] = tuple(
-                node_argument(remap, "metadata") for remap in remaps
-            )
+            if not _is_mpzch_lookup(remaps[0]):
+                kwargs["metadata"] = tuple(
+                    node_argument(remap, "metadata") for remap in remaps
+                )
         # Grouping keeps weighted and unweighted lookups apart.
         if sites[0].weights is not None:
             kwargs["weights"] = tuple(site.weights for site in sites)
@@ -753,10 +864,8 @@ class TBESparseEmbeddingTransform(RegionTransform):
             output.meta = dict(site.output.meta)
         if site_value.dtype != output_dtype:
             _set_value(output, site_value.to(output_dtype))
-        if (
-            site.pooling == "mean"
-            and self._sharding_type(site.fqn) != EmbeddingShardingType.TABLE_WISE
-        ):
+        # A MEAN lookup that the group summed divides by its bag lengths.
+        if self._tbe_pooling(site) != site.pooling:
             offsets = cast(fx.Node, site.offsets)
             output, _ = _inline_before(
                 gm, insertion_target, _mean_from_pooled_sum, (output, offsets)
@@ -772,17 +881,16 @@ class TBESparseEmbeddingTransform(RegionTransform):
         return _CompiledGroup(
             sites=tuple(
                 _FeatureSite(
-                    site.fqn,
-                    self.num_embeddings_map[site.fqn],
-                    int(self._table_states[site.fqn].parameter.shape[1]),
+                    site.fqn, self.num_embeddings_map[site.fqn], group.embedding_dim
                 )
                 for site in sites
             ),
-            device=self._table_states[sites[0].fqn].parameter.device,
+            device=_tensor_value(sites[0].output).device,
             hash_size_cumsum=self._dedup_hash_size_cumsum(sites),
             hash_size_offset=self._dedup_hash_size_offset(sites),
             is_pooled=group.pooling_mode != "none",
             ranks=self._row_ranks(sites[0].fqn),
+            handle=group._recir_handle,
             mpzch_buckets=group.mpzch_buckets,
         )
 
@@ -919,30 +1027,49 @@ class TBESparseEmbeddingTransform(RegionTransform):
         return parent, atoms[-1]
 
     def finalize_compiled_graph(self, gm: fx.GraphModule) -> None:
-        if self.world_size == 1 or not self._compiled_groups:
+        if not self._compiled_groups:
             return
-        forwards = [
-            node
-            for node in gm.graph.nodes
-            if node.op == "call_function"
-            and node.target == torch.ops.recir.tbe_forward.default
-        ]
-        if len(forwards) != len(self._compiled_groups):
-            raise RuntimeError(
-                "TBE forward count changed between inner and outer traces: "
-                f"expected {len(self._compiled_groups)}, found {len(forwards)}."
-            )
-        router = TBEGroupRouter(
-            world_size=self.world_size,
-            rank=self._rank(),
-            group_name=self.group_name,
-            segments_per_feature=self._segments_per_feature,
-            use_index_dedup=self._use_index_dedup,
-            stage_group_names=self._stage_group_names,
+        forwards = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.recir.tbe_forward.default
         )
-        for group_index, (forward, group) in enumerate(
-            zip(forwards, self._compiled_groups)
-        ):
-            router.route_group(gm, forward, group, group_index)
+        backwards = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.recir.tbe_backward_update.default
+        )
+        bwd_handles = {cast(int, node_argument(bwd, "handle")) for bwd in backwards}
+        if self._training_groups is not None and bwd_handles:
+            raise NotImplementedError(
+                "A graph without optimizers runs TBE backward, which would update "
+                "the training graph's tables."
+            )
+        # By handle: a forward-only graph may look up its training groups in
+        # another order than training created them.
+        groups = {
+            group.handle: (index, group)
+            for index, group in enumerate(self._compiled_groups)
+        }
+        handles = [cast(int, node_argument(forward, "handle")) for forward in forwards]
+        if sorted(handles) != sorted(groups):
+            raise RuntimeError(
+                "TBE lookups changed between inner and outer traces: expected "
+                f"{len(groups)} groups, found {len(forwards)} lookups."
+            )
+        for forward, handle in zip(forwards, handles, strict=True):
+            if handle not in bwd_handles:
+                # No backward will take this lookup's autograd context.
+                set_node_argument(forward, "keep_context", False)
+        if self.world_size > 1:
+            router = TBEGroupRouter(
+                world_size=self.world_size,
+                rank=self._rank(),
+                group_name=self.group_name,
+                segments_per_feature=self._segments_per_feature,
+                use_index_dedup=self._use_index_dedup,
+                stage_group_names=self._stage_group_names,
+            )
+            for forward, handle in zip(forwards, handles, strict=True):
+                group_index, group = groups[handle]
+                router.route_group(
+                    gm, forward, group, group_index, handle not in bwd_handles
+                )
         gm.graph.lint()
         gm.recompile()
