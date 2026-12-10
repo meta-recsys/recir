@@ -15,7 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 from recir.distributed.sharding_plan import row_wise_block_rows
-from recir.embedding.tbe.local import nobag_tbe_offsets
+from recir.embedding.tbe.local import balanced_segment_lengths
 from recir.region_transforms.sparse_collectives import (
     declare_split_invariants,
     materialize_splits,
@@ -23,6 +23,18 @@ from recir.region_transforms.sparse_collectives import (
 )
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor import DeviceMesh
+
+
+def received_segments(segments_per_feature: int, world_size: int) -> int:
+    """Work items per source and feature on the receiving rank: together about
+    ``segments_per_feature`` per feature, as on the sending rank."""
+    if segments_per_feature <= 0:
+        raise ValueError(
+            f"segments_per_feature must be positive, got {segments_per_feature}."
+        )
+    if world_size <= 0:
+        raise ValueError(f"world_size must be positive, got {world_size}.")
+    return -(-segments_per_feature // world_size)
 
 
 def route_row_wise_indices_grouped(
@@ -34,9 +46,20 @@ def route_row_wise_indices_grouped(
     use_index_dedup: bool,
     segments_per_feature: int,
 ) -> tuple[
-    tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]
+    tuple[torch.Tensor | None, ...],
+    tuple[torch.Tensor, ...],
+    tuple[torch.Tensor, ...],
 ]:
-    """Route a TBE feature group with one counts and one indices all-to-all."""
+    """Route an unpooled TBE group with one per-feature counts all-to-all and
+    one indices all-to-all. Without ``use_index_dedup``, ``reverse_indices`` is
+    None.
+
+    FBGEMM bucketizes, permutes, and looks up unpooled IDs in parallel over
+    work items. The sender splits each feature into ``segments_per_feature``
+    items and exchanges only each destination's ID count per feature; the
+    receiver re-splits each ``(source, feature)`` count into
+    ``received_segments`` items so its kernels also see about
+    ``segments_per_feature`` items per feature regardless of ``world_size``."""
     expected_input_count = feature_count + (2 if use_index_dedup else 0)
     if len(route_inputs) != expected_input_count:
         raise ValueError(
@@ -56,11 +79,13 @@ def route_row_wise_indices_grouped(
             for indices in feature_indices
         )
     )
-    segment_offsets = nobag_tbe_offsets(feature_lengths, segments_per_feature)
-    packed_lengths = segment_offsets[1:] - segment_offsets[:-1]
+    packed_lengths = balanced_segment_lengths(
+        feature_lengths, segments_per_feature
+    ).reshape(-1)
     packed_indices = torch.cat(
         tuple(indices.reshape(-1) for indices in feature_indices)
     )
+    reverse_indices: torch.Tensor | None = None
     if use_index_dedup:
         hash_size_cumsum = route_inputs[feature_count]
         hash_size_offset = route_inputs[feature_count + 1]
@@ -75,12 +100,6 @@ def route_row_wise_indices_grouped(
         packed_lengths = dedup_lengths.reshape(packed_lengths.shape)
         reverse_indices = reverse_indices.reshape(packed_indices.shape)
         packed_indices = unique_indices
-    else:
-        reverse_indices = torch.arange(
-            packed_indices.shape[0],
-            dtype=torch.int64,
-            device=packed_indices.device,
-        )
     block_sizes = torch.stack(
         tuple(
             packed_indices.new_full((), row_wise_block_rows(rows, world_size))
@@ -99,18 +118,22 @@ def route_row_wise_indices_grouped(
         world_size,
     )
 
-    segments_per_rank = feature_count * segments_per_feature
-    pending_received_lengths = torch.ops._c10d_functional.all_to_all_single(
-        bucketized_lengths,
-        [segments_per_rank] * world_size,
-        [segments_per_rank] * world_size,
+    # Destination-major: each destination's ID count per feature.
+    sent_counts = bucketized_lengths.reshape(
+        world_size * feature_count, segments_per_feature
+    ).sum(dim=1)
+    pending_received_counts = torch.ops._c10d_functional.all_to_all_single(
+        sent_counts,
+        [feature_count] * world_size,
+        [feature_count] * world_size,
         group_name,
     )
-    received_lengths = torch.ops._c10d_functional.wait_tensor(
-        pending_received_lengths
-    ).reshape(world_size * feature_count, segments_per_feature)
-    input_splits = bucketized_lengths.reshape(world_size, -1).sum(dim=1)
-    output_splits = received_lengths.reshape(world_size, -1).sum(dim=1)
+    received_counts = torch.ops._c10d_functional.wait_tensor(pending_received_counts)
+    received_lengths = balanced_segment_lengths(
+        received_counts, received_segments(segments_per_feature, world_size)
+    )
+    input_splits = sent_counts.reshape(world_size, feature_count).sum(dim=1)
+    output_splits = received_counts.reshape(world_size, feature_count).sum(dim=1)
     input_split_list, output_split_list, cpu_splits = materialize_splits(
         input_splits, output_splits
     )
@@ -148,6 +171,15 @@ def route_row_wise_indices_grouped(
             feature_major_lengths.reshape(-1),
         )
     ).cumsum(dim=0)
+    start_boundary: tuple[torch.Tensor, ...] = (
+        sent_counts,
+        pending_received_counts,
+        bucketized_indices,
+        bucketize_permute,
+        unbucketize_permute,
+    )
+    if reverse_indices is not None:
+        start_boundary += (reverse_indices,)
     return (
         (
             feature_major_indices,
@@ -160,14 +192,7 @@ def route_row_wise_indices_grouped(
             cpu_splits,
             reverse_indices,
         ),
-        (
-            bucketized_lengths,
-            pending_received_lengths,
-            bucketized_indices,
-            bucketize_permute,
-            unbucketize_permute,
-            reverse_indices,
-        ),
+        start_boundary,
         (
             pending_received_indices,
             received_lengths,
@@ -349,11 +374,21 @@ def route_row_block_pooled_indices(
     )
     received_lengths = torch.ops._c10d_functional.wait_tensor(pending_lengths)
     received_indices = torch.ops._c10d_functional.wait_tensor(pending_indices)
-    source_to_feature = torch.ops.recir.pooled_source_to_feature_permute(
-        received_lengths, received_bags, feature_count, local_size
-    ).to(torch.int32)
-    local_lengths, local_indices = torch.ops.recir.permute_sparse_data_1d(
-        source_to_feature, received_lengths, received_indices
+    received_weights = (
+        None
+        if pending_weights is None
+        else torch.ops._c10d_functional.wait_tensor(pending_weights)
+    )
+    local_lengths, local_indices, local_weights = (
+        torch.ops.recir.pooled_sources_to_features(
+            received_lengths,
+            received_indices,
+            received_bags,
+            bags_received_cpu,
+            feature_count,
+            local_size,
+            received_weights,
+        )
     )
     local_offsets = torch.cat((local_lengths.new_zeros((1,)), local_lengths)).cumsum(
         dim=0
@@ -375,11 +410,6 @@ def route_row_block_pooled_indices(
         start_boundary += (feature_ids_received_cpu,)
     continue_boundary: tuple[torch.Tensor, ...] = (pending_indices, received_lengths)
     if weights is not None and pending_weights is not None:
-        _, local_weights = torch.ops.recir.permute_sparse_data_1d(
-            source_to_feature,
-            received_lengths,
-            torch.ops._c10d_functional.wait_tensor(pending_weights),
-        )
         routed += (local_weights,)
         start_boundary += (weights,)
         continue_boundary += (pending_weights,)
@@ -566,18 +596,18 @@ def return_row_wise_embeddings_grouped(
 def route_row_wise_gradients_grouped(
     gradients: torch.Tensor,
     bucketize_permute: torch.Tensor,
-    reverse_indices: torch.Tensor,
     receive_recat: torch.Tensor,
     received_lengths: torch.Tensor,
     cpu_splits: torch.Tensor,
+    reverse_indices: torch.Tensor | None = None,
+    *,
     group_name: str,
     world_size: int,
-    use_index_dedup: bool,
 ) -> torch.Tensor:
     """Route packed feature gradients using grouped forward metadata."""
     input_splits, output_splits = split_lists(cpu_splits, world_size)
     embedding_dim = gradients.shape[1]
-    if use_index_dedup:
+    if reverse_indices is not None:
         unique_gradients = gradients.new_zeros(
             (bucketize_permute.shape[0], embedding_dim)
         )

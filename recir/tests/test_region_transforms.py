@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import gc
 import unittest
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -704,6 +706,45 @@ class TestApplyRegionTransforms(unittest.TestCase):
                 model.forward.__func__,  # pyre-fixme[16]
                 original_forward_fn,
             )
+
+    def test_trace_keeps_no_parameter_that_a_transform_replaces(self) -> None:
+        """As the TBE transform replaces each table with a view of its group's
+        storage: holding the old tables would double setup memory."""
+        model = SimpleMLP()
+        fake_mode = _make_fake_mode()
+        x = torch.randn(4, 50)
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        freed: list[bool] = []
+
+        class ReplacingTransform(RegionTransform):
+            def transform_graph(
+                self,
+                gm: fx.GraphModule,
+                called_modules: OrderedDict[
+                    str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]
+                ],
+            ) -> None:
+                replaced = weakref.ref(model.net1.weight)
+                model.net1.weight = nn.Parameter(model.net1.weight.detach().clone())
+                gc.collect()
+                freed.append(replaced() is None)
+
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [ReplacingTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+
+        self.assertEqual(freed, [True])
 
 
 class _NoOpTransform(RegionTransform):
