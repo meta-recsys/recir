@@ -7,7 +7,8 @@ packages and a GKE TPU cluster; nothing needs Meta-internal infrastructure.
 
 Contents: [how it runs](#how-it-runs) · [image](#1-build-the-image) ·
 [synthetic data](#2-synthetic-data) · [Yambda](#3-yambda) · [knobs](#knobs) ·
-[reference numbers](#reference-numbers) · [limitations](#limitations)
+[reference numbers](#reference-numbers) · [limitations](#limitations) ·
+[vanilla baseline](#vanilla-baseline-no-recir)
 
 ## How it runs
 
@@ -186,3 +187,22 @@ On `yambda-50m` the summed loss falls from 0.19 to about 0.11 over the first
   `parallelism` and `completions` to 2.
 - Keep `--batch_size`, `--uih_len`, `--num_candidates`, table sizes and the
   number of devices fixed within a run; a new shape means a new compile.
+
+## Vanilla baseline (no recir)
+
+`python -m recir.examples.dlrmv3.torchtpu.vanilla_train` trains the same model
+with plain PyTorch + torchrec on TorchTPU, as the baseline for the recir
+trainers (the TorchTPU counterpart of a plain GPU trainer). It takes the same
+data and model flags, plus `--dense_dtype`, `--compile`, `--compile_optimizer`,
+`--window A,B` (mean step time over steps A to B), `--num_eval_batches` and
+`--profile_steps`. Each process:
+
+- looks up the embeddings on the host CPUs in torchrec
+  `DistributedModelParallel` over gloo (RowWiseAdagrad fused into backward);
+- runs the rest of `DlrmHSTU` as one `torch.compile(backend="tpu")` program,
+  forward and backward, under bf16 autocast, with generative-recommenders'
+  PyTorch kernels (their fbgemm ops get ATen TorchTPU kernels from
+  [`tpu_kernels.py`](tpu_kernels.py));
+- averages dense gradients with one all-reduce and steps dense Adam.
+
+Batches use the same token-budget layout, so the program compiles once.
