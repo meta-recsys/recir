@@ -571,6 +571,7 @@ class _XLAModule(LazilyBuiltModule):
         self._logged_memory_analysis: bool = False
         self._state_input_cache_namespace: object = object()
         self._state_input_cache: _StateInputCache = {}
+        self._should_cache_frozen_inference_inputs: bool = False
 
     def _bind_state_input_cache(self, cache: _StateInputCache) -> None:
         """Use the device-state manager's cache for this lowered module."""
@@ -1088,7 +1089,7 @@ class _XLAModule(LazilyBuiltModule):
         sharding = NamedSharding(mesh, P())
         return _put_process_local_data(sharding, nparray, tuple(nparray.shape))
 
-    def _jit_shard_map(
+    def _jit_shard_map(  # noqa: C901 - keep sharding, donation, and input conversion together.
         self,
         jax_fn: Callable[..., Any],
         args: Tuple[torch.Tensor, ...],
@@ -1219,10 +1220,17 @@ class _XLAModule(LazilyBuiltModule):
             [NamedSharding(mesh, spec) for spec in out_spec_list]
         )
         safe_donate = self.safe_donate_indices or set()
+        cacheable_indices = {
+            i
+            for i, node in enumerate(placeholders)
+            if self._should_cache_frozen_inference_inputs
+            and not is_batch[i]
+            and node.meta.get("is_frozen_parameter", False)
+        }
         donate_argnums = tuple(
             i
             for i, batch_input in enumerate(is_batch)
-            if not batch_input and i in safe_donate
+            if not batch_input and i in safe_donate and i not in cacheable_indices
         )
         logger.info(
             "shard_map: donating %d/%d input buffers (state) for in-place update",
@@ -1234,15 +1242,38 @@ class _XLAModule(LazilyBuiltModule):
             out_shardings=out_shardings,
             donate_argnums=donate_argnums,
         )
-        example_global_args = tuple(
-            self._to_sharded_jax(
-                a,
-                mesh,
-                is_batch_input=is_batch[j],
-                is_fsdp_tensor=is_fsdp[j],
-                fsdp_host_shard_count=fsdp_host_shard_count,
+
+        def _convert_shard_map_input(index: int, value: Any) -> Any:
+            if (
+                index not in cacheable_indices
+                or not self.keep_jax_output
+                or _PRECOMPILE.get()
+            ):
+                return self._to_sharded_jax(
+                    value,
+                    mesh,
+                    is_batch_input=is_batch[index],
+                    is_fsdp_tensor=is_fsdp[index],
+                    fsdp_host_shard_count=fsdp_host_shard_count,
+                )
+            return _reuse_unchanged_state_input(
+                cache=self._state_input_cache,
+                index=(self._state_input_cache_namespace, index),
+                tensor=value,
+                is_batch_input=False,
+                is_frozen_parameter=True,
+                convert=functools.partial(
+                    self._to_sharded_jax,
+                    value,
+                    mesh,
+                    is_fsdp_tensor=is_fsdp[index],
+                    fsdp_host_shard_count=fsdp_host_shard_count,
+                ),
+                cache_layout=NamedSharding(mesh, in_specs[index]),
             )
-            for j, a in enumerate(args)
+
+        example_global_args = tuple(
+            _convert_shard_map_input(index=j, value=a) for j, a in enumerate(args)
         )
         # Annotate to silence pyre [53] on the ``lowered`` capture below;
         # ``jitted.lower`` returns ``jax.stages.Lowered`` whose stubs are
@@ -1257,13 +1288,7 @@ class _XLAModule(LazilyBuiltModule):
                     self._log_compiled_memory_analysis()
                 return []
             global_args = tuple(
-                self._to_sharded_jax(
-                    a,
-                    mesh,
-                    is_batch_input=is_batch[j],
-                    is_fsdp_tensor=is_fsdp[j],
-                    fsdp_host_shard_count=fsdp_host_shard_count,
-                )
+                _convert_shard_map_input(index=j, value=a)
                 for j, a in enumerate(run_args)
             )
             # Prefer an AOT-installed or already-built executable so we
@@ -1306,7 +1331,40 @@ class _XLAModule(LazilyBuiltModule):
         jax_device: Any,
     ) -> Any:
         """Plain jax.jit on a single device (no collectives)."""
-        example_jax_args = tuple(self._t2j_safe(a, jax_device) for a in args)
+        cacheable_indices = (
+            {
+                index
+                for index, node in enumerate(
+                    node for node in self.gm.graph.nodes if node.op == "placeholder"
+                )
+                if not node.meta.get("is_batch_input", False)
+                and node.meta.get("is_frozen_parameter", False)
+            }
+            if self._should_cache_frozen_inference_inputs
+            else set()
+        )
+
+        def _convert_plain_input(index: int, value: Any) -> Any:
+            if (
+                index not in cacheable_indices
+                or not self.keep_jax_output
+                or _PRECOMPILE.get()
+            ):
+                return self._t2j_safe(value, jax_device)
+            return _reuse_unchanged_state_input(
+                cache=self._state_input_cache,
+                index=(self._state_input_cache_namespace, index),
+                tensor=value,
+                is_batch_input=False,
+                is_frozen_parameter=True,
+                convert=functools.partial(self._t2j_safe, value, jax_device),
+                cache_layout=jax_device,
+            )
+
+        example_jax_args = tuple(
+            _convert_plain_input(index=index, value=value)
+            for index, value in enumerate(args)
+        )
         lowered = jax.jit(jax_fn).lower(*example_jax_args)
         compiled: Any = lowered.compile()
         # Stash on the module so AOT serialization can pick it up — but
@@ -1321,7 +1379,10 @@ class _XLAModule(LazilyBuiltModule):
         def run(*run_args: torch.Tensor) -> List[torch.Tensor]:
             if _AOT_TOPOLOGY.get() is not None or _PRECOMPILE.get():
                 return []
-            jax_args = tuple(self._t2j_safe(a, jax_device) for a in run_args)
+            jax_args = tuple(
+                _convert_plain_input(index=index, value=value)
+                for index, value in enumerate(run_args)
+            )
             # Prefer the AOT-installed executable when present; fall
             # back to the eagerly built ``compiled`` from the enclosing
             # scope.
