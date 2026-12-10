@@ -22,19 +22,24 @@ import torch.nn as nn
 import torch.utils._pytree as pytree
 from functorch import make_fx
 from recir.region_transforms.base import RegionTransform
-from recir.utils.compile import _enable_compile
+from recir.utils.compile import _enable_compile, _static_fakes, _symbolic_shape_tracing
 from recir.utils.graph import rebuild_graph
 from torch._guards import detect_fake_mode
+from torch._library import custom_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._pytree import tree_flatten_spec
+from torch.fx._symbolic_trace import _is_fx_tracing_context
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     fetch_sym_proxy,
     get_proxy_mode,
     get_proxy_slot,
+    PythonKeyTracer,
     track_tensor_tree,
 )
+from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.nn.utils import stateless
+from torch.overrides import TorchFunctionMode
 from torch.types import py_sym_types
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -85,13 +90,13 @@ def _discover_called_modules(
     fake_mode: FakeTensorMode,
     func: Callable[..., Any],
     *args: Any,
-    modes: dict[str, dict[str, bool]] | None = None,
+    _modes: dict[str, dict[str, bool]] | None = None,
     **kwargs: Any,
 ) -> OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]]:
     """Run the train_step function under FakeTensorMode + no_grad with hooks.
     Executes ``func(*args, **kwargs)`` (the full train step) so that the
     model receives exactly the arguments the train step passes to it.
-    ``modes`` receives the ``training`` flags the step gives modules; the run
+    ``_modes`` receives the ``training`` flags the step gives modules; the run
     restores the flags the step changes.
     """
     called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
@@ -105,37 +110,58 @@ def _discover_called_modules(
         ),
         None,
     )
-    meta_state: dict[str, torch.Tensor] = {}
-    if input_device is not None:
-        with fake_mode:
-            meta_state = {
-                name: torch.empty_like(value, device=input_device)
-                for name, value in (
-                    *mod.named_parameters(remove_duplicate=False),
-                    *mod.named_buffers(remove_duplicate=False),
-                )
-                if value is not None and value.device.type == "meta"
-            }
+    # Fakes for all state, so forward code that updates state in place (an EMA
+    # under no_grad) leaves the real tensors alone.
+    fake_state: dict[str, torch.Tensor] = {}
+    for name, value in (
+        *mod.named_parameters(remove_duplicate=False),
+        *mod.named_buffers(remove_duplicate=False),
+    ):
+        if value is None:
+            continue
+        if value.device.type != "meta":
+            fake_state[name] = fake_mode.from_tensor(value, static_shapes=True)
+        elif input_device is not None:
+            with fake_mode:
+                fake_state[name] = torch.empty_like(value, device=input_device)
 
+    forward_returned: list[bool] = []
     # Every graph's discovery runs before any trace, and the traces read these
     # flags.
     training = {module: module.training for module in mod.modules()}
     with (
-        _forward_pre_hooks(mod, called, modes),
+        mod.register_forward_hook(lambda *_: forward_returned.append(True)),
+        _forward_pre_hooks(mod, called, _modes),
         fake_mode,
+        # The traces share this ShapeEnv, so neither specializations nor fresh
+        # unbacked symbols from discovery may leak into them.
+        _symbolic_shape_tracing(fake_mode),
+        (
+            fake_mode.shape_env.ignore_fresh_unbacked_symbols()
+            if fake_mode.shape_env is not None
+            else nullcontext()
+        ),
+        # The traces run model code under this flag (make_fx's tracer sets it);
+        # code that skips data-dependent checks while tracing skips them here.
+        _is_fx_tracing_context(True),
         torch.no_grad(),
-        stateless._reparametrize_module(mod, meta_state),
+        stateless._reparametrize_module(mod, fake_state, stack_weights=True),
     ):
         try:
             func(*args, **kwargs)
-        except Exception:
-            # Errors from backward/optimizer are expected since we only
-            # need the forward pass.  Log at debug level for diagnostics.
-            logger.debug(
-                "_discover_called_modules: suppressed exception during "
-                "discovery forward (expected — only forward hooks needed)",
-                exc_info=True,
-            )
+        except Exception as error:
+            # Backward and the optimizer cannot run here (no_grad, fake
+            # tensors); only the forward hooks matter.
+            logger.debug("Region discovery stopped on an exception", exc_info=True)
+            if not forward_returned:
+                logger.warning(
+                    "%s.forward failed on fake inputs during region discovery "
+                    "(%s: %s); modules it would call later go undiscovered "
+                    "(traceback at debug level)",
+                    type(mod).__name__,
+                    type(error).__name__,
+                    str(error).partition("\n")[0],
+                )
         finally:
             for module, flag in training.items():
                 module.training = flag
@@ -172,45 +198,109 @@ def _build_leaf_apply(orig_fn: Any) -> Any:
         if klass.__module__ == "torch._library.autograd":
             return orig_fn(klass, *args, **kwargs)
 
-        tracer: Any = proxy_mode.tracer
-        # Trace apply as an opaque leaf. Ignore fresh symbols used only inside
-        # its forward; symbols exposed through outputs remain tracked.
-        fake_mode = detect_fake_mode()
-        shape_env = getattr(fake_mode, "shape_env", None)
-        ignore_ctx = (
-            shape_env.ignore_fresh_unbacked_symbols()
-            if shape_env is not None
-            else nullcontext()
-        )
-        with disable_proxy_modes_tracing(), ignore_ctx:
-            real_out = orig_fn(klass, *args, **kwargs)
-
         def _bound_apply(*a: Any, **kw: Any) -> Any:
             return orig_fn(klass, *a, **kw)
 
         _bound_apply._recir_preserved_autograd_leaf = True  # type: ignore[attr-defined]
-
-        # Tensor args unwrap to their tracked proxy; SymInt/SymFloat/SymBool
-        # args unwrap via fetch_sym_proxy (a raw symbolic SymInt has no constant
-        # and cannot be embedded by the tracer's create_arg); else pass through.
-        _sym_proxy: Callable[[Any], Any] = fetch_sym_proxy(tracer)
-
-        def _to_proxy(x: Any) -> Any:
-            if isinstance(x, torch.Tensor):
-                return get_proxy_slot(x, tracer, default=x, transform=lambda p: p.proxy)
-            if isinstance(x, py_sym_types):
-                return _sym_proxy(x)
-            return x
-
-        proxy_out = tracer.create_proxy(
-            "call_function",
-            _bound_apply,
-            pytree.tree_map(_to_proxy, args),
-            pytree.tree_map(_to_proxy, kwargs),
-        )
-        return track_tensor_tree(real_out, proxy_out, constant=None, tracer=tracer)
+        return _record_leaf(proxy_mode, _bound_apply, args, kwargs)
 
     return _leaf_apply
+
+
+def _record_leaf(
+    proxy_mode: Any,
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Run ``fn`` untraced and record the call as one ``call_function`` node."""
+    tracer: Any = proxy_mode.tracer
+    # Ignore fresh symbols used only inside ``fn``; symbols exposed through
+    # outputs remain tracked.
+    fake_mode = detect_fake_mode()
+    shape_env = getattr(fake_mode, "shape_env", None)
+    ignore_ctx = (
+        shape_env.ignore_fresh_unbacked_symbols()
+        if shape_env is not None
+        else nullcontext()
+    )
+    with disable_proxy_modes_tracing(), ignore_ctx:
+        real_out = fn(*args, **kwargs)
+
+    # Tensor args unwrap to their tracked proxy; SymInt/SymFloat/SymBool
+    # args unwrap via fetch_sym_proxy (a raw symbolic SymInt has no constant
+    # and cannot be embedded by the tracer's create_arg); else pass through.
+    _sym_proxy: Callable[[Any], Any] = fetch_sym_proxy(tracer)
+
+    def _to_proxy(x: Any) -> Any:
+        if isinstance(x, torch.Tensor):
+            return get_proxy_slot(x, tracer, default=x, transform=lambda p: p.proxy)
+        if isinstance(x, py_sym_types):
+            return _sym_proxy(x)
+        return x
+
+    proxy_out = tracer.create_proxy(
+        "call_function",
+        fn,
+        pytree.tree_map(_to_proxy, args),
+        pytree.tree_map(_to_proxy, kwargs),
+    )
+    return track_tensor_tree(real_out, proxy_out, constant=None, tracer=tracer)
+
+
+def _op_with_own_autograd(
+    func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch._ops.OpOverload | None:
+    """The overload ``func`` calls, if its autograd kernel runs other ops:
+    fbgemm's ``permute_pooled_embs_auto_grad`` runs the plain
+    ``permute_pooled_embs``. ATen ops differentiate themselves, and
+    ``torch.library.custom_op`` ops record themselves below autograd.
+    """
+    if isinstance(func, torch._ops.OpOverloadPacket):
+        if func._qualified_op_name.split("::", 1)[0] in ("aten", "prims"):
+            return None
+        try:
+            overload = torch._C._jit_resolve_packet(
+                func._qualified_op_name, *args, **kwargs
+            )
+        except RuntimeError:
+            # Arguments the op accepts can still fail schema matching here
+            # (a SymInt for an int[]); trace through such calls.
+            return None
+        func = getattr(func, overload)
+    if not isinstance(func, torch._ops.OpOverload) or func.namespace in (
+        "aten",
+        "prims",
+    ):
+        return None
+    if custom_ops._maybe_get_opdef(func._schema.name) is not None:
+        return None
+    has_autograd = any(
+        torch._C._dispatch_has_kernel_for_dispatch_key(func.name(), key)
+        for key in ("Autograd", "AutogradCPU", "AutogradCUDA")
+    )
+    return func if has_autograd else None
+
+
+class _OwnAutogradOpLeaves(TorchFunctionMode):
+    """Record ops with autograd kernels of their own as single nodes: below
+    autograd the trace sees only the ops such a kernel runs, which need not be
+    differentiable (fbgemm's plain ``permute_pooled_embs`` has no autograd on
+    CUDA)."""
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        proxy_mode = get_proxy_mode()
+        op = None if proxy_mode is None else _op_with_own_autograd(func, args, kwargs)
+        if op is None:
+            return func(*args, **kwargs)
+        return _record_leaf(proxy_mode, op, args, kwargs)
 
 
 @contextmanager
@@ -359,20 +449,24 @@ def _replace_region(
     sorted_region = _topo_sort_nodes(region_nodes, gm)
     region_inputs, region_outputs = _compute_region_io(sorted_region)
 
-    # Find insertion point: after the last region input in graph order.
-    # get_attr nodes (graph constants like DeviceMesh) may be lazily
-    # emitted by make_fx and interleaved between region nodes, so we
-    # must insert after ALL inputs to avoid topological violations.
+    # Find insertion point: stay at or after the start of the region so the
+    # replacement never jumps backward across side effects or grad-mode
+    # switches, while still landing after any lazily emitted input interleaved
+    # inside the region (e.g. get_attr constants like DeviceMesh).
     region_input_set = set(region_inputs)
+    first_region_node = sorted_region[0]
+    seen_region_start = False
     insertion_point: fx.Node | None = None
     for node in gm.graph.nodes:
-        if node in region_input_set:
+        if node is first_region_node:
+            seen_region_start = True
+        if seen_region_start and node in region_input_set:
             insertion_point = node
 
     if insertion_point is not None:
         insert_ctx = gm.graph.inserting_after(insertion_point)
     else:
-        insert_ctx = gm.graph.inserting_before(sorted_region[0])
+        insert_ctx = gm.graph.inserting_before(first_region_node)
 
     with insert_ctx:
         wrapped_node = gm.graph.call_function(
@@ -459,6 +553,81 @@ def replace_region(
             replace any external uses of the region's outputs.
     """
     _replace_region(gm, set(nodes), replacement)
+
+
+_GRAD_ENABLED_META = "recir_grad_enabled"
+
+
+class _UserGradMode(TorchFunctionMode):
+    """Follows the grad mode Python code sets: ``torch.no_grad`` and its kin
+    call ``torch._C._set_grad_enabled``.
+
+    ``torch.is_grad_enabled()`` would also see autograd functions that disable
+    grad around their forward: ``torch.library`` custom ops record themselves
+    below one, and replay must keep them differentiable.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enabled: bool = torch.is_grad_enabled()
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        if func is torch._C._set_grad_enabled:
+            self.enabled = bool(args[0])
+        return func(*args, **(kwargs or {}))
+
+
+@contextmanager
+def _record_grad_mode() -> Generator[None, None, None]:
+    """Tag every node traced in this scope with the grad mode user code set."""
+    original_create_node = PythonKeyTracer.create_node
+    user_grad_mode = _UserGradMode()
+
+    def create_node(self: PythonKeyTracer, *args: Any, **kwargs: Any) -> fx.Node:
+        node = original_create_node(self, *args, **kwargs)
+        node.meta[_GRAD_ENABLED_META] = user_grad_mode.enabled
+        return node
+
+    PythonKeyTracer.create_node = create_node  # type: ignore[method-assign]
+    try:
+        with user_grad_mode:
+            yield
+    finally:
+        PythonKeyTracer.create_node = original_create_node  # type: ignore[method-assign]
+
+
+def _insert_grad_mode_transitions(gm: fx.GraphModule) -> None:
+    """Make ``gm`` switch grad mode where its nodes' tags change.
+
+    ``gm`` holds aten ops traced below autograd, with grad enabled. Replaying it
+    without these switches makes ops traced under ``no_grad`` differentiable.
+    Ops traced with grad enabled run in the mode ``gm`` is called under, which
+    can differ (an eval graph replays a region traced for training).
+    """
+    graph = gm.graph
+    nodes = list(graph.nodes)
+    first = next(node for node in nodes if node.op != "placeholder")
+    with graph.inserting_before(first):
+        outer_mode = graph.call_function(torch.is_grad_enabled, ())
+    current = True
+    for node in nodes:
+        enabled = True if node.op == "output" else node.meta.get(_GRAD_ENABLED_META)
+        if node.op == "placeholder" or enabled is None:
+            continue
+        if enabled != current:
+            with graph.inserting_before(node):
+                graph.call_function(
+                    torch._C._set_grad_enabled, (outer_mode if enabled else False,)
+                )
+            current = enabled
+    if not outer_mode.users:
+        graph.erase_node(outer_mode)
 
 
 @contextmanager
@@ -579,7 +748,10 @@ def _apply_region_transforms(
             if _padded_kwarg_leaves
             else {}
         )
-        with stateless._reparametrize_module(root_mod, params_and_buffers):
+        # Restore LIFO: aliased names would keep a traced value.
+        with stateless._reparametrize_module(
+            root_mod, params_and_buffers, stack_weights=True
+        ):
             with ExitStack() as pstack:
                 for factory in _parametrize_cm_factories or []:
                     pstack.enter_context(factory())
@@ -596,10 +768,15 @@ def _apply_region_transforms(
     with (
         fake_mode,
         _enable_compile(),
-        # Preserve ALL autograd.Functions as opaque leaves so the inner trace
-        # keeps their custom backward (decomposing would lose it).
+        # Preserve ALL autograd.Functions, and ops with autograd kernels of
+        # their own, as opaque leaves so the inner trace keeps their custom
+        # backward (decomposing would lose it).
         _preserve_all_autograd_function_leaves(),
-        _training_flags(root_mod, training),
+        _OwnAutogradOpLeaves(),
+        _symbolic_shape_tracing(fake_mode),
+        # The trace records no_grad regions as changes from this mode, whatever
+        # mode the caller compiles under.
+        torch.enable_grad(),
     ):
         _kwarg_leaves_refaked = tuple(
             torch.empty(v.shape, dtype=v.dtype, device=v.device)
@@ -607,16 +784,23 @@ def _apply_region_transforms(
             else v
             for v in _padded_kwarg_leaves
         )
-        gm_fwd = make_fx(
-            _stateless_forward,
-            tracing_mode="fake",
-            _allow_non_fake_inputs=True,
-            record_module_stack=True,
-        )({**params, **buffers}, *_padded_arg_leaves, *_kwarg_leaves_refaked)
+        static_state = _static_fakes(fake_mode, {**params, **buffers})
+        with _record_grad_mode(), _training_flags(root_mod, training):
+            gm_fwd = make_fx(
+                _stateless_forward,
+                tracing_mode="fake",
+                _allow_non_fake_inputs=True,
+                record_module_stack=True,
+            )(static_state, *_padded_arg_leaves, *_kwarg_leaves_refaked)
     # Region transforms such as TBE replace sharded tables with views of their
     # group storage; drop local references before transforms run so shards can
     # be freed as each group is built.
-    del params, buffers
+    del params, buffers, static_state
+    if fake_mode.shape_env is not None:
+        insert_deferred_runtime_asserts(
+            gm_fwd, fake_mode.shape_env, "recir region trace"
+        )
+    gm_fwd.recompile()
 
     state_placeholders = [
         node for node in gm_fwd.graph.nodes if node.op == "placeholder"
@@ -628,8 +812,15 @@ def _apply_region_transforms(
     for node, fqn in zip(state_placeholders, traced_state_names):
         node.meta["fqn"] = fqn
 
-    for transform in transforms:
-        transform.transform_graph(gm_fwd, called_modules)
+    with _symbolic_shape_tracing(fake_mode):
+        for transform in transforms:
+            transform.transform_graph(gm_fwd, called_modules)
+
+    # Insert grad-mode switches after region transforms so transforms cannot
+    # move nodes across `_set_grad_enabled` boundaries and no-grad regions are
+    # preserved on outer replay.
+    _insert_grad_mode_transitions(gm_fwd)
+    gm_fwd.recompile()
 
     def _patched_forward(*args: Any, **kw: Any) -> Any:  # pyre-fixme[53]
         new_args, new_kw = _chain_inputs(args, kw)
@@ -640,8 +831,11 @@ def _apply_region_transforms(
         params_and_buffers = {name: current_state[name] for name in traced_state_names}
         arg_leaves = tree_flatten_spec(new_args, _padded_arg_spec)
         kw_leaves = tree_flatten_spec(new_kw, _padded_kwarg_spec) if new_kw else []
-        result = gm_fwd(params_and_buffers, *arg_leaves, *kw_leaves)
-        return result
+        prior_grad = torch.is_grad_enabled()
+        try:
+            return gm_fwd(params_and_buffers, *arg_leaves, *kw_leaves)
+        finally:
+            torch._C._set_grad_enabled(prior_grad)
 
     root_mod.forward = _patched_forward  # type: ignore[method-assign]
     try:

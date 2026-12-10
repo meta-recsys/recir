@@ -49,7 +49,12 @@ from recir.region_transforms import (
     RegionTransform,
     SparseEmbeddingTransform,
 )
-from recir.utils.compile import _enable_compile
+from recir.utils.compile import (
+    _backed_size_oblivious,
+    _enable_compile,
+    _static_fakes,
+    _symbolic_shape_tracing,
+)
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export.unflatten import _assign_attr, _AttrKind
@@ -97,12 +102,13 @@ def _make_trace_input_transform(
         )
         source = LocalSource(f"recir_batch_input_{input_index}")
         input_index += 1
-        return fake_mode.from_tensor(
-            arg,
-            static_shapes=False,
-            source=source,
-            symbolic_context=symbolic_context,
-        )
+        with _backed_size_oblivious():
+            return fake_mode.from_tensor(
+                arg,
+                static_shapes=False,
+                source=source,
+                symbolic_context=symbolic_context,
+            )
 
     def _get_full_batch_arg(arg: torch.Tensor) -> torch.Tensor:
         # Return the fake input untouched in two no-op cases:
@@ -282,7 +288,7 @@ def _discover_for_region_transforms(
             discovery_mode,
             func,
             *args,
-            modes=modes,
+            _modes=modes,
             **kwargs,
         )
     return _RegionDiscovery(called_modules=called_modules, modes=modes)
@@ -1286,7 +1292,10 @@ def _local_compile(  # noqa: C901 -- tracing transaction is intentionally cohesi
     ) -> Any:
         with ExitStack() as opt_stack:
             opt_stack.enter_context(
-                stateless._reparametrize_module(_mod, {**params, **buffers})
+                # Restore LIFO: aliased names would keep a traced value.
+                stateless._reparametrize_module(
+                    _mod, {**params, **buffers}, stack_weights=True
+                )
             )
             # Same treatment for tensors captured on objects ATTACHED to the
             # module (schedulers, controllers). _reparametrize_module swaps the
@@ -1343,7 +1352,16 @@ def _local_compile(  # noqa: C901 -- tracing transaction is intentionally cohesi
         if os.environ.get("RECIR_DETECT_ANOMALY", "0") == "1"
         else nullcontext()
     )
-    with fake_mode, _enable_compile(), _detect_anomaly_ctx:
+    # Without a ShapeEnv, make_fx's own fakes are already static.
+    trace_state = (params, buffers, named_states)
+    if fake_mode.shape_env is not None:
+        trace_state = _static_fakes(fake_mode, trace_state)
+    with (
+        fake_mode,
+        _enable_compile(),
+        _detect_anomaly_ctx,
+        _symbolic_shape_tracing(fake_mode),
+    ):
         # FIXME(@mrshenli): functionalization does not work for our use
         # case yet. Use explicit decompositions for foreach ops.
         # Remove this when the following issue is addressed.
@@ -1353,7 +1371,7 @@ def _local_compile(  # noqa: C901 -- tracing transaction is intentionally cohesi
             tracing_mode="fake",
             decomposition_table=SPMD_DECOMP_TABLE,  # type: ignore[arg-type]
             _allow_non_fake_inputs=False,
-        )(params, buffers, named_states, args, kwargs)
+        )(*trace_state, args, kwargs)
 
     _maybe_dump_fx_graph(gm)
 

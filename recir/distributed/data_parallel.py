@@ -454,7 +454,11 @@ def collectives_insertion(
     """Return a per-parameter transform that inserts DTensor collectives."""
 
     def _parametrize_fn(param: torch.Tensor) -> torch.Tensor:
-        if parallel_style == DataParallelStyle.FULLY_SHARD:
+        if not param.requires_grad:
+            # No gradient to average. The module keeps its own tensor, so
+            # in-place updates in forward (e.g. EMA state) reach the parameter.
+            return param
+        elif parallel_style == DataParallelStyle.FULLY_SHARD:
             dtensor = DTensor.from_local(param, mesh, [Shard(0)], run_check=False)
             full = dtensor.redistribute(mesh, [Replicate()])
             return full.to_local(grad_placements=[Partial("avg")])
@@ -1499,6 +1503,8 @@ def shard_params_and_states(
     shard_spec = DTensorSpec(mesh=mesh, placements=(Shard(0),))
     old_to_new: List[Tuple[torch.Tensor, torch.Tensor, DTensorSpec]] = []
     for old_param, fqns in _group_shared_parameters(params_buffers):
+        if isinstance(old_param, nn.Parameter) and not old_param.requires_grad:
+            continue
         if not _select_shared_parameter_group(old_param, fqns, shard_filter):
             continue
         sharded_keys.update(fqns)
@@ -2125,9 +2131,12 @@ def shard_params_by_plan(
         Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[int, int]]]
     ] = []
 
-    def should_shard(key: str, _tensor: torch.Tensor) -> bool:
+    def should_shard(key: str, tensor: torch.Tensor) -> bool:
         return key in embedding_fqns or (
             dense_style == DataParallelStyle.FULLY_SHARD
+            # A forward that updates a frozen parameter in place (e.g. EMA)
+            # would otherwise update a temporary all-gathered copy.
+            and not (isinstance(tensor, nn.Parameter) and not tensor.requires_grad)
             and (dense_shard_param_fqns is None or key in dense_shard_param_fqns)
         )
 

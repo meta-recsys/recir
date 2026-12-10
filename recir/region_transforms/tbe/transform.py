@@ -51,6 +51,7 @@ from recir.ops.fake.managed_collision import (
     mpzch_table_fqns,
 )
 from recir.region_transforms.base import RegionTransform
+from recir.region_transforms.core import _GRAD_ENABLED_META
 from recir.region_transforms.sparse_embedding import _is_mpzch_lookup
 from recir.region_transforms.tbe.collectives import _table_row_wise_group_names
 from recir.region_transforms.tbe.graph_rewrites import (
@@ -888,6 +889,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
                     (first_val.shape[0], len(sites) * int(first_val.shape[1])),
                     dtype=output_dtype,
                 )
+        grad_flags = [
+            site.output.meta[_GRAD_ENABLED_META]
+            for site in sites
+            if _GRAD_ENABLED_META in site.output.meta
+        ]
+        if grad_flags:
+            grouped_output.meta[_GRAD_ENABLED_META] = any(grad_flags)
         return insertion_target, grouped_output
 
     @classmethod

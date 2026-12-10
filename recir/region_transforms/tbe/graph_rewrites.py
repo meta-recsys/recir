@@ -25,6 +25,7 @@ from recir.region_transforms.sparse_embedding import (
     _is_mpzch_lookup,
     _is_mpzch_remap,
 )
+from recir.utils.compile import _backed_size_oblivious
 from recir.utils.graph import node_argument, pure_dtype_cast_target, set_node_argument
 from torch._guards import detect_fake_mode
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
@@ -528,7 +529,8 @@ def _inline_before(
     """
     values = [_tensor_value(node) for node in input_nodes]
     in_graph_env = detect_fake_mode(values) is not None
-    traced = make_fx(function, tracing_mode="symbolic")(*values)
+    with _backed_size_oblivious():
+        traced = make_fx(function, tracing_mode="symbolic")(*values)
     get_attrs = [node for node in traced.graph.nodes if node.op == "get_attr"]
     if get_attrs:
         inlined_name = "_recir_inlined"
@@ -562,7 +564,7 @@ def _refresh_value(node: fx.Node) -> None:
     fake_mode = detect_fake_mode(pytree.tree_leaves((args, kwargs)))
     if fake_mode is None:
         return
-    with fake_mode:
+    with fake_mode, _backed_size_oblivious():
         value = cast(Callable[..., Any], node.target)(*args, **kwargs)
     node.meta["val"] = value
     for user in node.users:

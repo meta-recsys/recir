@@ -38,12 +38,18 @@ from recir.pipeline_strategies import (
     sdd_pipeline_config,
     semi_sync_pipeline_config,
 )
+from recir.region_transforms.core import (
+    _GRAD_ENABLED_META,
+    _insert_grad_mode_transitions,
+    _record_grad_mode,
+)
 from recir.region_transforms.sparse_embedding import SparseEmbeddingTransform
 from recir.region_transforms.tbe.graph_rewrites import (
     _fused_unpooled_output_dtype,
     _LookupSite,
 )
 from recir.region_transforms.tbe_sparse_embedding import TBESparseEmbeddingTransform
+from recir.utils.compile import _backed_size_oblivious, _symbolic_shape_tracing
 from recir.utils.graph import node_argument, pure_dtype_cast_target
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -3068,3 +3074,163 @@ class FlatKJTDirectConsumptionTest(unittest.TestCase):
             gm(parameters[0], parameters[1], values, lengths),
             forward(parameters[0], parameters[1], values, lengths),
         )
+
+    def test_finalize_compiled_graph_keeps_zero_length_kjt_values_unguarded(
+        self,
+    ) -> None:
+        # Mirrors a weighted single-table EBC whose whole-KJT values flow
+        # directly into TBE routing during finalize_compiled_graph (after outer
+        # _symbolic_shape_tracing has exited). Without _backed_size_oblivious()
+        # in _inline_before / _refresh_value, is_contiguous() adds a `>= 2`
+        # guard on values' symbolic length, rejecting 0-ID and 1-ID batches.
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="score_tbl",
+                    embedding_dim=4,
+                    num_embeddings=16,
+                    feature_names=["f0"],
+                )
+            ],
+            is_weighted=True,
+        )
+        patch_ebc_for_tracing(ebc)
+        fqn = "embedding_bags.score_tbl.weight"
+        plan = EmbeddingShardingPlan(
+            sharding_map={fqn: EmbeddingShardingType.ROW_WISE},
+        )
+        mesh = _mock_mesh(2, rank=0)
+        transform = TBESparseEmbeddingTransform(
+            {fqn},
+            mesh,
+            embedding_plan=plan,
+            num_embeddings_map={fqn: 32},
+            forward_root_fqn="",
+        )
+        transform.prepare_after_shard(ebc, ())
+
+        values = torch.tensor([1, 3, 5, 7], dtype=torch.int64)
+        lengths = torch.tensor([2, 2], dtype=torch.int64)
+        weights = torch.tensor([0.5, 1.0, 0.25, 0.75], dtype=torch.float32)
+        with _backed_size_oblivious():
+            fake_mode, (fake_w,), (fake_vals, fake_lens, fake_wts) = (
+                _dynamic_fake_inputs(
+                    "score_kjt",
+                    (ebc.get_parameter(fqn),),
+                    (values, lengths, weights),
+                )
+            )
+        shape_env = fake_mode.shape_env
+        assert shape_env is not None
+
+        def forward_with_kjt(
+            table_w: torch.Tensor,
+            vals: torch.Tensor,
+            lens: torch.Tensor,
+            wts: torch.Tensor,
+        ) -> torch.Tensor:
+            with torch.nn.utils.stateless._reparametrize_module(ebc, {fqn: table_w}):
+                kjt = KeyedJaggedTensor(
+                    keys=["f0"],
+                    values=vals,
+                    lengths=lens,
+                    weights=wts,
+                    stride=lens.shape[0],
+                )
+                return ebc(kjt).values()
+
+        with fake_mode, _symbolic_shape_tracing(fake_mode):
+            gm = make_fx(
+                forward_with_kjt, tracing_mode="fake", _allow_non_fake_inputs=True
+            )(fake_w, fake_vals, fake_lens, fake_wts)
+        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+            OrderedDict({"": (ebc, (), {})})
+        )
+        transform.select_forward_root_fqns(called)
+        transform.transform_graph(gm, called)
+        gm.recompile()
+
+        def step(
+            vals: torch.Tensor, lens: torch.Tensor, wts: torch.Tensor
+        ) -> torch.Tensor:
+            out = gm(ebc.get_parameter(fqn), vals, lens, wts)
+            loss = out.sum()
+            loss.backward()
+            return loss.detach()
+
+        with (
+            patch(
+                "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+                return_value=False,
+            ),
+            fake_mode,
+            _symbolic_shape_tracing(fake_mode),
+        ):
+            joint = make_fx(step, tracing_mode="fake", _allow_non_fake_inputs=True)(
+                fake_vals, fake_lens, fake_wts
+            )
+
+        # finalize_compiled_graph runs OUTSIDE _symbolic_shape_tracing, as in
+        # production compilation.
+        transform.finalize_compiled_graph(joint)
+
+        vals_sym = next(
+            iter(cast(torch.SymInt, fake_vals.shape[0]).node.expr.free_symbols)
+        )
+        lens_sym = next(
+            iter(cast(torch.SymInt, fake_lens.shape[0]).node.expr.free_symbols)
+        )
+        wts_sym = next(
+            iter(cast(torch.SymInt, fake_wts.shape[0]).node.expr.free_symbols)
+        )
+        vals_range = shape_env.var_to_range[cast(Any, vals_sym)]
+        self.assertEqual(
+            vals_range.lower,
+            0,
+            f"finalize_compiled_graph narrowed {vals_sym} range to {vals_range}",
+        )
+        for test_vals in (0, 1):
+            subs = {vals_sym: test_vals, wts_sym: test_vals, lens_sym: 2}
+            for guard in shape_env.guards:
+                expr = guard.expr
+                if expr.free_symbols <= set(subs):
+                    self.assertNotEqual(
+                        expr.subs(list(subs.items())),
+                        False,
+                        f"Guard {expr} rejects values length {test_vals}",
+                    )
+
+    def test_tbe_lookup_after_no_grad_propagates_grad_enabled_meta(self) -> None:
+        model = _OneTableBagModel()
+        inputs = (torch.tensor([1, 2, 3]), torch.tensor([0, 2, 3]))
+
+        def forward(
+            weight: torch.Tensor, ids: torch.Tensor, offsets: torch.Tensor
+        ) -> torch.Tensor:
+            with torch.no_grad():
+                ids_prep = ids + 0
+            return torch.nn.functional.embedding_bag(
+                ids_prep, weight, offsets, mode="sum", include_last_offset=True
+            )
+
+        with _record_grad_mode():
+            gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+                model.table.weight, *inputs
+            )
+        _apply_tbe_transform(model, gm, {"table.weight"})
+        _insert_grad_mode_transitions(gm)
+        gm.recompile()
+
+        group_calls = [n for n in gm.graph.nodes if n.op == "call_module"]
+        self.assertEqual(len(group_calls), 1)
+        self.assertTrue(group_calls[0].meta.get(_GRAD_ENABLED_META))
+        # Ensure `_set_grad_enabled` re-enables grad before the TBE group call.
+        nodes = list(gm.graph.nodes)
+        call_idx = nodes.index(group_calls[0])
+        switches_before = [
+            n
+            for n in nodes[:call_idx]
+            if n.op == "call_function" and n.target is torch._C._set_grad_enabled
+        ]
+        self.assertGreaterEqual(len(switches_before), 2)
+        self.assertIsNot(switches_before[-1].args[0], False)
