@@ -135,8 +135,9 @@ class TBEGroupRouter:
             raise RuntimeError("TBE feature indices must be FX nodes.")
         feature_nodes = tuple(cast(fx.Node, raw) for raw in raw_features)
         feature_count = len(group.sites)
+        dedup = self.use_index_dedup and not group.already_deduped
         route_input_nodes = feature_nodes
-        if self.use_index_dedup:
+        if dedup:
             # Citrine C3: materialize static metadata directly on its runtime device.
             hash_size_cumsum = torch.tensor(
                 group.hash_size_cumsum,
@@ -179,7 +180,7 @@ class TBEGroupRouter:
                 num_embeddings=tuple(site.global_rows for site in group.sites),
                 group_name=self.group_name,
                 world_size=self.world_size,
-                use_index_dedup=self.use_index_dedup,
+                use_index_dedup=dedup,
                 segments_per_feature=self.segments_per_feature,
             ),
             route_input_nodes,
@@ -254,7 +255,7 @@ class TBEGroupRouter:
             ),
         )
         lookup_nodes.update(returned_nodes)
-        if self.use_index_dedup:
+        if dedup:
             with gm.graph.inserting_before(split_node):
                 returned_output = gm.graph.call_function(
                     torch.ops.aten.index_select.default,
@@ -271,7 +272,7 @@ class TBEGroupRouter:
             forward,
             group,
             bucketize_permute,
-            reverse_indices,
+            reverse_indices if dedup else None,
             receive_recat,
             received_lengths,
             cpu_splits,
@@ -518,12 +519,21 @@ class TBEGroupRouter:
         forward: fx.Node,
         group: _CompiledGroup,
         bucketize_permute: fx.Node,
-        reverse_indices: fx.Node,
+        reverse_indices: fx.Node | None,
         receive_recat: fx.Node,
         received_lengths: fx.Node,
         cpu_splits: fx.Node,
     ) -> None:
         backward, grad_output = self._tbe_backward_and_gradient(gm, forward)
+        inputs: tuple[fx.Node, ...] = (
+            grad_output,
+            bucketize_permute,
+            receive_recat,
+            received_lengths,
+            cpu_splits,
+        )
+        if reverse_indices is not None:
+            inputs = (*inputs, reverse_indices)
         packed_grad, _ = _inline_before(
             gm,
             backward,
@@ -531,15 +541,7 @@ class TBEGroupRouter:
                 route_row_wise_gradients_grouped,
                 group_name=self.group_name,
                 world_size=self.world_size,
-                use_index_dedup=self.use_index_dedup,
             ),
-            (
-                grad_output,
-                bucketize_permute,
-                reverse_indices,
-                receive_recat,
-                received_lengths,
-                cpu_splits,
-            ),
+            inputs,
         )
         set_node_argument(backward, "grad_output", packed_grad)

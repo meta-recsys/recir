@@ -23,7 +23,7 @@ from recir.region_transforms.sparse_embedding import (
     _is_mpzch_lookup,
     _is_mpzch_remap,
 )
-from recir.utils.graph import node_argument, pure_dtype_cast_target
+from recir.utils.graph import node_argument, pure_dtype_cast_target, set_node_argument
 from torch._guards import detect_fake_mode
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.utils import _pytree as pytree
@@ -103,6 +103,10 @@ class _CompiledGroup:
     handle: int
     # For a group of MPZCH tables, each feature's bucket count.
     mpzch_buckets: tuple[int, ...] | None = None
+    # True when every feature in an unpooled group looks up a distinct table
+    # using already-unique IDs (e.g. from single-table packed EC dedup), so
+    # routing can skip a redundant second dedup pass.
+    already_deduped: bool = False
 
 
 def _tensor_value(node: fx.Node) -> torch.Tensor:
@@ -313,6 +317,38 @@ def _raise_on_split_tables(groups: Iterable[Sequence[_LookupSite]]) -> None:
         )
 
 
+def _single_table_dedup_source(node: fx.Node) -> fx.Node | None:
+    """Return the ``recir::dedup_sparse_features`` node if ``node`` is its
+    unique-IDs output for a single table (``hash_size_offset`` length 2 when
+    known), else None."""
+    if node.target != operator.getitem or len(node.args) < 2 or node.args[1] != 1:
+        return None
+    source = node.args[0]
+    if (
+        not isinstance(source, fx.Node)
+        or not isinstance(source.target, torch._ops.OpOverload)
+        or source.target.name() != "recir::dedup_sparse_features"
+    ):
+        return None
+    hash_size_offset = node_argument(source, "hash_size_offset")
+    if isinstance(hash_size_offset, fx.Node):
+        val = hash_size_offset.meta.get("val")
+        if isinstance(val, torch.Tensor) and val.shape != (2,):
+            return None
+    return source
+
+
+def _sites_already_deduped(sites: Sequence[_LookupSite]) -> bool:
+    """Whether every site in an unpooled group looks up a distinct table with
+    IDs already deduplicated by its own single-table ``dedup_sparse_features``."""
+    if not sites or any(site.pooling != "none" for site in sites):
+        return False
+    if len({site.fqn for site in sites}) != len(sites):
+        return False
+    sources = [_single_table_dedup_source(site.indices) for site in sites]
+    return all(src is not None for src in sources) and len(set(sources)) == len(sites)
+
+
 def _lookup_site_from_node(
     node: fx.Node,
     weight_nodes: dict[fx.Node, str],
@@ -459,3 +495,110 @@ def _rewrite_relevant_kjt_permutations(
         replacement.meta = dict(node.meta)
         node.replace_all_uses_with(replacement)
         gm.graph.erase_node(node)
+
+
+def _flat_slice_span(
+    node: fx.Node, bases: set[fx.Node]
+) -> tuple[fx.Node, int, int, int] | None:
+    if node.op != "call_function" or node.target != torch.ops.aten.slice.Tensor:
+        return None
+    base = node_argument(node, "self")
+    if not isinstance(base, fx.Node) or base not in bases:
+        return None
+    val = base.meta.get("val")
+    if (
+        not isinstance(val, torch.Tensor)
+        or val.dim() != 2
+        or not isinstance(val.shape[1], int)
+    ):
+        return None
+    width = val.shape[1]
+    if node_argument(node, "dim") not in (1, -1) or node_argument(node, "step") != 1:
+        return None
+    start = node_argument(node, "start")
+    end = node_argument(node, "end")
+    start = 0 if start is None else start
+    end = width if end is None else end
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+        or start < 0
+        or end < 0
+    ):
+        return None
+    clamped_end = min(end, width)
+    return (base, start, clamped_end, width) if clamped_end >= start else None
+
+
+def _coalesce_one_cat(gm: fx.GraphModule, node: fx.Node, bases: set[fx.Node]) -> bool:
+    raw_inputs = node_argument(node, "tensors")
+    if not isinstance(raw_inputs, (list, tuple)) or not raw_inputs:
+        return False
+    runs: list[tuple[list[fx.Node], tuple[fx.Node, int, int, int] | None]] = []
+    for raw in raw_inputs:
+        if not isinstance(raw, fx.Node):
+            return False
+        span = _flat_slice_span(raw, bases)
+        prev = runs[-1][1] if runs else None
+        if span and prev and prev[0] is span[0] and prev[2] == span[1]:
+            runs[-1][0].append(raw)
+            runs[-1] = (runs[-1][0], (prev[0], prev[1], span[2], prev[3]))
+        else:
+            runs.append(([raw], span))
+
+    s0 = runs[0][1] if len(runs) == 1 else None
+    can_erase = (
+        s0 is not None
+        and s0[1] == 0
+        and s0[2] == s0[3]
+        and set(s0[0].users) <= set(runs[0][0])
+        and all(len(s.users) == 1 for s in runs[0][0])
+    )
+    if not can_erase and not any(len(ns) > 1 for ns, _ in runs):
+        return False
+
+    coalesced: list[fx.Node] = []
+    maybe_dead: list[fx.Node] = []
+    with gm.graph.inserting_before(node):
+        for run_nodes, span in runs:
+            if span is None:
+                coalesced.extend(run_nodes)
+            elif span[1] == 0 and span[2] == span[3]:
+                coalesced.append(span[0])
+                maybe_dead.extend(run_nodes)
+            elif len(run_nodes) > 1:
+                base, start, end, _ = span
+                merged = gm.graph.call_function(
+                    torch.ops.aten.slice.Tensor, args=(base, 1, start, end)
+                )
+                if isinstance(base_val := base.meta.get("val"), torch.Tensor):
+                    _set_value(merged, base_val[:, start:end])
+                coalesced.append(merged)
+                maybe_dead.extend(run_nodes)
+            else:
+                coalesced.extend(run_nodes)
+
+    if can_erase:
+        node.replace_all_uses_with(coalesced[0])
+        gm.graph.erase_node(node)
+    else:
+        set_node_argument(node, "tensors", coalesced)
+    for old_slice in maybe_dead:
+        if not old_slice.users:
+            gm.graph.erase_node(old_slice)
+    return True
+
+
+def _coalesce_flat_output_cats(gm: fx.GraphModule, bases: set[fx.Node]) -> int:
+    """Collapse contiguous dim-1 slices of flat TBE outputs inside ``aten.cat``."""
+    if not bases:
+        return 0
+    return sum(
+        _coalesce_one_cat(gm, node, bases)
+        for node in tuple(gm.graph.nodes)
+        if node.op == "call_function"
+        and node.target == torch.ops.aten.cat.default
+        and node_argument(node, "dim") in (1, -1)
+    )
