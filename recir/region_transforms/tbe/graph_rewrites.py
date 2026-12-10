@@ -19,6 +19,8 @@ from functorch import make_fx
 from recir.embedding.tbe.ops import get_permute_2d_sparse_data_op
 from recir.region_transforms.sparse_embedding import (
     _embedding_bag_mode,
+    _EMBEDDING_BAG_OPS,
+    _is_mpzch_lookup,
     _is_mpzch_remap,
 )
 from recir.utils.graph import node_argument, pure_dtype_cast_target
@@ -97,6 +99,8 @@ class _CompiledGroup:
     is_pooled: bool
     # The ranks holding the group's rows, each a `row_block` of every table.
     ranks: range
+    # The `LocalTBEGroup` handle that the group's `recir::tbe_forward` takes.
+    handle: int
     # For a group of MPZCH tables, each feature's bucket count.
     mpzch_buckets: tuple[int, ...] | None = None
 
@@ -239,8 +243,9 @@ def _bag_source(offsets: fx.Node) -> fx.Node:
 
 
 def _mpzch_remap(ids: fx.Node) -> fx.Node | None:
-    """``ids`` if a ``recir::mpzch_remap`` call returns them."""
-    return ids if _is_mpzch_remap(ids) else None
+    """``ids`` if a ``recir::mpzch_remap`` or ``recir::mpzch_lookup`` call
+    returns them."""
+    return ids if _is_mpzch_remap(ids) or _is_mpzch_lookup(ids) else None
 
 
 def _site_lookup(site: _LookupSite) -> fx.Node:
@@ -266,7 +271,29 @@ def _site_remaps(sites: Sequence[_LookupSite]) -> list[fx.Node] | None:
                 f"RecIR's TBE group remaps the IDs of MPZCH table {site.fqn!r}, so "
                 "nothing but its lookup may read its remap."
             )
+    if len({_is_mpzch_lookup(cast(fx.Node, remap)) for remap in remaps}) > 1:
+        raise RuntimeError("A TBE group mixed MPZCH remaps and read-only lookups.")
     return cast(list[fx.Node], remaps)
+
+
+def _replaced_remaps(sites: Sequence[_LookupSite]) -> list[tuple[fx.Node, fx.Node]]:
+    """Each MPZCH lookup of ``sites`` and the remap of its IDs, which a group
+    replaces."""
+    return [
+        (_site_lookup(site), remap)
+        for site in sites
+        if (remap := _mpzch_remap(site.indices)) is not None
+    ]
+
+
+def _erase_remaps(
+    gm: fx.GraphModule, replaced: Iterable[tuple[fx.Node, fx.Node]]
+) -> None:
+    """Erase each replaced lookup of an MPZCH table and its remap: a remap that
+    mutates state would survive dead code elimination."""
+    for lookup, remap in replaced:
+        gm.graph.erase_node(lookup)
+        gm.graph.erase_node(remap)
 
 
 def _raise_on_split_tables(groups: Iterable[Sequence[_LookupSite]]) -> None:
@@ -300,7 +327,7 @@ def _lookup_site_from_node(
         if not isinstance(indices, fx.Node) or len(indices.meta["val"].shape) != 1:
             raise ValueError("TBE sparse transform requires one-dimensional IDs.")
         return _LookupSite(node, indices, weight_nodes[root])
-    if node.target != torch.ops.aten._embedding_bag.default:
+    if node.target not in _EMBEDDING_BAG_OPS:
         return None
 
     root = _resolve_weight_placeholder(node_argument(node, "weight"), weight_nodes)

@@ -1312,10 +1312,12 @@ class HybridParallel(ParallelMode):
     Dense parameters use FSDP or DDP (controlled by ``dense_style``).
     Embedding parameters are sharded according to ``embedding_plan``
     (e.g., row-wise sharding splits the vocabulary across ranks).
-    ``sparse_transform_factory`` configures the training transform, which may
-    own embedding optimizer state and rewrite backward. Forward-only eval /
-    inference graphs instead reuse the module's existing tables and apply the
-    built-in forward-only sparse transform.
+    ``sparse_transform_factory`` builds every graph's sparse transform. A
+    training graph's transform may own embedding optimizer state and rewrite
+    backward; a forward-only eval / inference graph, traced after the training
+    graphs, gets the factory's transform without optimizers. Without a factory,
+    graphs apply the built-in sparse transform, forward-only for graphs without
+    optimizers, which reuses the module's existing tables.
 
     Example::
 
