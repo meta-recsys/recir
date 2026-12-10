@@ -613,6 +613,10 @@ def _apply_region_transforms(
             _allow_non_fake_inputs=True,
             record_module_stack=True,
         )({**params, **buffers}, *_padded_arg_leaves, *_kwarg_leaves_refaked)
+    # Region transforms such as TBE replace sharded tables with views of their
+    # group storage; drop local references before transforms run so shards can
+    # be freed as each group is built.
+    del params, buffers
 
     state_placeholders = [
         node for node in gm_fwd.graph.nodes if node.op == "placeholder"

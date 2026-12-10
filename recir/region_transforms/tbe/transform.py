@@ -23,7 +23,7 @@ from __future__ import annotations
 import operator
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import Any, cast
 
@@ -54,6 +54,7 @@ from recir.region_transforms.sparse_embedding import _is_mpzch_lookup
 from recir.region_transforms.tbe.collectives import _table_row_wise_group_names
 from recir.region_transforms.tbe.graph_rewrites import (
     _bag_source,
+    _coalesce_flat_output_cats,
     _CompiledGroup,
     _erase_remaps,
     _FeatureSite,
@@ -70,6 +71,7 @@ from recir.region_transforms.tbe.graph_rewrites import (
     _rewrite_relevant_kjt_permutations,
     _set_value,
     _site_remaps,
+    _sites_already_deduped,
     _tensor_value,
 )
 from recir.region_transforms.tbe.router import TBEGroupRouter
@@ -157,6 +159,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         segments_per_feature: int = 128,
         use_index_dedup: bool = True,
         forward_root_fqn: str | None = None,
+        use_experimental_tbe: bool = False,
     ) -> None:
         """``forward_root_fqn``: the called module whose forward is re-traced
         and rewritten (it must own every TBE table; ``""`` is the root module).
@@ -197,6 +200,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         self._forward_root_fqn: str | None = None
         self._segments_per_feature: int = segments_per_feature
         self._use_index_dedup: bool = use_index_dedup
+        self._use_experimental_tbe: bool = use_experimental_tbe
         self._mpzch: dict[str, LocalMPZCHTable] = {}
         for fqn in self._source_fqns:
             self._row_ranks(fqn)
@@ -487,6 +491,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             self._bind_training_groups(gm, sites, self._training_groups)
         else:
             self._rewrite_compatible_groups(gm, sites)
+        self._collapse_pooled_cats(gm)
         gm.graph.eliminate_dead_code()
         gm.graph.lint()
         gm.recompile()
@@ -598,6 +603,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             graph_name,
             sites,
             is_pooled,
+            output_dtype,
         )
         # The group remaps instead.
         replaced_remaps = _replaced_remaps(sites)
@@ -653,7 +659,11 @@ class TBESparseEmbeddingTransform(RegionTransform):
             graph_name = f"_recir_tbe_group_{group_index}"
             gm.add_submodule(graph_name, group)
             insertion_target, grouped_output = self._insert_group_call(
-                gm, graph_name, group_sites, group.pooling_mode != "none"
+                gm,
+                graph_name,
+                group_sites,
+                group.pooling_mode != "none",
+                group.output_dtype,
             )
             replaced_remaps = _replaced_remaps(group_sites)
             self._replace_group_outputs(
@@ -741,6 +751,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 output_dtype=output_dtype,
                 cache_load_factor=cache_params.load_factor,
                 cache_algorithm=cache_params.algorithm,
+                use_experimental_tbe=self._use_experimental_tbe,
             )
             local_tbe.load_table_weights(source_weights)
         return table_fqns, local_tbe
@@ -776,6 +787,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
         graph_name: str,
         sites: Sequence[_LookupSite],
         is_pooled: bool,
+        output_dtype: torch.dtype,
     ) -> tuple[fx.Node, fx.Node]:
         node_positions = {node: index for index, node in enumerate(gm.graph.nodes)}
         insertion_target = min(
@@ -817,13 +829,34 @@ class TBESparseEmbeddingTransform(RegionTransform):
                         indices,
                         tuple(cast(fx.Node, site.offsets) for site in sites),
                     ),
-                    kwargs=kwargs,
+                    kwargs={**kwargs, "return_flat": True},
+                )
+                first_val = _tensor_value(sites[0].output)
+                grouped_output.meta["val"] = first_val.new_empty(
+                    (first_val.shape[0], len(sites) * int(first_val.shape[1])),
+                    dtype=output_dtype,
                 )
             else:
                 grouped_output = gm.graph.call_module(
                     graph_name, args=(indices,), kwargs=kwargs
                 )
         return insertion_target, grouped_output
+
+    @classmethod
+    def _collapse_pooled_cats(cls, gm: fx.GraphModule) -> None:
+        """Coalesce contiguous unit-step dim-1 slices of 2D pooled TBE outputs
+        inside ``aten.cat(..., dim=1)`` (and erase the cat when one group
+        covers all columns in order)."""
+        pooled_outputs = {
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_module"
+            and isinstance(
+                sub := gm.get_submodule(cast(str, node.target)), LocalTBEGroup
+            )
+            and sub.pooling_mode != "none"
+        }
+        _coalesce_flat_output_cats(gm, pooled_outputs)
 
     def _replace_group_outputs(
         self,
@@ -858,9 +891,21 @@ class TBESparseEmbeddingTransform(RegionTransform):
     ) -> fx.Node:
         site_value = _tensor_value(site.output)
         with gm.graph.inserting_before(insertion_target):
-            output = gm.graph.call_function(
-                operator.getitem, args=(grouped_output, feature_index)
-            )
+            if site.pooling == "none":
+                output = gm.graph.call_function(
+                    operator.getitem, args=(grouped_output, feature_index)
+                )
+            else:
+                dim = int(site_value.shape[1])
+                output = gm.graph.call_function(
+                    torch.ops.aten.slice.Tensor,
+                    args=(
+                        grouped_output,
+                        1,
+                        feature_index * dim,
+                        (feature_index + 1) * dim,
+                    ),
+                )
             output.meta = dict(site.output.meta)
         if site_value.dtype != output_dtype:
             _set_value(output, site_value.to(output_dtype))
@@ -892,6 +937,7 @@ class TBESparseEmbeddingTransform(RegionTransform):
             ranks=self._row_ranks(sites[0].fqn),
             handle=group._recir_handle,
             mpzch_buckets=group.mpzch_buckets,
+            already_deduped=_sites_already_deduped(sites),
         )
 
     def _dedup_hash_size_cumsum(
@@ -1005,6 +1051,13 @@ class TBESparseEmbeddingTransform(RegionTransform):
                 checkpoint_parameter,
                 checkpoint_state,
             )
+            if checkpoint_parameter is not None:
+                # Drop references to the copied shard and its old optimizer
+                # state so setup does not keep both the shards and every
+                # group's storage live at once.
+                self._table_states[fqn] = replace(
+                    state, parameter=checkpoint_parameter, optimizer_state=None
+                )
         module = self.mod
         if module is None:
             raise RuntimeError("prepare_after_shard must set the source module.")

@@ -6,8 +6,10 @@
 
 # pyre-strict
 
+import gc
 import operator
 import unittest
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from copy import deepcopy
@@ -350,10 +352,9 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         for op_name in (
             "bucketize_sparse_features",
             "dedup_sparse_features",
-            "permute_sparse_data_1d",
             "permute_2d_sparse_data",
             "permute_sparse_data_2d",
-            "pooled_source_to_feature_permute",
+            "pooled_sources_to_features",
             "tbe_forward",
             "tbe_backward_update",
         ):
@@ -374,19 +375,6 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             torch.tensor([[2, 0], [1, 2]], dtype=torch.int64),
         )
         torch.testing.assert_close(actual_values, torch.tensor([20, 21, 10, 11, 12]))
-
-    def test_permute_sparse_data_1d_preserves_variable_segments(self) -> None:
-        lengths = torch.tensor([1, 2, 0], dtype=torch.int64)
-        values = torch.tensor([10, 20, 21], dtype=torch.int64)
-
-        actual_lengths, actual_values = torch.ops.recir.permute_sparse_data_1d(
-            torch.tensor([1, 0, 2], dtype=torch.int32),
-            lengths,
-            values,
-        )
-
-        torch.testing.assert_close(actual_lengths, torch.tensor([2, 1, 0]))
-        torch.testing.assert_close(actual_values, torch.tensor([20, 21, 10]))
 
     def test_permute_2d_sparse_data_derives_stride_from_lengths(self) -> None:
         lengths = torch.tensor([1, 0, 2, 1, 0, 2], dtype=torch.int64)
@@ -448,32 +436,101 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
                 0,
             )
 
-    def test_pooled_permutation_handles_uneven_rank_batches(
+    def test_pooled_sources_to_features_handles_uniform_uneven_and_empty_batches(
         self,
     ) -> None:
-        source_major_lengths = torch.empty(6, dtype=torch.int64)
-
-        actual = torch.ops.recir.pooled_source_to_feature_permute(
-            source_major_lengths,
-            torch.tensor([2, 1], dtype=torch.int64),
+        # 4 ranks on 2 nodes of 2: (local_rank, node) source order is [0, 2, 1, 3].
+        # Uniform batch B=1, 2 features -> 2D static row permute path.
+        lengths = torch.tensor([1, 0, 2, 1, 0, 1, 1, 2], dtype=torch.int64)
+        values = torch.tensor([10, 20, 21, 30, 40, 50, 60, 61], dtype=torch.int64)
+        weights = values.float() * 0.5
+        bags_uniform = torch.tensor([1, 1, 1, 1], dtype=torch.int64)
+        out_len, out_val, out_w = torch.ops.recir.pooled_sources_to_features(
+            lengths,
+            values,
+            bags_uniform,
+            bags_uniform,
             2,
             2,
+            weights,
         )
-
+        # Feature 0 from sources [0, 2, 1, 3], then Feature 1 from [0, 2, 1, 3].
         torch.testing.assert_close(
-            actual,
-            torch.tensor([0, 1, 4, 2, 3, 5], dtype=torch.int64),
+            out_len, torch.tensor([1, 0, 2, 1, 0, 1, 1, 2], dtype=torch.int64)
         )
+        torch.testing.assert_close(
+            out_val,
+            torch.tensor([10, 20, 21, 50, 40, 30, 60, 61], dtype=torch.int64),
+        )
+        assert out_w is not None
+        torch.testing.assert_close(out_w, out_val.float() * 0.5)
 
-    def test_pooled_permutation_handles_non_owner_empty_input(self) -> None:
-        actual = torch.ops.recir.pooled_source_to_feature_permute(
+        # Uneven batch [2, 1], 2 features, 1 node -> per-bag 1D permute path.
+        uneven_len = torch.tensor([1, 0, 2, 1, 1, 0], dtype=torch.int64)
+        uneven_val = torch.tensor([10, 20, 21, 30, 40], dtype=torch.int64)
+        bags_uneven = torch.tensor([2, 1], dtype=torch.int64)
+        u_len, u_val, u_w = torch.ops.recir.pooled_sources_to_features(
+            uneven_len,
+            uneven_val,
+            bags_uneven,
+            bags_uneven,
+            2,
+            2,
+        )
+        torch.testing.assert_close(
+            u_len, torch.tensor([1, 0, 1, 2, 1, 0], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            u_val, torch.tensor([10, 40, 20, 21, 30], dtype=torch.int64)
+        )
+        self.assertIsNone(u_w)
+
+        # Empty non-owner ranks return empty tensors without error.
+        bags_empty = torch.zeros(4, dtype=torch.int64)
+        e_len, e_val, e_w = torch.ops.recir.pooled_sources_to_features(
             torch.empty(0, dtype=torch.int64),
-            torch.zeros(2, dtype=torch.int64),
+            torch.empty(0, dtype=torch.int64),
+            bags_empty,
+            bags_empty,
             2,
             2,
+            torch.empty(0, dtype=torch.float32),
         )
+        self.assertEqual((e_len.numel(), e_val.numel()), (0, 0))
+        assert e_w is not None
+        self.assertEqual(e_w.numel(), 0)
 
-        self.assertEqual(actual.shape, torch.Size((0,)))
+    def test_pooled_permutation_rejects_invalid_local_size(self) -> None:
+        zeros = torch.zeros(4, dtype=torch.int64)
+        for bad_local_size in (0, -1, 3):
+            with self.assertRaisesRegex(ValueError, "local_size"):
+                torch.ops.recir.pooled_sources_to_features(
+                    torch.empty(0, dtype=torch.int64),
+                    torch.empty(0, dtype=torch.int64),
+                    zeros,
+                    zeros,
+                    2,
+                    bad_local_size,
+                )
+
+    def test_pooled_sources_to_features_uniform_2d_multi_bag_stride(self) -> None:
+        # 2 sources (1 node of 2), 2 features, B=2 bags/source (stride=2 > 1).
+        # Source 0: f0=[1, 0], f1=[0, 2]; Source 1: f0=[2, 1], f1=[1, 0].
+        lengths = torch.tensor([1, 0, 0, 2, 2, 1, 1, 0], dtype=torch.int64)
+        values = torch.tensor([10, 20, 21, 30, 31, 40, 50], dtype=torch.int64)
+        bags = torch.tensor([2, 2], dtype=torch.int64)
+        out_len, out_val, out_w = torch.ops.recir.pooled_sources_to_features(
+            lengths, values, bags, bags, 2, 2
+        )
+        # Feature 0: s0=[1, 0], s1=[2, 1]; Feature 1: s0=[0, 2], s1=[1, 0].
+        torch.testing.assert_close(
+            out_len, torch.tensor([1, 0, 2, 1, 0, 2, 1, 0], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            out_val,
+            torch.tensor([10, 30, 31, 40, 20, 21, 50], dtype=torch.int64),
+        )
+        self.assertIsNone(out_w)
 
     def _transform(
         self,
@@ -1213,6 +1270,68 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             atol=1e-5,
             rtol=1e-5,
         )
+        # Single pooled group covers the EBC output directly: no output slice/cat.
+        self.assertEqual(
+            [
+                node
+                for node in gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.cat.default
+                )
+                if len(node.args) >= 2 and node.args[1] in (1, -1)
+            ],
+            [],
+        )
+        self.assertEqual(
+            gm.graph.find_nodes(op="call_function", target=torch.ops.aten.slice.Tensor),
+            [],
+        )
+
+    def test_pooled_cat_collapse_preserves_dense_3d_and_strided_cats(self) -> None:
+        class _ModelWithDenseCats(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ebc = EmbeddingBagCollection(
+                    tables=[
+                        EmbeddingBagConfig(
+                            name="t0",
+                            embedding_dim=4,
+                            num_embeddings=8,
+                            feature_names=["f0", "f1"],
+                            pooling=PoolingType.SUM,
+                        )
+                    ],
+                    device=torch.device("cpu"),
+                )
+
+            def forward(
+                self,
+                values: torch.Tensor,
+                lengths: torch.Tensor,
+                x3d: torch.Tensor,
+                x2d: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                pooled = self.ebc(
+                    KeyedJaggedTensor(keys=["f0", "f1"], values=values, lengths=lengths)
+                ).values()
+                # 3D dim=-1 cat on dim-1 slices, and strided dim-1 slices.
+                cat_3d = torch.cat((x3d[:, 0:2], x3d[:, 2:4]), dim=-1)
+                cat_strided = torch.cat((x2d[:, 0:4:2], x2d[:, 4:8:2]), dim=1)
+                return pooled, cat_3d, cat_strided
+
+        torch.manual_seed(0)
+        model = _ModelWithDenseCats()
+        inputs = (
+            torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1], dtype=torch.int64),
+            torch.randn(2, 4, 3),
+            torch.randn(2, 8),
+        )
+        expected = model(*inputs)
+        gm, weights = self._transform_bag_model(model, inputs)
+        actual = gm(*weights, *inputs)
+        for act, exp in zip(actual, expected, strict=True):
+            self.assertEqual(act.shape, exp.shape)
+            torch.testing.assert_close(act, exp)
 
     def test_ebc_called_on_two_kjts_is_refused(self) -> None:
         # Each call's group would train its own copy of the table.
@@ -1230,6 +1349,42 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         for shared_offsets in (True, False):
             with self.subTest(shared_offsets=shared_offsets):
                 self._check_bare_pooled_lookups(shared_offsets)
+
+    def test_transform_drops_each_shard_once_its_group_holds_the_rows(self) -> None:
+        """Replacing a table shard with a view of TBE storage must release the
+        original shard immediately so setup memory does not double."""
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["feature"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+        patch_ebc_for_tracing(ebc)
+        ((fqn, shard),) = ebc.named_parameters()
+        dropped = weakref.ref(shard)
+
+        def forward(*inputs: torch.Tensor) -> torch.Tensor:
+            features = KeyedJaggedTensor(
+                keys=["feature"], values=inputs[1], lengths=inputs[2]
+            )
+            return torch.func.functional_call(
+                ebc, {fqn: inputs[0]}, (features,)
+            ).values()
+
+        gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            shard, torch.tensor([1, 2]), torch.tensor([1, 1])
+        )
+        del shard
+        _apply_tbe_transform(ebc, gm, {fqn}, num_embeddings_map={fqn: 8})
+        gc.collect()
+
+        self.assertIsNone(dropped())
 
     def _check_bare_pooled_lookups(self, shared_offsets: bool) -> None:
         model = _TwoTableModel()
@@ -1355,7 +1510,8 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         offsets = forward_nodes[0].args[6]
         if not isinstance(offsets, fx.Node):
             raise AssertionError(f"Expected FX offsets node, got {type(offsets)}.")
-        self.assertEqual(offsets.meta["val"].shape, (17,))
+        # 2 features * 2 ranks * received_segments(4, 2) + 1 = 9
+        self.assertEqual(offsets.meta["val"].shape, (9,))
         self.assertEqual(
             sum("recir.tbe_backward_update" in target for target in targets),
             1,
@@ -1479,7 +1635,7 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             if not isinstance(lengths, fx.Node):
                 raise AssertionError(f"Expected FX lengths node, got {type(lengths)}.")
             self.assertEqual(len(lengths.meta["val"].shape), 2)
-            self.assertEqual(lengths.meta["val"].shape[1], 4)
+            self.assertEqual(lengths.meta["val"].shape[1], 2)
         self.assertFalse(any("aten.argsort" in target for target in targets))
         self.assertFalse(
             any("embedding_dense_backward" in target for target in targets)
@@ -1866,6 +2022,30 @@ class OutputDtypeFusionTest(unittest.TestCase):
             and value.is_floating_point()
         ]
         self.assertEqual(exchanged, [torch.bfloat16] * 2)
+        # Packed EC IDs are already deduplicated per table, so routing must not
+        # run a second dedup / index_select / index_add even with
+        # `use_index_dedup=True`.
+        self.assertEqual(
+            len(
+                joint.graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.recir.dedup_sparse_features.default,
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            joint.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            ),
+            [],
+        )
+        self.assertEqual(
+            joint.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_add.default
+            ),
+            [],
+        )
 
     def test_unpooled_narrowing_cast_fuses_without_dedup_op(self) -> None:
         # Generic cast fusion applies to any unpooled lookup (no packed-EC op

@@ -887,6 +887,8 @@ def trace(
         prepared.params_and_buffers,
         prepared.optimizers,
     )
+    # See `_trace_graphs`.
+    prepared.params_and_buffers.clear()
     return _finish_data_parallel_trace(prepared, actually_sharded_fqns)
 
 
@@ -931,13 +933,14 @@ def _trace_graphs(specs: Sequence[_GraphSpec]) -> list[_TraceResult]:
             canonical_preparation.params_and_buffers,
             all_optimizers,
         )
-        canonical_state = canonical_preparation.params_and_buffers
+        # Region transforms such as TBE replace sharded tables with views of
+        # their group storage; drop references here so freed shards do not stay
+        # alive while later groups allocate theirs.
+        for _, prepared in prepared_traces:
+            prepared.params_and_buffers.clear()
         for trace_index, prepared in sorted(
             prepared_traces, key=lambda item: not item[1].optimizers
         ):
-            prepared.params_and_buffers.update(
-                {fqn: canonical_state[fqn] for fqn in prepared.params_and_buffers}
-            )
             trace_results[trace_index] = _finish_data_parallel_trace(
                 prepared, actually_sharded_fqns
             )
