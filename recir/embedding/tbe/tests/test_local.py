@@ -26,6 +26,7 @@ class LocalTBEGroupTest(unittest.TestCase):
         learning_rate_tensor: torch.Tensor | None = None,
         segments_per_feature: int = 1,
         pooling_mode: str = "none",
+        use_experimental_tbe: bool = False,
     ) -> LocalTBEGroup:
         with patch(
             "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
@@ -45,6 +46,7 @@ class LocalTBEGroupTest(unittest.TestCase):
                 stochastic_rounding=False,
                 segments_per_feature=segments_per_feature,
                 pooling_mode=pooling_mode,
+                use_experimental_tbe=use_experimental_tbe,
             )
         group.load_table_weights(
             (
@@ -53,6 +55,14 @@ class LocalTBEGroupTest(unittest.TestCase):
             )
         )
         return group
+
+    def test_group_selects_fbgemm_tbe_v2_forward_on_request(self) -> None:
+        self.assertFalse(self._make_group(pooling_mode="sum").tbe.is_experimental)
+        self.assertTrue(
+            self._make_group(
+                pooling_mode="sum", use_experimental_tbe=True
+            ).tbe.is_experimental
+        )
 
     def test_unpooled_forward_matches_local_embedding(self) -> None:
         group = self._make_group()
@@ -396,8 +406,8 @@ class LocalTBEGroupTest(unittest.TestCase):
 
 
 def _remap_unused(
-    ids: torch.Tensor, identities: torch.Tensor, metadata: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    ids: torch.Tensor, identities: torch.Tensor, metadata: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     raise AssertionError("The group's op traces without remapping.")
 
 

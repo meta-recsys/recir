@@ -225,10 +225,12 @@ class _RegionDiscovery:
     """Result of `_discover_for_region_transforms`.
 
     Holds the called-module map (used to find forward roots) built by running
-    the train step under FakeTensorMode hooks.
+    the train step under FakeTensorMode hooks, and the ``training`` flags the
+    step gives modules.
     """
 
     called_modules: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]]
+    modes: dict[str, dict[str, bool]]
 
 
 def _discover_for_region_transforms(
@@ -273,15 +275,17 @@ def _discover_for_region_transforms(
     suppress_guards = (
         shape_env.suppress_guards() if shape_env is not None else nullcontext()
     )
+    modes: dict[str, dict[str, bool]] = {}
     with _enable_compile(), ignore_fresh_symbols, suppress_guards:
         called_modules = _discover_called_modules(
             mod,
             discovery_mode,
             func,
             *args,
+            modes=modes,
             **kwargs,
         )
-    return _RegionDiscovery(called_modules=called_modules)
+    return _RegionDiscovery(called_modules=called_modules, modes=modes)
 
 
 def _relative_parametrize_kwargs(
@@ -338,6 +342,7 @@ def _enter_region_transform_contexts(
         transforms_by_root, key=lambda name: name.count("."), reverse=True
     ):
         root_mod, root_fake_args, root_fake_kwargs = root_data[fqn]
+        training = discovery.modes.get(fqn, {})
         cm_factories = (
             [parametrize_cm_factory(fqn, root_mod)]
             if parametrize_cm_factory is not None
@@ -352,6 +357,7 @@ def _enter_region_transform_contexts(
                 fake_mode,
                 _parametrize_cm_factories=cm_factories,
                 fake_kwargs=root_fake_kwargs,
+                training=training,
             )
         )
 
@@ -388,26 +394,12 @@ def _make_hybrid_sparse_transform(
     mod: nn.Module,
     forward_only: bool = False,
 ) -> RegionTransform:
-    if forward_only:
-        # Eval / inference has no embedding backward or optimizer state. Reuse
-        # the tables already installed on the module by the training transform
-        # (for example, TBE table views) and rewrite only their forward lookups.
-        return SparseEmbeddingTransform(
-            embedding_param_fqns=embedding_param_fqns,
-            mesh=parallel_mode.mesh,
-            mod=mod,
-            embedding_plan=parallel_mode.embedding_plan,
-            forward_only=True,
-        )
-
-    # The configurable factory owns the training transform: it may create
-    # optimizer-backed table state and rewrite both embedding forward and
-    # backward. It must not be invoked for the forward-only branch above.
-    training_transform_factory = parallel_mode.sparse_transform_factory
-    if training_transform_factory is not None:
-        transform = training_transform_factory(
-            embedding_param_fqns, parallel_mode.mesh, mod
-        )
+    """The sparse transform of one graph: the configured factory's, for every
+    graph, else the native transform, forward-only for a graph without
+    optimizers (eval / inference)."""
+    factory = parallel_mode.sparse_transform_factory
+    if factory is not None:
+        transform = factory(embedding_param_fqns, parallel_mode.mesh, mod)
         if not isinstance(transform, RegionTransform):
             raise TypeError(
                 "HybridParallel sparse_transform_factory must return a "
@@ -419,7 +411,7 @@ def _make_hybrid_sparse_transform(
         mesh=parallel_mode.mesh,
         mod=mod,
         embedding_plan=parallel_mode.embedding_plan,
-        forward_only=False,
+        forward_only=forward_only,
     )
 
 
@@ -684,15 +676,20 @@ def _finish_data_parallel_trace(
                     include_param_fqns=replicated_param_fqns,
                 )
             )
-        local_result = _local_compile(
-            prepared.spec.fn,
-            *prepared.trace_args,
-            fake_mode=prepared.fake_mode,
-            _parametrize_fns=outer_parametrize_fns,
-            _exclude_param_fqns=outer_exclude_fqns,
-            _tensor_attr_holders=prepared.spec.tensor_attr_holders,
-            **prepared.trace_kwargs,
-        )
+        prior_training = {m: m.training for m in prepared.mod.modules()}
+        try:
+            local_result = _local_compile(
+                prepared.spec.fn,
+                *prepared.trace_args,
+                fake_mode=prepared.fake_mode,
+                _parametrize_fns=outer_parametrize_fns,
+                _exclude_param_fqns=outer_exclude_fqns,
+                _tensor_attr_holders=prepared.spec.tensor_attr_holders,
+                **prepared.trace_kwargs,
+            )
+        finally:
+            for m, flag in prior_training.items():
+                m.training = flag
     return _finalize_trace_result(
         local_result,
         traced=prepared.spec.fn,
@@ -890,6 +887,8 @@ def trace(
         prepared.params_and_buffers,
         prepared.optimizers,
     )
+    # See `_trace_graphs`.
+    prepared.params_and_buffers.clear()
     return _finish_data_parallel_trace(prepared, actually_sharded_fqns)
 
 
@@ -899,8 +898,9 @@ def _trace_graphs(specs: Sequence[_GraphSpec]) -> list[_TraceResult]:
 
     The module is sharded once, for all of them: DataParallel / HybridParallel
     shard before tracing, so every graph finishes its pre-shard setup, the
-    module is sharded with every graph's optimizers, then each is traced.
-    GSPMD shards at compile time (:func:`_compile_graphs`). Each returned
+    module is sharded with every graph's optimizers, then each is traced, the
+    graphs with optimizers first: a forward-only graph's sparse transform reads
+    the tables a training graph's transform installs. GSPMD shards at compile time (:func:`_compile_graphs`). Each returned
     ``(gm, flat_state)`` may be rewritten (graph dispatchers) before compiling.
     """
     mods = {
@@ -933,11 +933,14 @@ def _trace_graphs(specs: Sequence[_GraphSpec]) -> list[_TraceResult]:
             canonical_preparation.params_and_buffers,
             all_optimizers,
         )
-        canonical_state = canonical_preparation.params_and_buffers
-        for trace_index, prepared in prepared_traces:
-            prepared.params_and_buffers.update(
-                {fqn: canonical_state[fqn] for fqn in prepared.params_and_buffers}
-            )
+        # Region transforms such as TBE replace sharded tables with views of
+        # their group storage; drop references here so freed shards do not stay
+        # alive while later groups allocate theirs.
+        for _, prepared in prepared_traces:
+            prepared.params_and_buffers.clear()
+        for trace_index, prepared in sorted(
+            prepared_traces, key=lambda item: not item[1].optimizers
+        ):
             trace_results[trace_index] = _finish_data_parallel_trace(
                 prepared, actually_sharded_fqns
             )
