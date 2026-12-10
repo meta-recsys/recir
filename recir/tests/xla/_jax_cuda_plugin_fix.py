@@ -31,35 +31,43 @@ and calls its `initialize()`).
 import logging
 import os
 import pathlib
+from typing import Any
 
 logger: logging.Logger = logging.getLogger(__name__)
 
 
 def _install_jax_cuda_plugin_path_fix() -> None:
-    try:
-        import jax_plugins.xla_cuda12 as _p  # @manual  # pyre-ignore[21]
-    except ImportError:
-        # JAX cuda plugin not available in this binary — nothing to patch.
-        return
+    for module_name in ("jax_plugins.xla_cuda13", "jax_plugins.xla_cuda12"):
+        try:
+            _p: Any = __import__(module_name, fromlist=["_get_library_path"])
+        except ImportError:
+            continue
 
-    link_tree_dir = os.path.dirname(_p.__file__)
+        module_file = _p.__file__
+        if module_file is None:
+            continue
+        link_tree_dir = os.path.dirname(module_file)
+        _orig_get_library_path = _p._get_library_path
 
-    def _patched_get_library_path() -> pathlib.Path | None:
-        # Stay in the link-tree directory (do NOT .resolve() __file__): the
-        # .so is colocated with the symlinked __init__.py, not with its
-        # resolved source target.
-        candidate = pathlib.Path(link_tree_dir) / "xla_cuda_plugin.so"
-        if candidate.exists():
-            return candidate
-        # Fall back to the upstream implementation (covers wheel-install paths).
-        return _orig_get_library_path()
+        def _make_patched(target_dir: str, orig_fn: Any) -> Any:
+            def _patched_get_library_path() -> pathlib.Path | None:
+                # Stay in the link-tree directory (do NOT .resolve() __file__): the
+                # .so is colocated with the symlinked __init__.py, not with its
+                # resolved source target.
+                candidate = pathlib.Path(target_dir) / "xla_cuda_plugin.so"
+                if candidate.exists():
+                    return candidate
+                # Fall back to the upstream implementation (covers wheel-install paths).
+                return orig_fn()
 
-    _orig_get_library_path = _p._get_library_path
-    _p._get_library_path = _patched_get_library_path
-    logger.debug(
-        "Patched jax_plugins.xla_cuda12._get_library_path to use link-tree dir %s",
-        link_tree_dir,
-    )
+            return _patched_get_library_path
+
+        _p._get_library_path = _make_patched(link_tree_dir, _orig_get_library_path)
+        logger.debug(
+            "Patched %s._get_library_path to use link-tree dir %s",
+            module_name,
+            link_tree_dir,
+        )
 
 
 _install_jax_cuda_plugin_path_fix()
