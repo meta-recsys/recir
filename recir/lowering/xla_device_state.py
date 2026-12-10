@@ -104,9 +104,15 @@ class XLADeviceStateManager(DeviceStateManager):
     def _configure_xla_modules(
         self, gm: torch.nn.Module, *, keep_jax_output: bool
     ) -> None:
+        # The compiler tags standalone forward-only GraphModules. Leave their
+        # host weights in place until the consuming island selects its layout.
+        should_cache_frozen_inputs = isinstance(gm, torch.fx.GraphModule) and bool(
+            gm.meta.get("is_forward_only")
+        )
         for m in gm.modules():
             if isinstance(m, _XLAModule):
                 m._bind_state_input_cache(self._state_input_cache)
+                m._should_cache_frozen_inference_inputs = should_cache_frozen_inputs
                 m.keep_jax_output = keep_jax_output
 
     def _bind_state_input_cache(self, gm: torch.nn.Module) -> None:
@@ -264,6 +270,10 @@ class XLADeviceStateManager(DeviceStateManager):
         if (
             self.device_state is None
             and not last_train_step
+            and not (
+                isinstance(gm, torch.fx.GraphModule)
+                and gm.meta.get("is_forward_only", False)
+            )
             and jax.device_count() == 1
         ):
             self.device_state = self._convert_flat_state_to_jax(flat_state)
