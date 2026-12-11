@@ -16,7 +16,7 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 import unittest
 import unittest.mock
 from types import SimpleNamespace
-from typing import Any, cast, List, NamedTuple, Tuple
+from typing import Any, cast, Dict, List, NamedTuple, Tuple
 from unittest import mock
 from unittest.mock import patch
 
@@ -43,7 +43,9 @@ from recir.embedding.sparsecore_rowwise import (
     _stack_rows,
     _SUB_TABLE_MAX_ROWS,
     _SubTable,
+    _summable_stacks,
     _take_rows,
+    _unique_activations,
     _unique_inverse,
     SparseCoreRowwiseTables,
     SparseCoreTable,
@@ -423,6 +425,249 @@ class SendToOwnersTest(unittest.TestCase):
 
 class _Variables(NamedTuple):
     table: Any
+
+
+def _matmul(
+    row_pointers: Any,
+    ids: Any,
+    samples: Any,
+    gains: Any,
+    num_minibatches: Any,
+    table: Any,
+    init: Any,
+    **params: Any,
+) -> Any:
+    """A stand-in for JTE's SparseCore matmul: each COO entry adds its gain times
+    its row to its sample's activation."""
+    return init.at[samples].add(gains[:, None] * table[ids])
+
+
+def _unstack(
+    stacked: Dict[str, Any], specs: Dict[str, Any], world: int, num_sc: int
+) -> Dict[str, Any]:
+    """JTE 0.2.0's default unstacking: per SparseCore, each feature's rows sit at
+    its row offset in the stack's activations."""
+    out = {}
+    for name, spec in specs.items():
+        act = stacked[spec.table_spec.stacked_table_spec.stack_name]
+        per_sc = act.reshape(num_sc, -1, act.shape[-1])
+        lo = spec.id_transformation.row_offset // (world * num_sc)
+        n = spec.output_shape[0] // (world * num_sc)
+        out[name] = per_sc[:, lo : lo + n].reshape(-1, act.shape[-1])
+    return out
+
+
+def _stacked_specs(specs: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        s.table_spec.stacked_table_spec.stack_name: s.table_spec.stacked_table_spec
+        for s in specs.values()
+    }
+
+
+def _tpu_sparse_dense_matmul(
+    csr: Any,
+    ev_w: Any,
+    feature_specs: Dict[str, Any],
+    global_device_count: int,
+    sharding_strategy: str,
+    num_sc_per_device: int,
+    perform_unstacking: bool = True,
+) -> Dict[str, Any]:
+    inputs = csr.sparse_dense_matmul_input
+    stacked = {
+        name: _matmul(
+            inputs.lhs_row_pointers[name],
+            inputs.lhs_embedding_ids[name],
+            inputs.lhs_sample_ids[name],
+            inputs.lhs_gains[name],
+            csr.num_minibatches,
+            ev_w[name].table,
+            jnp.zeros(
+                (
+                    spec.total_sample_count // global_device_count,
+                    ev_w[name].table.shape[1],
+                ),
+                jnp.float32,
+            ),
+        )
+        for name, spec in _stacked_specs(feature_specs).items()
+    }
+    if not perform_unstacking:
+        return stacked
+    return _unstack(stacked, feature_specs, global_device_count, num_sc_per_device)
+
+
+_FAKE_JTE = SimpleNamespace(
+    tpu_sparse_dense_matmul=_tpu_sparse_dense_matmul,
+    unstack_embedding_activations=_unstack,
+)
+
+
+def _bits(a: Any) -> np.ndarray:
+    return np.asarray(a, np.float32).view(np.uint32)
+
+
+class SubTableLookupTest(unittest.TestCase):
+    """The lookup of a table split into two sub-tables (rows 0-29 and 30-59, two
+    features) next to an unsplit one, through ``_unique_activations`` with a
+    stand-in for JTE's matmul. Summing the sub-tables' stacked activations
+    before unstacking must give the per-feature sums of unstacked activations
+    bit for bit."""
+
+    _D, _SUB_ROWS, _COO = 4, 30, 16
+    # feature -> (table, positions); every position's row is its own sample.
+    _FEATURES = {"a": ("big", 8), "b": ("big", 4), "c": ("small", 4)}
+    _STACKS = {"big": ["big@0", "big@1"], "small": ["small@0"]}
+
+    def _specs(self, b_offset: int = 8) -> Dict[str, Any]:
+        specs, offsets = {}, {}
+        for f, (t, n) in self._FEATURES.items():
+            for stack in self._STACKS[t]:
+                offset = offsets.get(stack, 0)
+                if f == "b" and stack == "big@1":
+                    offset = b_offset
+                offsets[stack] = offset + n
+                specs[f"{f}@{stack}"] = SimpleNamespace(
+                    output_shape=(n, self._D),
+                    id_transformation=SimpleNamespace(row_offset=offset),
+                    table_spec=SimpleNamespace(
+                        stacked_table_spec=SimpleNamespace(
+                            stack_name=stack,
+                            total_sample_count=12 if t == "big" else 4,
+                            stack_embedding_dim=self._D,
+                        )
+                    ),
+                )
+        return specs
+
+    def _sub_of(self, specs: Dict[str, Any]) -> Dict[str, List[str]]:
+        return {f: [s for s in specs if s.startswith(f + "@")] for f in self._FEATURES}
+
+    def _coo(self, ids: Dict[str, np.ndarray], specs: Dict[str, Any]) -> Dict[str, Any]:
+        """Per stack, (samples, sub-table ids), padded with zero-gain entries."""
+        entries: Dict[str, List[Tuple[int, int]]] = {}
+        for f, values in ids.items():
+            n = values.size
+            for p, v in enumerate(values):
+                sub = int(v) // self._SUB_ROWS if self._FEATURES[f][0] == "big" else 0
+                stack = self._STACKS[self._FEATURES[f][0]][sub]
+                spec = specs[f"{f}@{stack}"]
+                per_sc = (
+                    spec.table_spec.stacked_table_spec.total_sample_count // _NUM_SC
+                )
+                sc, j = divmod(p, n // _NUM_SC)
+                row = sc * per_sc + spec.id_transformation.row_offset // _NUM_SC + j
+                entries.setdefault(stack, []).append(
+                    (row, int(v) - sub * self._SUB_ROWS)
+                )
+        coo = {}
+        for stacks in self._STACKS.values():
+            for stack in stacks:
+                e = entries.get(stack, [])
+                pad = self._COO - len(e)
+                coo[stack] = (
+                    np.array([r for r, _ in e] + [0] * pad, np.int32),
+                    np.array([i for _, i in e] + [0] * pad, np.int32),
+                    np.array([1.0] * len(e) + [0.0] * pad, np.float32),
+                )
+        return coo
+
+    def _steps(self, sum_stacks: bool, steps: int = 3) -> Dict[str, Any]:
+        """``steps`` SGD steps of a linear model on the looked-up rows, with
+        row-wise Adagrad on the tables."""
+        rng = np.random.default_rng(0)
+        specs = self._specs()
+        sub_of = self._sub_of(specs)
+        sums = _summable_stacks(specs, sub_of) if sum_stacks else {}
+        tables = {
+            s: rng.standard_normal((self._SUB_ROWS, self._D)).astype(np.float32)
+            for stacks in self._STACKS.values()
+            for s in stacks
+        }
+        # A -0.0 entry: the sum with the other sub-table's +0.0 row must stay +0.0.
+        tables["big@1"][3, 1] = -0.0
+        mom = {s: np.zeros(self._SUB_ROWS, np.float32) for s in tables}
+        w = rng.standard_normal(self._D).astype(np.float32)
+
+        @jax.jit
+        def lookup(coo: Any, tables: Any) -> Any:
+            csr = SimpleNamespace(
+                sparse_dense_matmul_input=SimpleNamespace(
+                    lhs_row_pointers={s: jnp.arange(4, dtype=jnp.int32) for s in coo},
+                    lhs_sample_ids={s: c[0] for s, c in coo.items()},
+                    lhs_embedding_ids={s: c[1] for s, c in coo.items()},
+                    lhs_gains={s: c[2] for s, c in coo.items()},
+                ),
+                num_minibatches=jnp.array(1, jnp.int32),
+            )
+            ev_w = {s: _Variables(t) for s, t in tables.items()}
+            return _unique_activations(
+                _FAKE_JTE, csr, ev_w, specs, sub_of, sums, 1, _NUM_SC
+            )
+
+        def loss_fn(acts: Any, w: Any) -> Any:
+            return sum(jnp.mean((a @ w) ** 2) for a in acts.values())
+
+        losses, first_acts = [], None
+        for _ in range(steps):
+            ids = {
+                "a": rng.integers(0, 60, 8),
+                "b": rng.integers(0, 60, 4),
+                "c": rng.integers(0, 30, 4),
+            }
+            # Rows that repeat across steps (33 holds the -0.0), so updates show.
+            ids["a"][:2] = [3, 33]
+            ids["b"][:1] = [33]
+            coo = self._coo(ids, specs)
+            acts = lookup(coo, tables)
+            if first_acts is None:
+                first_acts = {f: np.asarray(a) for f, a in acts.items()}
+            loss, (g_acts, g_w) = jax.value_and_grad(loss_fn, argnums=(0, 1))(acts, w)
+            losses.append(float(loss))
+            w = w - 0.1 * np.asarray(g_w)
+            for f, values in ids.items():
+                g = np.asarray(g_acts[f])
+                t = self._FEATURES[f][0]
+                for p, v in enumerate(values):
+                    sub = int(v) // self._SUB_ROWS if t == "big" else 0
+                    stack, row = self._STACKS[t][sub], int(v) - sub * self._SUB_ROWS
+                    mom[stack][row] += np.mean(g[p] * g[p])
+                    tables[stack][row] -= 0.1 * g[p] / (np.sqrt(mom[stack][row]) + 1e-8)
+        return {
+            "losses": losses,
+            "acts": first_acts,
+            "w": w,
+            "tables": tables,
+            "mom": mom,
+        }
+
+    def test_summing_stacks_changes_no_bit_over_steps(self) -> None:
+        off = self._steps(sum_stacks=False)
+        on = self._steps(sum_stacks=True)
+
+        self.assertEqual(off["losses"], on["losses"])
+        for f in off["acts"]:
+            np.testing.assert_array_equal(_bits(off["acts"][f]), _bits(on["acts"][f]))
+        np.testing.assert_array_equal(_bits(off["w"]), _bits(on["w"]))
+        for s in off["tables"]:
+            np.testing.assert_array_equal(
+                _bits(off["tables"][s]), _bits(on["tables"][s])
+            )
+            np.testing.assert_array_equal(_bits(off["mom"][s]), _bits(on["mom"][s]))
+        # The rows are real (both sub-tables), and the updates move them.
+        self.assertTrue(np.all(np.any(off["acts"]["a"] != 0, axis=1)))
+        # Row 33's -0.0 plus the first sub-table's +0.0 is +0.0.
+        self.assertEqual(0, _bits(off["acts"]["a"])[1, 1])
+        self.assertNotEqual(off["losses"][0], off["losses"][1])
+
+    def test_only_stacks_with_the_same_layout_are_summed(self) -> None:
+        specs = self._specs()
+        self.assertEqual(
+            {"big@0": ["big@0", "big@1"]}, _summable_stacks(specs, self._sub_of(specs))
+        )
+        # Feature b at another row of the second sub-table's stack.
+        specs = self._specs(b_offset=10)
+        self.assertEqual({}, _summable_stacks(specs, self._sub_of(specs)))
 
 
 class IdOrderBlocksTest(unittest.TestCase):
