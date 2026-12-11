@@ -110,6 +110,93 @@ def _jte() -> Tuple[Any, Any, Any, Any]:
     return jte_embedding, jte_spec, jte_stacking, jte_utils
 
 
+def _summable_stacks(
+    specs: Dict[str, Any], sub_of: Dict[str, List[str]]
+) -> Dict[str, List[str]]:
+    """Per table split into sub-tables: its first stack -> all its stacks, if
+    every one of them lays out its activations as the first does (the same
+    features at the same rows), so that the sum of the stacked activations is
+    each feature's sum. Empty if any table's stacks differ."""
+    groups: Dict[str, List[str]] = {}
+    for names in sub_of.values():
+        if len(names) < 2:
+            continue
+        stacks = [specs[n].table_spec.stacked_table_spec.stack_name for n in names]
+        groups[stacks[0]] = stacks
+    layout: Dict[str, Any] = {}
+    for name, spec in specs.items():
+        stacked = spec.table_spec.stacked_table_spec
+        # The feature, as the part of its name before its stack.
+        feature = name[: -len(stacked.stack_name) - 1]
+        layout.setdefault(
+            stacked.stack_name,
+            (stacked.total_sample_count, stacked.stack_embedding_dim, set()),
+        )[2].add((feature, spec.id_transformation.row_offset, tuple(spec.output_shape)))
+    for stacks in groups.values():
+        if any(layout[s] != layout[stacks[0]] for s in stacks[1:]):
+            return {}
+    return groups
+
+
+def _sum_flat(parts: Sequence[jax.Array]) -> jax.Array:
+    """``parts[0] + parts[1] + ...``, added as flat arrays.
+
+    Stacked activations leave the SparseCore in a linear layout; unstacking relays
+    them out to the TensorCore's tiled one. Flat, the add keeps the linear layout,
+    so a table's sub-tables are relaid out once, after it; the barrier keeps XLA
+    from moving the reshapes past the add.
+    """
+    flat = jax.lax.optimization_barrier(tuple(p.reshape(-1) for p in parts))
+    total = flat[0]
+    for p in flat[1:]:
+        total = total + p
+    return total.reshape(parts[0].shape)
+
+
+def _unique_activations(
+    jte: Any,
+    csr: Any,
+    ev_w: Any,
+    specs: Dict[str, Any],
+    sub_of: Dict[str, List[str]],
+    sums: Dict[str, List[str]],
+    world: int,
+    num_sc: int,
+) -> Dict[str, jax.Array]:
+    """Each feature's looked-up rows: `_summed_activation` of its sub-tables'
+    stacked activations.
+
+    ``sums`` (from ``_summable_stacks``): add these stacks' activations first, so
+    that each feature is read from its first sub-table only; every row is the
+    same sum of the same values in the same order.
+    """
+    stacked = jte.tpu_sparse_dense_matmul(
+        csr,
+        ev_w,
+        feature_specs=specs,
+        perform_unstacking=False,
+        global_device_count=world,
+        sharding_strategy="MOD",
+        num_sc_per_device=num_sc,
+    )
+    for first, stacks in sums.items():
+        stacked[first] = _sum_flat([stacked[s] for s in stacks])
+    summed_away = {s for stacks in sums.values() for s in stacks[1:]}
+    return {
+        f: _summed_activation(
+            stacked,
+            [
+                specs[s]
+                for s in subs
+                if specs[s].table_spec.stacked_table_spec.stack_name not in summed_away
+            ],
+            world,
+            num_sc,
+        )
+        for f, subs in sub_of.items()
+    }
+
+
 @dataclass(frozen=True)
 class SparseCoreTable:
     name: str
@@ -1571,6 +1658,8 @@ class SparseCoreRowwiseTables:
         }
         stacks = sorted(self.ev_w)
         sub_of = {f: [s for s in specs if s.startswith(f + "@")] for f in sizes}
+        sums = _summable_stacks(lookup_specs, sub_of)
+        logger.info("[sparsecore] stacks summed before unstacking: %s", sums)
         layout = {}
         for s in specs.values():
             ts = s.table_spec
@@ -1607,19 +1696,9 @@ class SparseCoreRowwiseTables:
 
         def fwd_local(csr: Any, ev_w: Any) -> Dict[str, jax.Array]:
             if fused_unstack:
-                stacked = jte.tpu_sparse_dense_matmul(
-                    csr,
-                    ev_w,
-                    feature_specs=lookup_specs,
-                    perform_unstacking=False,
-                    **kw,
+                return _unique_activations(
+                    jte, csr, ev_w, lookup_specs, sub_of, sums, world, num_sc
                 )
-                return {
-                    f: _summed_activation(
-                        stacked, [lookup_specs[s] for s in subs], world, num_sc
-                    )
-                    for f, subs in sub_of.items()
-                }
             acts = jte.tpu_sparse_dense_matmul(
                 csr, ev_w, feature_specs=lookup_specs, **kw
             )
