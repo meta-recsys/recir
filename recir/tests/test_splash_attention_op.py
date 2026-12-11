@@ -78,3 +78,13 @@ class SplashAttentionOpTest(unittest.TestCase):
             )
         self.assertFalse(eager_output.is_contiguous())
         self.assertEqual(fake_output.stride(), eager_output.stride())
+
+    def test_shard_mode_accepted_and_ignored_off_tpu(self) -> None:
+        # Q/K/V: [1 batch, 4 heads, 128 tokens, 32 channels per head].
+        torch.manual_seed(0)
+        q = torch.randn(1, 4, 128, 32)
+        expected = F.scaled_dot_product_attention(q, q, q)
+        for shard_mode in ("none", "batch", "head"):
+            with self.subTest(shard_mode=shard_mode):
+                output = torch.ops.recir.splash_attention(q, q, q, shard_mode)
+                torch.testing.assert_close(output, expected)

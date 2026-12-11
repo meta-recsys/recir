@@ -40,7 +40,9 @@ class SplashAttentionLoweringTest(unittest.TestCase):
             patch.object(jax, "shard_map", wraps=jax.shard_map) as shard_map,
         ):
             output = jax.jit(
-                lambda x: jsplash_attention._lower_splash_attention(x, x, x, True)
+                lambda x: jsplash_attention._lower_splash_attention(
+                    x, x, x, shard_mode="head"
+                )
             )(q)
         shard_map.assert_not_called()
         self.assertTrue(bool(jnp.all(output == 2)))
@@ -77,7 +79,9 @@ class SplashAttentionLoweringTest(unittest.TestCase):
         # The outer map gives each device one example and all four heads.
         q = jnp.zeros((num_ranks, 4, 1, 1))
         run_on_local_batch = jax.shard_map(
-            lambda x: jsplash_attention._lower_splash_attention(x, x, x, True),
+            lambda x: jsplash_attention._lower_splash_attention(
+                x, x, x, shard_mode="head"
+            ),
             mesh=mesh,
             in_specs=batch_spec,
             out_specs=batch_spec,
@@ -99,6 +103,39 @@ class SplashAttentionLoweringTest(unittest.TestCase):
             output = run_on_local_batch(q)
         shard_map.assert_not_called()
         self.assertTrue(bool(jnp.all(output == 1)))
+
+    def test_gspmd_head_mode_keeps_batch_and_shards_heads(self) -> None:
+        def encode_local_head_count(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> jax.Array:
+            # Q/K/V and output: [batch, heads, sequence, head dimension].
+            return q + q.shape[1]
+
+        mesh = Mesh(jax.devices(), axis_names=("torch_dist",))
+        head_sharding = NamedSharding(mesh, PartitionSpec(None, "torch_dist"))
+        # Both shards get two examples, two heads, one token and one value per head.
+        q = jax.device_put(jnp.zeros((2, 4, 1, 1)), head_sharding)
+        with (
+            gspmd_mesh_context(
+                mesh=mesh,
+                batch_axis_resource="torch_dist",
+                fsdp_axis_size=2,
+                hybrid_fsdp=False,
+            ),
+            patch.object(
+                jsplash_attention, "_run_splash_kernel", encode_local_head_count
+            ),
+        ):
+            output = jax.jit(
+                lambda x: jsplash_attention._lower_splash_attention(
+                    x, x, x, shard_mode="head"
+                )
+            )(q)
+        self.assertTrue(bool(jnp.all(output == 2)))
+        self.assertEqual(
+            [shard.data.shape for shard in output.addressable_shards],
+            [(2, 2, 1, 1), (2, 2, 1, 1)],
+        )
 
     def _check_gspmd_batch_shards(self, *, num_ranks: int) -> None:
         """Check that GSPMD wraps Splash and uses only the selected CPU devices."""
