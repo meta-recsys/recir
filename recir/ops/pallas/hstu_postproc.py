@@ -8,7 +8,8 @@
 
 Hammer's PyTorch ``norm_mul_dropout`` with ``mul_u_activation_type="silu"``,
 ``silu_u``, ``concat_u`` and ``concat_x``, where ``x`` is the attention output
-and ``norm`` a layer norm over its last dimension. XLA materializes f32 copies of
+and ``norm`` a layer norm over its last dimension. With ``silu=False`` it is
+GR's ``mul_u_activation_type="none"`` form, ``cat([u, x, u * norm(x)])``. XLA materializes f32 copies of
 ``x``, ``silu(u)``, the product and the gradient of the concatenation; these
 kernels read each input once per pass and keep the rest in VMEM. The backward
 recomputes the layer-norm statistics and ``silu(u)`` from the bf16 inputs.
@@ -102,6 +103,14 @@ def _silu_sigmoid(u: Any, tanh: bool) -> tuple[Any, Any]:
     return u * sig, sig
 
 
+def _u_grad(total: Any, u: Any, sig: Any | None) -> Any:
+    """``u``'s gradient from the activated ``u``'s: through ``silu`` given
+    ``sigmoid(u)``, or unchanged when ``sig`` is None (no activation)."""
+    if sig is None:
+        return total
+    return (total * sig) * (u * (1 - sig) + 1)
+
+
 def _silu(u: Any, tanh: bool) -> Any:
     """``silu(u)`` for the forward kernels: ``h + h * tanh(h)``, ``h = u / 2``,
     is the cheapest tanh form there (the backward also needs the sigmoid, so it
@@ -163,6 +172,7 @@ def _fwd_kernel(
     dropout: bool,
     paired: bool,
     tanh: bool,
+    silu: bool,
 ) -> None:
     rows, dim = x_ref.shape
     x = x_ref[...].astype(jnp.float32)
@@ -170,7 +180,7 @@ def _fwd_kernel(
     centered, rstd = _statistics(x, eps)
     w = w_ref[...].astype(jnp.float32)
     normed = centered * rstd * w + b_ref[...].astype(jnp.float32)
-    silu_u = _silu(u, tanh)
+    silu_u = _silu(u, tanh) if silu else u
     pieces = (silu_u, x, silu_u * normed)
     if dropout:
         multipliers = _keep_scales(
@@ -203,6 +213,7 @@ def _bwd_kernel(
     paired: bool,
     total_rows: int,
     tanh: bool,
+    silu: bool,
 ) -> None:
     rows, dim = x_ref.shape
     step = pl.program_id(0)
@@ -218,7 +229,7 @@ def _bwd_kernel(
     centered, rstd = _statistics(x, eps)
     xhat = centered * rstd
     normed = xhat * w + b_ref[...].astype(jnp.float32)
-    silu_u, sig = _silu_sigmoid(u, tanh)
+    silu_u, sig = _silu_sigmoid(u, tanh) if silu else (u, None)
     grads = [g_ref[:, i * dim : (i + 1) * dim].astype(jnp.float32) for i in range(3)]
     if dropout:
         multipliers = _keep_scales(
@@ -227,7 +238,7 @@ def _bwd_kernel(
         grads = [g * m for g, m in zip(grads, multipliers)]
     g_silu, g_x, g_prod = grads
     total = g_silu + g_prod * normed
-    du = (total * sig) * (u * (1 - sig) + 1)
+    du = _u_grad(total, u, sig)
     g_normed = g_prod * silu_u
     a = g_normed * w
     sum_a = jnp.sum(a, axis=-1, keepdims=True)
@@ -295,6 +306,7 @@ def hstu_postproc_fwd(
     keep_prob: float,
     row0: Any = 0,
     rows: int = _ROWS,
+    silu: bool = True,
     interpret: bool = False,
 ) -> Any:
     """``y`` [n, 3 * dim] for ``x`` and ``u`` [n, dim].
@@ -310,6 +322,7 @@ def hstu_postproc_fwd(
         dropout=keep_prob < 1.0,
         paired=_paired_masks(),
         tanh=_tanh_silu_enabled(),
+        silu=silu,
     )
     return pl.pallas_call(
         kernel,
@@ -344,6 +357,7 @@ def hstu_postproc_bwd(
     keep_prob: float,
     row0: Any = 0,
     rows: int = _ROWS,
+    silu: bool = True,
     interpret: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     """``(dx, du, dweight, dbias)``; the last two are f32 sums over the rows of
@@ -358,6 +372,7 @@ def hstu_postproc_bwd(
         paired=_paired_masks(),
         total_rows=n,
         tanh=_tanh_silu_enabled(),
+        silu=silu,
     )
     dx, du, dw, db = pl.pallas_call(
         kernel,
@@ -448,6 +463,7 @@ def _proj_fwd_kernel(
     paired: bool,
     chunks: int,
     tanh: bool,
+    silu: bool,
 ) -> None:
     rows, dim = x_ref.shape
     step = pl.program_id(0)
@@ -474,7 +490,7 @@ def _proj_fwd_kernel(
             u = u_ref[part, :].astype(jnp.float32)
             centered, rstd = _statistics(x, eps)
             normed = centered * rstd * w + b
-            silu_u = _silu(u, tanh)
+            silu_u = _silu(u, tanh) if silu else u
             pieces = (silu_u, x, silu_u * normed)
             if cur is not None:
                 multipliers = _stored_keep_scales(cur, part, threshold, scale, paired)
@@ -516,7 +532,7 @@ def _proj_fwd_kernel(
         body(bits[1], bits[0])
 
 
-def _proj_bwd_kernel(
+def _proj_bwd_kernel(  # noqa: C901
     row0_ref: Any,
     key_ref: Any,
     g_ref: Any,
@@ -541,6 +557,7 @@ def _proj_bwd_kernel(
     total_rows: int,
     chunks: int,
     tanh: bool,
+    silu: bool,
 ) -> None:
     rows, dim = x_ref.shape
     step = pl.program_id(0)
@@ -605,7 +622,7 @@ def _proj_bwd_kernel(
             centered, rstd = _statistics(x, eps)
             xhat = centered * rstd
             normed = xhat * w + b
-            silu_u, sig = _silu_sigmoid(u, tanh)
+            silu_u, sig = _silu_sigmoid(u, tanh) if silu else (u, None)
             if cur is not None:
                 masks = _stored_keep_scales(cur, part, threshold, scale, paired)
             elif multipliers is not None:
@@ -623,7 +640,7 @@ def _proj_bwd_kernel(
                 gd.astype(jnp.float32) * m for gd, m in zip(data_grads(part), masks)
             )
             total = g_silu + g_prod * normed
-            du = (total * sig) * (u * (1 - sig) + 1)
+            du = _u_grad(total, u, sig)
             g_normed = g_prod * silu_u
             a = g_normed * w
             sum_a = jnp.sum(a, axis=-1, keepdims=True)
@@ -682,6 +699,7 @@ def hstu_postproc_proj_fwd(
     row0: Any = 0,
     rows: int = _ROWS,
     chunks: int = 2,
+    silu: bool = True,
     interpret: bool = False,
 ) -> Any:
     """``res + hstu_postproc_fwd(x, u, ...) @ out_weight``, [n, out_dim], with the
@@ -701,6 +719,7 @@ def hstu_postproc_proj_fwd(
         paired=paired,
         chunks=chunks,
         tanh=_tanh_silu_enabled(),
+        silu=silu,
     )
     # Each step draws the next tile's PRNG words into the other buffer, so the
     # steps run in order.
@@ -751,6 +770,7 @@ def hstu_postproc_proj_bwd(
     row0: Any = 0,
     rows: int = _ROWS,
     chunks: int = 2,
+    silu: bool = True,
     interpret: bool = False,
 ) -> tuple[Any, Any, Any, Any, Any]:
     """``(dx, du, dweight, dbias, dout_weight)`` for the gradient of
@@ -771,6 +791,7 @@ def hstu_postproc_proj_bwd(
         total_rows=n,
         chunks=chunks,
         tanh=_tanh_silu_enabled(),
+        silu=silu,
     )
     # The weight and its gradient keep one block for the whole call: single
     # buffers, which with the gradient accumulated in its output block make
@@ -839,6 +860,7 @@ def hstu_postproc_reference(
     *,
     eps: float,
     keep_prob: float = 1.0,
+    silu: bool = True,
 ) -> Any:
     """The forward in plain JAX, as XLA computes Hammer's PyTorch version, with
     an explicit [n, 3 * dim] keep mask."""
@@ -848,7 +870,7 @@ def hstu_postproc_reference(
     normed = (xf - mean) * jax.lax.rsqrt(var + eps) * weight.astype(
         jnp.float32
     ) + bias.astype(jnp.float32)
-    silu_u = uf * _sigmoid(uf)
+    silu_u = uf * _sigmoid(uf) if silu else uf
     z = jnp.concatenate([silu_u, xf, silu_u * normed], axis=1)
     if keep is not None:
         z = z * jnp.where(keep, jnp.float32(keep_scale(keep_prob)), jnp.float32(0))
