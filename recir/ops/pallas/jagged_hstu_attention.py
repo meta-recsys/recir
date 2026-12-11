@@ -721,6 +721,8 @@ def _jagged_fwd_kernel(  # noqa: C901
     num_heads: int,
     step_bits: int,
     tanh_silu: bool = False,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     """The forward for sequences longer than a block, on 2-D ``[rows, heads *
     dim]`` arrays like the single-block kernel.
@@ -737,6 +739,10 @@ def _jagged_fwd_kernel(  # noqa: C901
     block_k)`` up to them. The output is written as in
     ``_single_block_pipeline``, handing the row group a sequence ends in to the
     next sequence.
+
+    With ``max_attn_len`` (semi-local), a group of local rows sees only the key
+    blocks from ``max_attn_len`` rows before it, and each step runs
+    ``_semi_local_strips``.
     """
     num_sequences = seq_offsets_ref.shape[0] - 1
     inv_n = attn_scale_ref[0]
@@ -786,7 +792,9 @@ def _jagged_fwd_kernel(  # noqa: C901
     # SiLU, Mosaic compiles the strips into a far slower kernel (8.8 -> 30 ms for
     # a 3,584-row layer), so they are tanh-only here.
     diagonal_strips = (
-        _query_strips(block_q) if block_q == block_k and tanh_silu else None
+        _query_strips(block_q)
+        if block_q == block_k and tanh_silu and not max_attn_len
+        else None
     )
 
     def _key_step(step, q_stage_ref, k_stage_ref, v_stage_ref, out_ref) -> None:
@@ -822,6 +830,35 @@ def _jagged_fwd_kernel(  # noqa: C901
         _zero_stage_outside(
             (k_stage_ref, v_stage_ref), (v_stage_ref,), prefix - key_first, key_end
         )
+
+        def _accumulate_semi_local() -> None:
+            band = (
+                _first_global_row(first_target, full_attn_size, prefix),
+                max_attn_len,
+            )
+            group_end = jnp.minimum(group_first + group_rows, end)
+
+            @pl.when(
+                kv_block == _band_first_kv_block(group_first, group_end, band, block_k)
+            )
+            def _start_group() -> None:
+                output_acc_ref[...] = jnp.zeros_like(output_acc_ref)
+
+            _semi_local_strips(
+                q_stage_ref,
+                k_stage_ref,
+                v_stage_ref,
+                output_acc_ref,
+                group_first=group_first,
+                group_end=group_end,
+                key_first=key_first,
+                first_target=first_target,
+                band=band,
+                alpha=alpha,
+                inv_n=inv_n,
+                tanh_silu=tanh_silu,
+                num_heads=num_heads,
+            )
 
         def _accumulate_query_tile(
             query_offset, query_first, masked: bool, strips, emit=False
@@ -969,7 +1006,10 @@ def _jagged_fwd_kernel(  # noqa: C901
                     functools.partial(_pair, rows)
                 )
             first_tile = jnp.where(pair, first_tile + 2, first_tile)
-        jax.lax.fori_loop(first_tile, last_tile, _query_tile, 0)
+        if max_attn_len:
+            _accumulate_semi_local()
+        else:
+            jax.lax.fori_loop(first_tile, last_tile, _query_tile, 0)
 
         @pl.when(reuse & trail)
         def _restore_v() -> None:
@@ -1051,26 +1091,44 @@ _FWD_STEP_BITS = 4
 
 def _fwd_steps(
     seq_offsets,
+    num_targets,
     groups,
     block_rows: int,
     group_rows: int,
     max_steps: int,
     step_bits: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ):
     """(group << step_bits | key block) of each (query group, key block)
     step of the long-layer forward, in order, padded to ``max_steps``, and their
-    count: a group sees the key blocks up to its last row in its sequence."""
+    count: a group sees the key blocks up to its last row in its sequence, from
+    the first its rows reach under the semi-local mask (``max_attn_len``)."""
     group_sequence, group_index, num_groups = groups
     max_groups = group_sequence.shape[0]
     starts = seq_offsets[group_sequence]
     ends = seq_offsets[group_sequence + 1] - starts + starts % _ALIGNMENT_ROWS
     kv_end = jnp.minimum((group_index + 1) * group_rows, ends)
     count = (kv_end + block_rows - 1) // block_rows
+    first_block = 0
+    if max_attn_len:
+        first_target = ends - num_targets[group_sequence]
+        band = (
+            _first_global_row(first_target, full_attn_size, starts % _ALIGNMENT_ROWS),
+            max_attn_len,
+        )
+        first_block = _band_first_kv_block(
+            group_index * group_rows, kv_end, band, block_rows
+        )
+        count = count - first_block
     count = jnp.where(jnp.arange(max_groups) < num_groups[0], count, 0)
     step_group = jnp.repeat(
         jnp.arange(max_groups, dtype=jnp.int32), count, total_repeat_length=max_steps
     )
     first_step = jnp.cumsum(count) - count
+    if max_attn_len:
+        # The steps hold their absolute key block.
+        first_step = first_step - first_block
     step_block = jnp.arange(max_steps, dtype=jnp.int32) - first_step[step_group]
     code = jnp.left_shift(step_group, step_bits) | step_block
     return code.astype(jnp.int32), jnp.sum(count).astype(jnp.int32).reshape(1)
@@ -1161,6 +1219,8 @@ def _native_jagged_hstu_attention(
     block_k: int,
     block_q: int,
     query_tiles_per_program: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> jax.Array:
     num_sequences = seq_offsets.shape[0] - 1
     num_heads = q.shape[1]
@@ -1204,6 +1264,8 @@ def _native_jagged_hstu_attention(
                 num_heads=num_heads,
                 tanh_silu=_tanh_silu_enabled(),
                 per_step=per_step,
+                max_attn_len=max_attn_len,
+                full_attn_size=full_attn_size,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1245,11 +1307,14 @@ def _native_jagged_hstu_attention(
             )
         steps = _fwd_steps(
             scalar_args[0],
+            scalar_args[2],
             groups,
             block_k,
             query_group_rows,
             num_sequences * sum(group_kv_blocks),
             step_bits,
+            max_attn_len,
+            full_attn_size,
         )
         windows = _fwd_windows(
             scalar_args[0],
@@ -1277,6 +1342,8 @@ def _native_jagged_hstu_attention(
                 num_heads=num_heads,
                 step_bits=step_bits,
                 tanh_silu=_tanh_silu_enabled(),
+                max_attn_len=max_attn_len,
+                full_attn_size=full_attn_size,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1383,9 +1450,11 @@ def _fused_backward_vmem_bytes(
     block_k: int,
     padded_seq_len: int,
     itemsize: int,
+    max_attn_len: int = 0,
 ) -> int:
     """VMEM the multi-block fused backward needs: its scratch, its pipeline
-    buffers and the f32 ``[H, block_q, block_k]`` temporaries of a query tile.
+    buffers and the f32 ``[H, block_q, block_k]`` temporaries of a query tile,
+    ``[H, 128, block_k]`` with a band, which runs in 128-row query strips.
 
     Only the sequence's dQ accumulator grows with the layer, so a long enough
     layer cannot fit ``_FUSED_BACKWARD_VMEM_LIMIT`` and takes the unfused path.
@@ -1396,7 +1465,8 @@ def _fused_backward_vmem_bytes(
     dkv_tiles = 3 * block_k * row + block_k * num_heads * (dqk + dv) * 4
     dq_pipeline = 2 * block_q * num_heads * dqk * itemsize
     dq_accumulator = num_heads * padded_seq_len * dqk * 4
-    temporaries = _FUSED_BACKWARD_SCORE_TILES * num_heads * block_q * block_k * 4
+    score_rows = min(block_q, _QUERY_STRIP_ROWS) if max_attn_len else block_q
+    temporaries = _FUSED_BACKWARD_SCORE_TILES * num_heads * score_rows * block_k * 4
     return (
         kv_stages + q_pipeline + dkv_tiles + dq_pipeline + dq_accumulator + temporaries
     )
@@ -1490,19 +1560,308 @@ def _keys_precede_queries(kv_start, block_k: int, query_start, max_id) -> Any:
     return (kv_end <= query_start) & (kv_end <= max_id)
 
 
-def _attention_mask(query_start, block_q: int, key_positions, key_ids, max_id, length):
+def _attention_mask(
+    query_start, block_q: int, key_positions, key_ids, max_id, length, band=None
+):
     query_positions = query_start + jnp.arange(block_q, dtype=jnp.int32)
     query_ids = jnp.minimum(query_positions, max_id)
     causal = (query_ids[:, None] - key_ids[None, :]) > 0
     diagonal = query_positions[:, None] == key_positions[None, :]
-    return (
+    valid = (
         (causal | diagonal)
         & (query_positions[:, None] < length)
         & (key_positions[None, :] < length)
     )
+    if band is not None:
+        valid = valid & _in_band(query_positions[:, None], key_positions[None, :], band)
+    return valid
 
 
-def _jagged_bwd_dq_kernel(
+def _first_global_row(first_target, full_attn_size: int, first_row=0):
+    """The first row the semi-local mask leaves causal (hammer's
+    ``full_attn_size``): the last ``full_attn_size`` history rows and the
+    targets see their whole causal prefix; ``first_row`` is the sequence's."""
+    return jnp.maximum(first_target - full_attn_size, first_row)
+
+
+def _in_band(query_rows, key_rows, band):
+    """The pairs the semi-local mask keeps on top of the causal one, ``band``
+    being (first global row, ``max_attn_len``): a row before the global rows
+    sees only the ``max_attn_len`` rows before it, and itself."""
+    first_global, max_attn_len = band
+    return (query_rows >= first_global) | (query_rows - key_rows <= max_attn_len)
+
+
+def _band_first_kv_block(query_first, query_end, band, block_k: int):
+    """The first KV block that query rows ``[query_first, query_end)`` see under
+    the semi-local ``band``: 0 if one of them is a global row, else the block of
+    the key ``max_attn_len`` rows before the first."""
+    first_global, max_attn_len = band
+    return jnp.where(
+        query_end > first_global,
+        0,
+        jnp.maximum(query_first - max_attn_len, 0) // block_k,
+    )
+
+
+def _band_tile(query_first, query_end, key_first, block_k: int, band):
+    """For the query rows ``[query_first, query_end)`` against the key tile
+    from ``key_first`` under the semi-local ``band``: (whether a row may see a
+    key of the tile, whether every local row sees every key of it at or before
+    itself). Local rows see back ``max_attn_len`` rows; global rows see all."""
+    first_global, max_attn_len = band
+    reaches = (query_end > first_global) | (
+        key_first + block_k + max_attn_len > query_first
+    )
+    covers = (query_first >= first_global) | (
+        key_first + max_attn_len >= jnp.minimum(query_end, first_global) - 1
+    )
+    return reaches, covers
+
+
+def _semi_local_strips(
+    q_stage_ref,
+    k_stage_ref,
+    v_stage_ref,
+    output_acc_ref,
+    *,
+    group_first,
+    group_end,
+    key_first,
+    first_target,
+    band,
+    alpha: float,
+    inv_n,
+    tanh_silu: bool,
+    num_heads: int,
+) -> None:
+    """Accumulate the semi-local attention of query rows ``[group_first,
+    group_end)`` (stage rows, staged from ``group_first`` in ``q_stage_ref``)
+    against the key block staged in ``k_stage_ref`` / ``v_stage_ref`` from
+    stage row ``key_first``, into ``output_acc_ref``.
+
+    Two loops over the 128-row query strips that see the block:
+    - a strip of local rows only (``band``) runs against the lane-aligned keys
+      of its band within the block, the same width for every strip;
+    - a strip holding a global row runs against the whole block, masked.
+    Each loop body is one strip's code, so the program stays small however many
+    strips a block has.
+    """
+    strip = _QUERY_STRIP_ROWS
+    block_k = k_stage_ref.shape[0]
+    band_keys = _band_keys(band[1], block_k)
+    first, band_last, global_first, last = _band_strip_ranges(
+        group_first, group_end, key_first, block_k, band
+    )
+
+    def _strip(index, key_lo, keys: int) -> None:
+        query_row = index * strip
+        query_offset = pl.multiple_of(query_row - group_first, strip)
+        q = _split_heads(q_stage_ref[pl.ds(query_offset, strip), :], num_heads)
+        k, v = (
+            _split_heads(ref[pl.ds(key_lo, keys), :], num_heads)
+            for ref in (k_stage_ref, v_stage_ref)
+        )
+        scores = jax.lax.dot(
+            q,
+            k,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        if tanh_silu:
+            _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
+        else:
+            weights = jax.nn.silu(scores * alpha) * inv_n
+        valid = _causal_stage_mask(
+            query_row, strip, keys, first_target, key_first + key_lo, band
+        )
+        weights = cast(Any, jnp.where(valid[None, :, :], weights, 0)).astype(v.dtype)
+        update = jax.lax.dot(
+            weights,
+            v,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        rows = pl.ds(query_offset, strip)
+        output_acc_ref[:, rows, :] = output_acc_ref[:, rows, :] + update
+
+    def _band_strip(index, carry):
+        key_lo = _band_key_window(index * strip, key_first, band[1], band_keys, block_k)
+        _strip(index, key_lo, band_keys)
+        return carry
+
+    def _global_strip(index, carry):
+        _strip(index, 0, block_k)
+        return carry
+
+    jax.lax.fori_loop(first, band_last, _band_strip, None)
+    jax.lax.fori_loop(global_first, last, _global_strip, None)
+
+
+def _band_key_window(query_row, key_first, max_attn_len: int, keys: int, block_k: int):
+    """The first key of the ``keys``-wide window, within the key block from
+    ``key_first``, that holds every key of the block in the band of the 128-row
+    query strip from ``query_row``: the strip's lane-aligned band, clipped to the
+    block."""
+    band_first = (
+        jnp.maximum(query_row - max_attn_len, 0) // _QUERY_STRIP_ROWS
+    ) * _QUERY_STRIP_ROWS
+    key_lo = jnp.clip(band_first - key_first, 0, block_k - keys)
+    return pl.multiple_of(key_lo, _QUERY_STRIP_ROWS)
+
+
+def _band_strip_ranges(query_first, query_end, key_first, block_k: int, band):
+    """The 128-row query strips of rows ``[query_first, query_end)`` that see
+    the key block from ``key_first``, as (first, end of the strips of local rows
+    only, first strip holding a global row, end): local strips up to the last
+    whose band reaches the block, global strips from the block on."""
+    first_global, max_attn_len = band
+    strip = _QUERY_STRIP_ROWS
+    first = jnp.maximum(query_first // strip, key_first // strip)
+    last = _cdiv(query_end, strip)
+    first_global_strip = first_global // strip
+    band_last = jnp.minimum(
+        jnp.minimum(last, first_global_strip),
+        _cdiv(key_first + block_k + max_attn_len, strip),
+    )
+    return first, band_last, jnp.maximum(first, first_global_strip), last
+
+
+def _band_keys(max_attn_len: int, block_k: int) -> int:
+    """The keys a 128-row strip of local rows needs in a key block: its band,
+    widened to whole lanes, at most the block."""
+    return min(block_k, _QUERY_STRIP_ROWS * (1 + -(-max_attn_len // _QUERY_STRIP_ROWS)))
+
+
+def _semi_local_backward_strips(
+    q_stage_ref,
+    do_stage_ref,
+    k_masked_ref,
+    v_stage_ref,
+    dk_acc_ref,
+    dv_acc_ref,
+    dq_acc_ref,
+    *,
+    query_first,
+    query_end,
+    key_first,
+    first_target,
+    band,
+    alpha: float,
+    inv_n,
+    tanh_silu: bool,
+    num_heads: int,
+) -> None:
+    """``_semi_local_strips`` for the fused backward: accumulate dK and dV of
+    the key block staged from stage row ``key_first``, and dQ of query rows
+    ``[query_first, query_end)`` (staged from ``query_first``), over the query
+    strips that see the block. Q, dO (in place) and K (``k_masked_ref``) are
+    zeroed outside the sequence, as in ``_jagged_bwd_fused_kernel``."""
+    strip = _QUERY_STRIP_ROWS
+    block_k = k_masked_ref.shape[0]
+    band_keys = _band_keys(band[1], block_k)
+    first, band_last, global_first, last = _band_strip_ranges(
+        query_first, query_end, key_first, block_k, band
+    )
+
+    def _strip(index, key_lo, keys: int) -> None:
+        query_row = index * strip
+        query_offset = pl.multiple_of(query_row - query_first, strip)
+        q, do = (
+            _split_heads(ref[pl.ds(query_offset, strip), :], num_heads)
+            for ref in (q_stage_ref, do_stage_ref)
+        )
+        k = _split_heads(k_masked_ref[pl.ds(key_lo, keys), :], num_heads)
+        v = _split_heads(v_stage_ref[pl.ds(key_lo, keys), :], num_heads)
+        scores = jax.lax.dot(
+            q,
+            k,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        if tanh_silu:
+            h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
+            score_grad = _tanh_silu_grad_x2(h, t)
+        else:
+            scaled_scores = scores * alpha
+            weights = jax.nn.silu(scaled_scores) * inv_n
+            score_grad = _silu_grad(scaled_scores)
+        valid = _causal_stage_mask(
+            query_row, strip, keys, first_target, key_first + key_lo, band
+        )
+        weights = jnp.where(valid[None, :, :], weights, 0)
+        dv_update = jax.lax.dot(
+            cast(Any, weights).astype(do.dtype),
+            do,
+            dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        dp = jax.lax.dot(
+            do,
+            v,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        ds = dp.astype(score_grad.dtype) * score_grad
+        if not tanh_silu:
+            ds = ds * inv_n
+        ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q.dtype)
+        dk_update = jax.lax.dot(
+            ds,
+            q,
+            dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        dq_update = jax.lax.dot(
+            ds,
+            k,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        if not tanh_silu:
+            dk_update = alpha * dk_update
+            dq_update = alpha * dq_update
+        key_rows = pl.ds(key_lo, keys)
+        dk_acc_ref[:, key_rows, :] = dk_acc_ref[:, key_rows, :] + dk_update
+        dv_acc_ref[:, key_rows, :] = dv_acc_ref[:, key_rows, :] + dv_update
+        dq_rows = pl.ds(pl.multiple_of(query_row, strip), strip)
+        dq_acc_ref[:, dq_rows, :] = dq_acc_ref[:, dq_rows, :] + dq_update
+
+    def _band_strip(index, carry):
+        key_lo = _band_key_window(index * strip, key_first, band[1], band_keys, block_k)
+        _strip(index, key_lo, band_keys)
+        return carry
+
+    def _global_strip(index, carry):
+        _strip(index, 0, block_k)
+        return carry
+
+    jax.lax.fori_loop(first, band_last, _band_strip, None)
+    jax.lax.fori_loop(global_first, last, _global_strip, None)
+
+
+def _band_query_blocks(key_first, block_k: int, block_q: int, end, band):
+    """The query blocks that see key rows ``[key_first, key_first + block_k)``
+    under the semi-local ``band``, as (count, index -> query block): the blocks
+    from the keys' own up to the last whose local rows reach back to them, then
+    the blocks holding global rows past those. Rows run to ``end``."""
+    first_global, max_attn_len = band
+    first = key_first // block_q
+    last = _cdiv(end, block_q)
+    band_end = jnp.minimum(_cdiv(key_first + block_k + max_attn_len, block_q), last)
+    global_first = jnp.maximum(first_global // block_q, band_end)
+    num_band = band_end - first
+    num_global = jnp.where(first_global < end, jnp.maximum(last - global_first, 0), 0)
+
+    def block(index):
+        return jnp.where(
+            index < num_band, first + index, global_first + index - num_band
+        )
+
+    return num_band + num_global, block
+
+
+def _jagged_bwd_dq_kernel(  # noqa: C901
     seq_offsets_ref,
     aligned_offsets_ref,
     num_targets_ref,
@@ -1525,6 +1884,8 @@ def _jagged_bwd_dq_kernel(
     block_q: int,
     query_tiles_per_program: int,
     tanh_silu: bool = False,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     sequence = pl.program_id(0)
     query_group = pl.program_id(1)
@@ -1584,9 +1945,26 @@ def _jagged_bwd_dq_kernel(
         # A negative count would put max_id past length, and the mask skip in
         # _keys_precede_queries reads that as the next sequence's keys being history.
         max_id = length - jnp.maximum(num_targets, 0)
+        band = None
+        first_kv_block = None
+        if max_attn_len:
+            # Local rows stream the KV blocks from ``max_attn_len`` rows back.
+            band = (
+                _first_global_row(max_id, full_attn_size),
+                max_attn_len,
+            )
+            first_kv_block = _band_first_kv_block(
+                query_group_start,
+                jnp.minimum(query_group_start + query_group_rows, length),
+                band,
+                block_k,
+            )
+
+        def _kv_block(index):
+            return index if first_kv_block is None else first_kv_block + index
 
         def _accumulate(k_stage_ref, v_stage_ref) -> None:
-            kv_block = pl.program_id(0)
+            kv_block = _kv_block(pl.program_id(0))
             kv_start = kv_block * block_k
             key_positions = kv_start + jnp.arange(block_k, dtype=jnp.int32)
             key_ids = jnp.minimum(key_positions, max_id)
@@ -1606,6 +1984,12 @@ def _jagged_bwd_dq_kernel(
                 active = (query_start < length) & (kv_start < query_end)
                 # Rows past ``length`` are dropped by the final store, as in forward.
                 interior = _keys_precede_queries(kv_start, block_k, query_start, max_id)
+                if band is not None:
+                    reaches, covers = _band_tile(
+                        query_start, query_end, kv_start, block_k, band
+                    )
+                    active = active & reaches
+                    interior = interior & covers
 
                 def _accumulate_query_tile(
                     masked: bool,
@@ -1633,7 +2017,13 @@ def _jagged_bwd_dq_kernel(
                         ds = dp * _silu_grad(scores)
                     if masked:
                         valid = _attention_mask(
-                            query_start, block_q, key_positions, key_ids, max_id, length
+                            query_start,
+                            block_q,
+                            key_positions,
+                            key_ids,
+                            max_id,
+                            length,
+                            band,
                         )
                         ds = jnp.where(valid[None, :, :], ds, 0)
                     dq_update = jax.lax.dot(
@@ -1655,13 +2045,15 @@ def _jagged_bwd_dq_kernel(
 
         def _kv_window(kv_block):
             kv_aligned_start = pl.multiple_of(
-                aligned_start + kv_block * block_k,
+                aligned_start + _kv_block(kv_block) * block_k,
                 _ALIGNMENT_ROWS,
             )
             return pl.ds(kv_aligned_start, kv_stage_rows), 0, 0
 
         query_group_end = jnp.minimum(query_group_start + query_group_rows, length)
         causal_upper = _cdiv(query_group_end, block_k)
+        if first_kv_block is not None:
+            causal_upper = causal_upper - first_kv_block
         kv_input_specs = (
             pl.BlockSpec(
                 (
@@ -1759,6 +2151,8 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
     block_k: int,
     block_q: int,
     tanh_silu: bool = False,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     sequence = pl.program_id(0)
     kv_block = pl.program_id(1)
@@ -1817,9 +2211,25 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
             1,
         )
         first_query_block = kv_start // block_q
+        num_query_blocks = _cdiv(length, block_q) - first_query_block
+        band = None
+        band_query_block = None
+        if max_attn_len:
+            band = (
+                _first_global_row(max_id, full_attn_size),
+                max_attn_len,
+            )
+            num_query_blocks, band_query_block = _band_query_blocks(
+                kv_start, block_k, block_q, length, band
+            )
+
+        def _query_block(index):
+            if band_query_block is None:
+                return first_query_block + index
+            return band_query_block(index)
 
         def _accumulate(q_stage_ref, do_stage_ref) -> None:
-            query_block = first_query_block + pl.program_id(0)
+            query_block = _query_block(pl.program_id(0))
             query_start = query_block * block_q
             q_tile = jnp.swapaxes(
                 q_stage_ref[pl.ds(prefix, block_q), :, :],
@@ -1862,6 +2272,7 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
                     key_ids[:keys],
                     max_id,
                     length,
+                    band,
                 )
                 weights = jnp.where(valid[None, :, :], weights, 0)
                 dv_update = jax.lax.dot(
@@ -1906,14 +2317,13 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
                 _update(0, block_q, block_k)
 
         def _query_window(query_block):
-            query_start = (first_query_block + query_block) * block_q
+            query_start = _query_block(query_block) * block_q
             query_aligned_start = pl.multiple_of(
                 aligned_start + query_start,
                 _ALIGNMENT_ROWS,
             )
             return pl.ds(query_aligned_start, q_stage_rows), 0, 0
 
-        num_query_blocks = _cdiv(length, block_q) - first_query_block
         query_input_specs = (
             pl.BlockSpec(
                 (
@@ -2020,6 +2430,8 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
     block_q: int,
     num_heads: int,
     tanh_silu: bool = False,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     """The backward for sequences longer than a block, on 2-D ``[rows, heads *
     dim]`` arrays in stage rows like ``_jagged_fwd_kernel``.
@@ -2032,6 +2444,12 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
     the query blocks that see them, and sums each query's dQ over the
     sequence's key blocks in ``dq_acc_ref``; the sequence's last block writes
     dQ. Each output hands its partial row groups on like the forward's.
+
+    With ``max_attn_len`` (semi-local), a key block streams only the query
+    blocks whose local rows reach back to it and those holding global rows
+    (``_band_query_blocks``), and each query block runs
+    ``_semi_local_backward_strips``: loops over its 128-row strips that see the
+    key block, so no temporary is a whole tile's.
     """
     num_sequences = seq_offsets_ref.shape[0] - 1
     inv_n = attn_scale_ref[0]
@@ -2076,10 +2494,16 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
         # The accumulators need no zeroing: key block 0 starts each query's dQ
         # sum, and the diagonal query block (the first) each key's dK and dV
         # sums, as from zeroed accumulators (see ``_update``). Rows they never
-        # reach are past the sequence's end, and written nowhere.
-        if block_q != block_k:
+        # reach are past the sequence's end, and written nowhere. The semi-local
+        # strips only add, and skip key block 0 for local query blocks.
+        if block_q != block_k or max_attn_len:
             dk_acc_ref[...] = jnp.zeros_like(dk_acc_ref)
             dv_acc_ref[...] = jnp.zeros_like(dv_acc_ref)
+        if max_attn_len:
+
+            @pl.when(kv_block == 0)
+            def _clear_dq() -> None:
+                dq_acc_ref[...] = jnp.zeros_like(dq_acc_ref)
 
         # Q, K and dO are zeroed outside the sequence, so the rows of the
         # neighbouring sequences, and the stale stage rows past the array's end,
@@ -2090,9 +2514,25 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
         # rows of its last key block).
         k_masked_ref[...] = _sequence_rows(k_stage_ref, prefix - key_first, length)
         first_query_block = key_first // block_q
+        num_query_blocks = _cdiv(end, block_q) - first_query_block
+        band = None
+        band_query_block = None
+        if max_attn_len:
+            band = (
+                _first_global_row(first_target, full_attn_size, prefix),
+                max_attn_len,
+            )
+            num_query_blocks, band_query_block = _band_query_blocks(
+                key_first, block_k, block_q, end, band
+            )
+
+        def _query_block(index):
+            if band_query_block is None:
+                return first_query_block + index
+            return band_query_block(index)
 
         def _accumulate(q_stage_ref, do_stage_ref) -> None:
-            query_block = first_query_block + pl.program_id(0)
+            query_block = _query_block(pl.program_id(0))
             query_first = query_block * block_q
             query_end = end - query_first
             if (
@@ -2303,16 +2743,44 @@ def _jagged_bwd_fused_kernel(  # noqa: C901
             else:
                 _update(0, block_q, block_k)
 
+        def _accumulate_semi_local(q_stage_ref, do_stage_ref) -> None:
+            assert band is not None
+            query_first = _query_block(pl.program_id(0)) * block_q
+            _zero_stage_outside(
+                (q_stage_ref, do_stage_ref),
+                (q_stage_ref, do_stage_ref),
+                prefix - query_first,
+                end - query_first,
+            )
+            _semi_local_backward_strips(
+                q_stage_ref,
+                do_stage_ref,
+                k_masked_ref,
+                v_stage_ref,
+                dk_acc_ref,
+                dv_acc_ref,
+                dq_acc_ref,
+                query_first=query_first,
+                query_end=jnp.minimum(query_first + block_q, end),
+                key_first=key_first,
+                first_target=first_target,
+                band=band,
+                alpha=alpha,
+                inv_n=inv_n,
+                tanh_silu=tanh_silu,
+                num_heads=num_heads,
+            )
+
         def _query_window(query_block):
             query_start = pl.multiple_of(
-                stage_start + (first_query_block + query_block) * block_q,
+                stage_start + _query_block(query_block) * block_q,
                 _ALIGNMENT_ROWS,
             )
             return pl.ds(query_start, jnp.minimum(block_q, rows - query_start)), 0
 
         pltpu.emit_pipeline(
-            _accumulate,
-            grid=(_cdiv(end, block_q) - first_query_block,),
+            _accumulate if band is None else _accumulate_semi_local,
+            grid=(num_query_blocks,),
             in_specs=tuple(
                 pl.BlockSpec(
                     (pl.BoundedSlice(block_q), ref.shape[1]),
@@ -3250,15 +3718,23 @@ def _split_heads(stage, num_heads: int) -> Any:
     )
 
 
-def _causal_stage_mask(first, rows: int, keys: int, first_target, key_first=0):
+def _causal_stage_mask(
+    first, rows: int, keys: int, first_target, key_first=0, band=None
+):
     """``_attention_mask`` for stage rows [first, first + rows) against stage rows
     [key_first, key_first + keys), with ``first_target`` the stage row of the
     sequence's first target: a history row sees the rows up to itself, a target
     row the history and itself. The kernels zero the keys outside the sequence,
-    whose scores are then 0 and SiLU(0) = 0, so no range checks are needed."""
+    whose scores are then 0 and SiLU(0) = 0, so no range checks are needed.
+    ``band`` (stage rows) adds the semi-local mask (``_in_band``)."""
     query_rows = first + jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
     key_rows = key_first + jax.lax.broadcasted_iota(jnp.int32, (1, keys), 1)
-    return (key_rows < jnp.minimum(query_rows, first_target)) | (key_rows == query_rows)
+    valid = (key_rows < jnp.minimum(query_rows, first_target)) | (
+        key_rows == query_rows
+    )
+    if band is not None:
+        valid = valid & _in_band(query_rows, key_rows, band)
+    return valid
 
 
 def _strip_rows(single_block: bool) -> int:
@@ -3311,6 +3787,8 @@ def _jagged_fwd_single_block_kernel(
     num_heads: int,
     tanh_silu: bool = False,
     per_step: int = 1,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     """``_jagged_fwd_kernel`` for sequences that fit one ``block``, as one
     pipeline over the sequences, ``per_step`` at a time. A sequence lies in its
@@ -3318,10 +3796,15 @@ def _jagged_fwd_single_block_kernel(
     inv_n = attn_scale_ref[0]
     dim = out_hbm_ref.shape[1] // num_heads
 
+    def _band(start, first_target):
+        if not max_attn_len:
+            return None
+        return (_first_global_row(first_target, full_attn_size, start), max_attn_len)
+
     def _strip(tiles, first, rows, keys):
         """One query strip of one sequence, in phases: scores, weights,
         output."""
-        q_tile, k_tile, v_tile, first_target, out_ref = tiles
+        q_tile, k_tile, v_tile, band, first_target, out_ref = tiles
         scores = jax.lax.dot(
             q_tile[:, first : first + rows, :],
             k_tile[:, :keys, :],
@@ -3333,7 +3816,7 @@ def _jagged_fwd_single_block_kernel(
             _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
         else:
             weights = jax.nn.silu(scores * alpha) * inv_n
-        valid = _causal_stage_mask(first, rows, keys, first_target)
+        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
         weights = cast(Any, jnp.where(valid[None, :, :], weights, 0)).astype(
             v_tile.dtype
         )
@@ -3360,7 +3843,8 @@ def _jagged_fwd_single_block_kernel(
             q_tile = _split_heads(q_stage_ref[...], num_heads)
             k_tile = _split_heads(_stage_rows(k_stage_ref, start, end), num_heads)
             v_tile = _split_heads(_stage_rows(v_stage_ref, start, end), num_heads)
-            tiles.append((q_tile, k_tile, v_tile, first_target, out_ref))
+            band = _band(start, first_target)
+            tiles.append((q_tile, k_tile, v_tile, band, first_target, out_ref))
         # A strip's weights are computed between other strips' matmuls.
         _interleave(
             _strip(sequence_tiles, *strip)
@@ -3401,6 +3885,8 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
     num_heads: int,
     tanh_silu: bool = False,
     per_step: int = 1,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     """``_jagged_bwd_fused_kernel`` for sequences that fit one ``block``, as one
     pipeline over the sequences, ``per_step`` at a time, with one dK and one
@@ -3409,14 +3895,21 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
     inv_n = attn_scale_ref[0]
     dim = dq_hbm_ref.shape[1] // num_heads
 
+    def _band(start, first_target):
+        if not max_attn_len:
+            return None
+        return (_first_global_row(first_target, full_attn_size, start), max_attn_len)
+
     def _strip(tiles, first, rows, keys):
         """One query strip of one sequence."""
-        q_tile, k_tile, v_tile, do_tile, first_target, dk_acc, dv_acc, grads = tiles
+        q_tile, k_tile, v_tile, do_tile, band, first_target, dk_acc, dv_acc, grads = (
+            tiles
+        )
         dq_ref = grads[2]
         q_strip = q_tile[:, first : first + rows, :]
         do_strip = do_tile[:, first : first + rows, :]
         k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
-        valid = _causal_stage_mask(first, rows, keys, first_target)
+        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
         scores = jax.lax.dot(
             q_strip,
             k_keys,
@@ -3478,15 +3971,26 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
             dk_acc, dv_acc = dk_acc_ref.at[index], dv_acc_ref.at[index]
             dk_acc[...] = jnp.zeros(dk_acc.shape, dk_acc.dtype)
             dv_acc[...] = jnp.zeros(dv_acc.shape, dv_acc.dtype)
+            band = _band(start, first_target)
             tiles.append(
-                (q_tile, k_tile, v_tile, do_tile, first_target, dk_acc, dv_acc, grads)
+                (
+                    q_tile,
+                    k_tile,
+                    v_tile,
+                    do_tile,
+                    band,
+                    first_target,
+                    dk_acc,
+                    dv_acc,
+                    grads,
+                )
             )
         # Strip by strip (``_interleave`` was slower here); a sequence's strips
         # add to its dK and dV in strip order.
         for strip in _query_strips(block, seq_rows, single_block=True):
             for sequence_tiles in tiles:
                 _strip(sequence_tiles, *strip)
-        for _, _, _, _, _, dk_acc, dv_acc, (dk_ref, dv_ref, _) in tiles:
+        for *_, dk_acc, dv_acc, (dk_ref, dv_ref, _) in tiles:
             if tanh_silu:
                 dk = dk_acc[...] * (0.5 * alpha * inv_n)
                 dv = dv_acc[...] * inv_n
@@ -3524,6 +4028,8 @@ def _native_jagged_hstu_attention_backward(
     block_k: int,
     block_q: int,
     query_tiles_per_program: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     num_sequences = seq_offsets.shape[0] - 1
     num_heads = q.shape[1]
@@ -3563,6 +4069,7 @@ def _native_jagged_hstu_attention_backward(
                 padded_seq_len=pl.cdiv(_single_block_seq_rows(max_seq_len), block_q)
                 * block_q,
                 itemsize=q.dtype.itemsize,
+                max_attn_len=max_attn_len,
             )
             <= _FUSED_BACKWARD_VMEM_LIMIT
         )
@@ -3629,6 +4136,8 @@ def _native_jagged_hstu_attention_backward(
                 num_heads=num_heads,
                 tanh_silu=_tanh_silu_enabled(),
                 per_step=per_step,
+                max_attn_len=max_attn_len,
+                full_attn_size=full_attn_size,
             )
             # The pipeline's per-sequence scalars replace the offsets, aligned
             # offsets and targets.
@@ -3653,8 +4162,10 @@ def _native_jagged_hstu_attention_backward(
             k_masked = pltpu.VMEM((block_k, num_heads * dqk), k.dtype)
             num_blocks = pl.cdiv(seq_rows, block_k)
             num_steps = num_sequences * num_blocks * (num_blocks + 1) // 2
+            # The flat kernel has no semi-local mask.
             if (
-                block_q == block_k
+                not max_attn_len
+                and block_q == block_k
                 and num_blocks < 1 << _BWD_STEP_BITS
                 and num_steps * _STEP_TABLE_WORDS * 4 <= _STEP_TABLE_BYTES
             ):
@@ -3718,6 +4229,8 @@ def _native_jagged_hstu_attention_backward(
                     block_q=block_q,
                     num_heads=num_heads,
                     tanh_silu=_tanh_silu_enabled(),
+                    max_attn_len=max_attn_len,
+                    full_attn_size=full_attn_size,
                 )
                 blocks = _sequence_blocks(
                     scalar_args[0], block_k, num_sequences * num_blocks
@@ -3768,6 +4281,8 @@ def _native_jagged_hstu_attention_backward(
         "block_k": block_k,
         "block_q": block_q,
         "tanh_silu": _tanh_silu_enabled(),
+        "max_attn_len": max_attn_len,
+        "full_attn_size": full_attn_size,
     }
     num_query_groups = dq_padded_seq_len // query_group_rows
     q_stage_rows = query_group_rows + _ALIGNMENT_ROWS
@@ -3789,11 +4304,8 @@ def _native_jagged_hstu_attention_backward(
     dq = pl.pallas_call(
         functools.partial(
             _jagged_bwd_dq_kernel,
-            alpha=alpha,
-            block_k=block_k,
-            block_q=block_q,
             query_tiles_per_program=query_tiles_per_program,
-            tanh_silu=_tanh_silu_enabled(),
+            **kernel_params,
         ),
         out_shape=dq_shape,
         grid_spec=dq_grid_spec,
@@ -3839,8 +4351,11 @@ def pallas_jagged_hstu_attention_backward(
     block_k: int | None = None,
     block_q: int | None = None,
     query_tiles_per_program: int | None = None,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Compute HSTU gradients while reading Q/K/V from packed storage."""
+    """Compute HSTU gradients while reading Q/K/V from packed storage.
+    ``max_attn_len`` and ``full_attn_size`` as in ``pallas_jagged_hstu_attention``."""
     from recir.ops.pallas.hstu_attention import pallas_hstu_attention_backward
 
     block_k, block_q, query_tiles_per_program = _tile_config(
@@ -3860,6 +4375,8 @@ def pallas_jagged_hstu_attention_backward(
         block_k=block_k,
         block_q=block_q,
         query_tiles_per_program=query_tiles_per_program,
+        max_attn_len=max_attn_len,
+        full_attn_size=full_attn_size,
     )
     if grad_out.shape != v.shape:
         raise ValueError("grad_out must have packed shape [T, H, Dv]")
@@ -3882,6 +4399,8 @@ def pallas_jagged_hstu_attention_backward(
             interpret=True,
             block_k=block_k,
             block_q=block_q,
+            max_attn_len=max_attn_len,
+            full_attn_size=full_attn_size,
         )
         return _dense_gradients_to_packed(dq, dk, dv, seq_offsets, q.shape[0])
     else:
@@ -3904,6 +4423,8 @@ def pallas_jagged_hstu_attention_backward(
             block_k=block_k,
             block_q=block_q,
             query_tiles_per_program=query_tiles_per_program,
+            max_attn_len=max_attn_len,
+            full_attn_size=full_attn_size,
         )
 
 
@@ -3918,6 +4439,8 @@ def _validate_jagged_hstu_attention_inputs(
     block_k: int,
     block_q: int,
     query_tiles_per_program: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> int:
     """Shape checks, returning the sequence count.
 
@@ -3946,6 +4469,12 @@ def _validate_jagged_hstu_attention_inputs(
         raise ValueError(
             "block_q, block_k, and query_tiles_per_program must be positive"
         )
+    if max_attn_len < 0 or full_attn_size < 0:
+        raise ValueError("max_attn_len and full_attn_size must be non-negative")
+    if bool(full_attn_size) != bool(max_attn_len):
+        # Without global rows Hammer keeps the targets in the band; the kernels
+        # make them global.
+        raise ValueError("max_attn_len and full_attn_size must be set together")
     return num_sequences
 
 
@@ -3964,11 +4493,19 @@ def pallas_jagged_hstu_attention(
     block_k: int | None = None,
     block_q: int | None = None,
     query_tiles_per_program: int | None = None,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> jax.Array:
     """Compute HSTU attention from packed Q/K/V and return packed output.
 
     ``interpret=True`` uses the dense Pallas interpreter path because native
     runtime-sized DMA extents cannot be discharged by the CPU interpreter.
+
+    ``max_attn_len > 0`` makes the attention semi-local, as hammer's
+    ``max_attn_len`` / ``full_attn_size``: the last ``full_attn_size`` history
+    rows and the targets see their whole causal prefix, and every other row
+    only itself and the ``max_attn_len`` rows before it. The programs skip the
+    KV (or query) tiles outside the band.
     """
     block_k, block_q, query_tiles_per_program = _tile_config(
         block_k,
@@ -3987,6 +4524,8 @@ def pallas_jagged_hstu_attention(
         block_k=block_k,
         block_q=block_q,
         query_tiles_per_program=query_tiles_per_program,
+        max_attn_len=max_attn_len,
+        full_attn_size=full_attn_size,
     )
     if num_targets is None:
         num_targets = jnp.zeros((num_sequences,), dtype=seq_offsets.dtype)
@@ -4012,6 +4551,8 @@ def pallas_jagged_hstu_attention(
             interpret=True,
             block_q=block_q,
             block_k=block_k,
+            max_attn_len=max_attn_len,
+            full_attn_size=full_attn_size,
         )
         if not static_inv_n:
             dense_output = (dense_output * resolved_inv_n).astype(q.dtype)
@@ -4033,4 +4574,6 @@ def pallas_jagged_hstu_attention(
         block_k,
         block_q,
         query_tiles_per_program,
+        max_attn_len,
+        full_attn_size,
     )
