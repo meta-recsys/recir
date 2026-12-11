@@ -257,6 +257,31 @@ TEST(KjtSplitPerFeatureTest, UsesRuntimeStrideWhenTracedStrideIsStale) {
   EXPECT_TRUE(result[1].equal(at::tensor({2, 3, 4}, options)));
 }
 
+TEST(KjtSplitPerFeatureTest, SplitsFromNonzeroInt32Offsets) {
+  const auto values = at::arange(8, at::TensorOptions().dtype(at::kFloat));
+  const auto offsets =
+      at::tensor({2, 3, 3, 7}, at::TensorOptions().dtype(at::kInt));
+
+  const auto result = kjtSplitPerFeature(values, offsets, 1, 3);
+
+  ASSERT_EQ(result.size(), 3);
+  EXPECT_TRUE(result[0].equal(values.slice(0, 2, 3)));
+  EXPECT_TRUE(result[1].equal(values.slice(0, 3, 3)));
+  EXPECT_TRUE(result[2].equal(values.slice(0, 3, 7)));
+}
+
+TEST(KjtSplitPerFeatureTest, OutputsDoNotAliasValues) {
+  const auto options = at::TensorOptions().dtype(at::kLong);
+  auto values = at::arange(4, options);
+  const auto offsets = at::tensor({0, 1, 4}, options);
+
+  const auto result = kjtSplitPerFeature(values, offsets, 1, 2);
+  values.fill_(-1);
+
+  EXPECT_TRUE(result[0].equal(at::tensor({0}, options)));
+  EXPECT_TRUE(result[1].equal(at::tensor({1, 2, 3}, options)));
+}
+
 TEST(KjtSplitPerFeatureTest, RejectsUnevenRuntimeStride) {
   const auto options = at::TensorOptions().dtype(at::kLong);
   const auto values = at::arange(4, options);
@@ -274,6 +299,17 @@ TEST(KjtLengthsPerFeatureTest, DerivesStrideFromRuntimeOffsets) {
   ASSERT_EQ(result.size(), 2);
   EXPECT_TRUE(result[0].equal(at::tensor({2}, options)));
   EXPECT_TRUE(result[1].equal(at::tensor({3}, options)));
+}
+
+TEST(KjtLengthsPerFeatureTest, ReturnsEmptyLengthsForEmptyBatch) {
+  const auto options = at::TensorOptions().dtype(at::kLong);
+  const auto offsets = at::tensor({0}, options);
+
+  const auto result = kjtLengthsPerFeature(offsets, 2);
+
+  ASSERT_EQ(result.size(), 2);
+  EXPECT_EQ(result[0].numel(), 0);
+  EXPECT_EQ(result[1].numel(), 0);
 }
 
 TEST(KjtLengthsPerFeatureTest, RejectsUnevenRuntimeStride) {
