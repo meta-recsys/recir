@@ -1046,6 +1046,153 @@ class CoScalingJaggedDmaTest(unittest.TestCase):
             self.assertTrue((self._bits(g) == self._bits(r)).all())
 
     @staticmethod
+    def _np_copy(
+        values: "Any",
+        starts: list[int],
+        destinations: list[int],
+        sizes: list[int],
+        capacity: int,
+    ) -> "Any":
+        """``copy_jagged_tiled_segments`` in numpy."""
+        import numpy as np
+
+        v = np.asarray(values)
+        out = np.zeros((capacity,) + v.shape[1:], v.dtype)
+        for start, destination, size in zip(starts, destinations, sizes):
+            size = max(0, min(size, v.shape[0] - start, capacity - destination))
+            out[destination : destination + size] = v[start : start + size]
+        return out
+
+    def test_packed_merge_matches_numpy(self) -> None:  # noqa: C901
+        """bf16 windows merge as packed words: in-place, padded, concat, split
+        copies equal numpy bit for bit (incl. -0.0) with odd and even shifts,
+        segments starting near source row 0 (negative shifts) and windows
+        running past the source's end; f32 takes the unpacked merge.
+        Lowers for TPU with every in-kernel roll shift in 32 bits under x64."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_dma_ops import (
+            concat_jagged_tiled_dma,
+            copy_jagged_tiled_segments,
+            split_jagged_tiled_dma,
+        )
+
+        rng = np.random.default_rng(8)
+        starts = [0, 3, 1501, 4999, 2100, 700, 1, 4470]
+        sizes = [1100, 0, 2600, 1, 2900, 513, 527, 530]
+        destinations = [5, 1105, 1106, 3711, 3713, 6612, 7130, 7660]
+        offsets_left = [0, 1701, 1701, 4100, 5000]
+        offsets_right = [0, 513, 1300, 1303, 1900]
+        starts_a, sizes_a, destinations_a, left_a, right_a = (
+            jnp.asarray(x, jnp.int32)
+            for x in (
+                starts,
+                sizes,
+                destinations,
+                offsets_left,
+                offsets_right,
+            )
+        )
+
+        def copies(v: "Any", w: "Any") -> "Any":
+            both = concat_jagged_tiled_dma(v, left_a, w, right_a, 6900, True)
+            return (
+                copy_jagged_tiled_segments(
+                    v, starts_a, destinations_a, sizes_a, 8200, True, False
+                ),
+                copy_jagged_tiled_segments(
+                    v, starts_a, destinations_a, sizes_a, 6000, True, True
+                ),
+                both,
+                *split_jagged_tiled_dma(both, left_a, right_a, 5000, 1900, True),
+            )
+
+        for dtype, width, rows in (
+            (jnp.bfloat16, 512, 5000),
+            (jnp.bfloat16, 128, 5003),
+            (jnp.bfloat16, 1152, 5000),
+            (jnp.float32, 256, 5000),
+        ):
+            values = self._values(rng, (rows, width), dtype)
+            other = self._values(rng, (1900, width), dtype)
+            v, w = np.asarray(values), np.asarray(other)
+            concat = np.concatenate(
+                [
+                    part
+                    for i in range(4)
+                    for part in (
+                        v[offsets_left[i] : offsets_left[i + 1]],
+                        w[offsets_right[i] : offsets_right[i + 1]],
+                    )
+                ]
+            )
+            copied = self._np_copy(v, starts, destinations, sizes, 8200)
+            want = (
+                copied,
+                self._np_copy(v, starts, destinations, sizes, 6000),
+                concat,
+                v[:5000],
+                w,
+            )
+            got = jax.jit(copies)(values, other)
+            case = (dtype, width, rows)
+            for i, (g, expected) in enumerate(zip(got, want, strict=True)):
+                self.assertEqual(g.dtype, values.dtype, case)
+                same = self._bits(g) == self._bits(jnp.asarray(expected))
+                self.assertTrue(same.all(), (case, i))
+
+        # Short sources (one window or less) and every shift parity of a single
+        # copied segment, against numpy.
+        for rows in (1, 9, 527, 528, 529, 1055, 1057):
+            values = self._values(rng, (rows, 128), jnp.bfloat16)
+            ref = self._bits(values)
+            for start in sorted({0, 1, 7, 8, 9, max(0, rows - 3)}):
+                if start >= rows:
+                    continue
+                for destination in (0, 1, 6, 511, 513):
+                    size = rows - start
+                    got = copy_jagged_tiled_segments(
+                        values,
+                        jnp.asarray([start], jnp.int32),
+                        jnp.asarray([destination], jnp.int32),
+                        jnp.asarray([size], jnp.int32),
+                        destination + size + 5,
+                        True,
+                        pad_sources=False,
+                    )
+                    want = np.zeros((destination + size + 5, 128), np.uint16)
+                    want[destination : destination + size] = ref[start:]
+                    self.assertTrue(
+                        (self._bits(got) == want).all(), (rows, start, destination)
+                    )
+
+        def tpu_copy(v: "Any") -> "Any":
+            return copy_jagged_tiled_segments(
+                v, starts_a, destinations_a, sizes_a, 8200, False, False
+            )
+
+        def wide_shifts(jaxpr: "Any") -> list[str]:
+            found = []
+            for eqn in jaxpr.eqns:
+                if "roll" in eqn.primitive.name or "rotate" in eqn.primitive.name:
+                    for v in eqn.invars:
+                        dtype = getattr(v.aval, "dtype", None)
+                        if dtype is not None and np.dtype(dtype).itemsize == 8:
+                            found.append(f"{eqn.primitive}: {v.aval}")
+                for sub in jax.core.jaxprs_in_params(eqn.params):
+                    found += wide_shifts(sub)
+            return found
+
+        values = jnp.zeros((5000, 512), jnp.bfloat16)
+        text = (
+            jax.jit(tpu_copy).trace(values).lower(lowering_platforms=("tpu",)).as_text()
+        )
+        self.assertIn("jagged_output_tile_dma", text)
+        with jax.enable_x64(True):
+            self.assertEqual([], wide_shifts(jax.make_jaxpr(tpu_copy)(values).jaxpr))
+
+    @staticmethod
     def _largest_pad_rows(jaxpr: "Any") -> int:
         """Rows of the largest 2-D ``pad`` output anywhere in the program."""
         largest = 0
@@ -1063,7 +1210,7 @@ class CoScalingJaggedDmaTest(unittest.TestCase):
 
     def test_unpadded_sources_match_padded(self) -> None:
         """pad_sources=False reads the source in place (window clamped at row 0,
-        a 1040-row tail copy past the end) and equals the padded-source kernel
+        a two-window tail copy past the end) and equals the padded-source kernel
         and a numpy copy bit for bit, at every source edge."""
         import jax
         import jax.numpy as jnp
@@ -1111,15 +1258,17 @@ class CoScalingJaggedDmaTest(unittest.TestCase):
                     (self._bits(got) == self._bits(jnp.asarray(want, dtype))).all(),
                     case,
                 )
+                # A read window is 528 rows for bf16 (packed merge), 520 else.
+                span = 528 if dtype == jnp.bfloat16 else 520
                 largest = self._largest_pad_rows(
                     jax.make_jaxpr(lambda v: copy(v, False))(values).jaxpr
                 )
-                self.assertLessEqual(largest, 1040, case)
+                self.assertLessEqual(largest, 2 * span, case)
                 self.assertEqual(
                     self._largest_pad_rows(
                         jax.make_jaxpr(lambda v: copy(v, True))(values).jaxpr
                     ),
-                    rows + 1032,
+                    rows + 512 + span,
                 )
 
     def test_multitile_no_full_size_pad(self) -> None:
@@ -1168,7 +1317,8 @@ class CoScalingJaggedDmaTest(unittest.TestCase):
         self.assertTrue((self._bits(padded) == self._bits(want[0])).all())
         self.assertTrue((self._bits(jagged) == self._bits(want[1])).all())
         for jaxpr in jaxprs:
-            self.assertLessEqual(self._largest_pad_rows(jaxpr), 1040)
+            # Two 528-row bf16 windows at most.
+            self.assertLessEqual(self._largest_pad_rows(jaxpr), 1056)
             # No lax.cond fallback around the copy (the kernel's own pl.when
             # conds live inside the pallas_call).
             self.assertNotIn("cond", {e.primitive.name for e in jaxpr.eqns})
