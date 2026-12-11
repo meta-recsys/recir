@@ -1324,5 +1324,127 @@ class CoScalingJaggedDmaTest(unittest.TestCase):
             self.assertNotIn("cond", {e.primitive.name for e in jaxpr.eqns})
 
 
+class JaggedDmaBf16OutTest(unittest.TestCase):
+    """The bf16 outputs of the concat/split DMA conds sit behind an
+    optimization barrier, so the consumers' upcast stays out of the cond
+    branches. Split and concat (each the other's backward), followed by f32
+    layer-norm-style consumers of the upcast outputs, give the same bits as
+    the conds without the barrier, single- and multi-device."""
+
+    @staticmethod
+    def _bits(x: "Any") -> "Any":
+        import numpy as np
+
+        return np.asarray(x).view(np.uint16 if x.dtype.itemsize == 2 else np.uint32)
+
+    @staticmethod
+    def _consume(x: "Any") -> "Any":
+        """What the CoScaling layer norm and its backward read of an upcast
+        output: row means and variances, the normalized rows, a column sum."""
+        import jax
+        import jax.numpy as jnp
+
+        f = x.astype(jnp.float32)
+        mean = f.mean(axis=-1, keepdims=True)
+        var = ((f - mean) ** 2).mean(axis=-1, keepdims=True)
+        normed = ((f - mean) * jax.lax.rsqrt(var + 1e-5)).astype(jnp.bfloat16)
+        return mean, var, normed, f.sum(axis=0), f
+
+    def _check(self, split: "Any", concat: "Any", args: "Any") -> None:
+        import functools
+        from unittest.mock import patch
+
+        import jax
+        from recir.torchax.ops import jagged_dma_ops, jagged_ops
+
+        def step(values: "Any", *rest: "Any") -> "Any":
+            left, right = split(values, *rest)
+            joined = concat(left, right, *rest)
+            return [self._consume(x) for x in (left, right, joined)]
+
+        results, jaxprs = {}, {}
+        for barrier in (False, True):
+            bf16_out = jagged_ops._bf16_out if barrier else (lambda outputs: outputs)
+            # The lowerings call the kernels without interpret on CPU.
+            with (
+                patch.dict(
+                    "os.environ", {"RECIR_JAGGED_CONCAT_SPLIT_IMPL": "output_tile_dma"}
+                ),
+                patch.object(jagged_ops, "_bf16_out", bf16_out),
+                patch.object(
+                    jagged_dma_ops,
+                    "concat_jagged_tiled_dma",
+                    functools.partial(
+                        jagged_dma_ops.concat_jagged_tiled_dma, interpret=True
+                    ),
+                ),
+                patch.object(
+                    jagged_dma_ops,
+                    "split_jagged_tiled_dma",
+                    functools.partial(
+                        jagged_dma_ops.split_jagged_tiled_dma, interpret=True
+                    ),
+                ),
+            ):
+                # A fresh function per setting: jit caches traces by function.
+                results[barrier] = jax.jit(lambda *a: step(*a))(*args)
+                jaxprs[barrier] = str(jax.make_jaxpr(lambda *a: step(*a))(*args))
+        # One barrier per cond (the interpret-mode kernels have their own).
+        barriers = {b: j.count("optimization_barrier") for b, j in jaxprs.items()}
+        self.assertEqual(barriers[True] - barriers[False], 2, barriers)
+        self.assertIn("pallas_call", jaxprs[True])
+        for got, want in zip(
+            jax.tree.leaves(results[True]), jax.tree.leaves(results[False])
+        ):
+            self.assertEqual(got.dtype, want.dtype)
+            self.assertTrue((self._bits(got) == self._bits(want)).all())
+
+    def _inputs(self, devices: int) -> "Any":
+        import jax.numpy as jnp
+        import numpy as np
+
+        rng = np.random.default_rng(7)
+        left = np.tile(np.array([3, 0, 130, 7], np.int32), devices)
+        right = np.tile(np.array([1, 20, 0, 140], np.int32), devices)
+        offsets_left = jnp.asarray(np.concatenate([[0], np.cumsum(left)]), jnp.int32)
+        offsets_right = jnp.asarray(np.concatenate([[0], np.cumsum(right)]), jnp.int32)
+        x = rng.standard_normal((int(left.sum() + right.sum()), 256))
+        x.reshape(-1)[::9] = -0.0
+        values = jnp.asarray(x.astype(np.float32), jnp.bfloat16)
+        return values, offsets_left, offsets_right, int(left.sum()), int(right.sum())
+
+    def test_single_device_bit_exact(self) -> None:
+        from recir.torchax.ops.jagged_ops import (
+            _jax_concat_2d_jagged,
+            _jax_split_2d_jagged,
+        )
+
+        values, offsets_left, offsets_right, a, b = self._inputs(1)
+        self._check(
+            lambda v, ol, orr: _jax_split_2d_jagged(v, ol, orr, a, b),
+            lambda left, right, ol, orr: _jax_concat_2d_jagged(
+                left, ol, right, orr, a + b
+            ),
+            (values, offsets_left, offsets_right),
+        )
+
+    def test_multidevice_bit_exact(self) -> None:
+        import jax
+        from recir.torchax.ops.jagged_ops import (
+            _recir_concat_2d_jagged,
+            _recir_split_2d_jagged,
+        )
+
+        w = len(jax.devices())
+        if w < 2:
+            self.skipTest("need >= 2 jax devices")
+        values, offsets_left, offsets_right, a, b = self._inputs(w)
+        self._check(
+            lambda v, ol, orr: _recir_split_2d_jagged(v, ol, orr, a, b),
+            lambda left, right, ol, orr: _recir_concat_2d_jagged(left, ol, right, orr),
+            (values, offsets_left, offsets_right),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
