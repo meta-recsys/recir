@@ -263,7 +263,12 @@ def _copy_jagged_output_tiles(  # noqa: C901
     sizes_right: Any,
     capacity: int,
     interpret: bool = False,
+    pad_sources: bool = True,
 ) -> Any:
+    """``pad_sources=False`` reads the sources in place: a full-size padded copy
+    of each source costs an extra pass over it. Each read window then starts at
+    row 0 at the earliest, and a window that would run past the end reads from a
+    small zero-padded copy of the source's last rows instead."""
     dtype = jnp.uint16 if left.dtype == jnp.bfloat16 else jnp.uint32
     # On TPU, 16- and 32-bit values are read as they are and reinterpreted in
     # the kernel: an XLA bitcast of bf16 to uint16 is a copy of its own. The
@@ -295,12 +300,30 @@ def _copy_jagged_output_tiles(  # noqa: C901
     if rows == 0 or sizes_left.shape[0] == 0:
         return jnp.zeros((capacity,) + left.shape[1:], left.dtype)
     cap_left, cap_right = left.shape[0], right.shape[0]
-    left_bits = jnp.pad(
-        left_bits.reshape(cap_left, width), ((512, 520), (0, padded_width - width))
-    )
-    right_bits = jnp.pad(
-        right_bits.reshape(cap_right, width), ((512, 520), (0, padded_width - width))
-    )
+    if pad_sources:
+        sources = tuple(
+            jnp.pad(bits.reshape(rows_, width), ((512, 520), (0, padded_width - width)))
+            for bits, rows_ in ((left_bits, cap_left), (right_bits, cap_right))
+        )
+    else:
+        sources = ()
+        tails = ()
+        tail_starts = []
+        for bits, rows_ in ((left_bits, cap_left), (right_bits, cap_right)):
+            bits = bits.reshape(rows_, width)
+            if rows_ < 520 or padded_width != width:
+                # Shorter than one window (a copy of < 520 rows), or lane-sparse.
+                bits = jnp.pad(
+                    bits, ((0, max(0, 520 - rows_)), (0, padded_width - width))
+                )
+            rows_ = bits.shape[0]
+            # A window past the end starts at an aligned row above rows_ - 520
+            # and at or below rows_ - 1, so it lies within 1040 rows of start.
+            start_ = (rows_ - 520) // 8 * 8
+            sources += (bits,)
+            tails += (jnp.pad(bits[start_:], ((0, 1040 - (rows_ - start_)), (0, 0))),)
+            tail_starts.append((start_, rows_))
+        sources += tails
 
     def kernel(
         sa: Any,
@@ -309,13 +332,10 @@ def _copy_jagged_output_tiles(  # noqa: C901
         db: Any,
         la: Any,
         lb: Any,
-        a: Any,
-        b: Any,
-        out: Any,
-        tiles: Any,
-        semaphores: Any,
-        copies: Any,
+        *refs: Any,
     ) -> None:
+        *inputs, out, tiles, semaphores, copies = refs
+        a = inputs[0]
         tile_start = pl.program_id(0) * block_rows
         column = pl.program_id(1) * columns
         tile_end = jnp.minimum(tile_start + block_rows, capacity)
@@ -375,31 +395,69 @@ def _copy_jagged_output_tiles(  # noqa: C901
             return jax.lax.while_loop(empty, step, (group, side, *blocks(group, side)))
 
         def read(group: Any, side: Any, block: Any, slot: Any) -> Any:
+            """The window copies (one per input; the caller starts the one this
+            block reads) and the roll that lines the window up with the block."""
             source_start, destination_start, _ = segment(group, side)
             destination = tile_start + block * 512
-            source_position = source_start + 512 + destination - destination_start
-            aligned_source = pl.multiple_of(source_position // 8 * 8, 8)
 
-            def copy(source: Any) -> Any:
+            def window(source: Any, row: Any) -> Any:
                 return pltpu.make_async_copy(
-                    source.at[pl.ds(aligned_source, 520), pl.ds(column, columns)],
+                    source.at[pl.ds(row, 520), pl.ds(column, columns)],
                     tiles.at[slot],
                     semaphores.at[slot],
                 )
 
-            return copy, source_position - aligned_source
+            if pad_sources:
+                source_position = source_start + 512 + destination - destination_start
+                aligned_source = pl.multiple_of(source_position // 8 * 8, 8)
+                shift = source_position - aligned_source
+                return (
+                    [(side == s, window(inputs[s], aligned_source)) for s in (0, 1)],
+                    jnp.where(shift == 0, 0, 520 - shift),
+                )
+            # Row 0 of the block reads source row ``first`` (negative when the
+            # block starts before the segment); the window starts at or below
+            # every source row the block keeps.
+            first = source_start + destination - destination_start
+            aligned_source = jnp.maximum(first, 0) // 8 * 8
+            windows = []
+            for s in (0, 1):
+                tail_start, rows_ = tail_starts[s]
+                past_end = aligned_source + 520 > rows_
+                windows += [
+                    (
+                        (side == s) & ~past_end,
+                        window(inputs[s], pl.multiple_of(aligned_source, 8)),
+                    ),
+                    (
+                        (side == s) & past_end,
+                        window(
+                            inputs[2 + s],
+                            pl.multiple_of(aligned_source - tail_start, 8),
+                        ),
+                    ),
+                ]
+            shift = first - aligned_source
+            return windows, jnp.where(shift <= 0, -shift, 520 - shift)
 
         def start(group: Any, side: Any, block: Any, slot: Any) -> None:
-            copy, _ = read(group, side, block, slot)
-            pl.when(side == 0)(lambda: copy(a).start())
-            pl.when(side == 1)(lambda: copy(b).start())
+            windows, _ = read(group, side, block, slot)
+            for selected, copy in windows:
+                pl.when(selected)(copy.start)
 
         def merge(group: Any, side: Any, block: Any, slot: Any) -> None:
-            copy, shift = read(group, side, block, slot)
-            copy(a).wait()
+            windows, rotation = read(group, side, block, slot)
+            # Any copy into the slot waits for it: the windows are the same size.
+            if pad_sources:
+                windows[0][1].wait()
+            else:
+                pltpu.make_async_copy(
+                    a.at[pl.ds(0, 520), pl.ds(column, columns)],
+                    tiles.at[slot],
+                    semaphores.at[slot],
+                ).wait()
             _, destination_start, length = segment(group, side)
             destination = tile_start + block * 512
-            rotation = jnp.where(shift == 0, 0, 520 - shift)
             block_bits = tiles[slot]
             if typed_input:
                 block_bits = jax.lax.bitcast_convert_type(block_bits, dtype)
@@ -497,10 +555,7 @@ def _copy_jagged_output_tiles(  # noqa: C901
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             grid=(rows // block_rows, padded_width // columns),
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec(memory_space=pltpu.HBM),
-            ],
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * len(sources),
             out_specs=pl.BlockSpec(
                 (block_rows, columns),
                 lambda row, col, *unused: (row, col),
@@ -520,8 +575,7 @@ def _copy_jagged_output_tiles(  # noqa: C901
         destination_right.astype(jnp.int32),
         sizes_left.astype(jnp.int32),
         sizes_right.astype(jnp.int32),
-        left_bits,
-        right_bits,
+        *sources,
     )
     if typed_output:
         return bits.reshape((capacity,) + left.shape[1:])
@@ -551,13 +605,14 @@ def concat_jagged_tiled_dma(
     )
 
 
-def _copy_jagged_tiled_segments(
+def copy_jagged_tiled_segments(
     values: Any,
     source_starts: Any,
     destination_starts: Any,
     sizes: Any,
     capacity: int,
     interpret: bool = False,
+    pad_sources: bool = True,
 ) -> Any:
     return _copy_jagged_output_tiles(
         values,
@@ -570,6 +625,7 @@ def _copy_jagged_tiled_segments(
         jnp.zeros_like(sizes),
         capacity,
         interpret,
+        pad_sources,
     )
 
 
@@ -581,7 +637,7 @@ def split_jagged_tiled_dma(
     capacity_right: int,
     interpret: bool = False,
 ) -> tuple[Any, Any]:
-    left = _copy_jagged_tiled_segments(
+    left = copy_jagged_tiled_segments(
         values,
         offsets_left[:-1] + offsets_right[:-1],
         offsets_left[:-1],
@@ -589,7 +645,7 @@ def split_jagged_tiled_dma(
         capacity_left,
         interpret,
     )
-    right = _copy_jagged_tiled_segments(
+    right = copy_jagged_tiled_segments(
         values,
         offsets_left[1:] + offsets_right[:-1],
         offsets_right[:-1],
