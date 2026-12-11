@@ -8,6 +8,7 @@ per-position slots, and the backward's exchange layout."""
 
 import collections
 import os
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -23,8 +24,10 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.interpreters import mlir
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding import sparsecore_rowwise
+from recir.embedding.sparsecore_custom_call import _sc_fwd_p
 from recir.embedding.sparsecore_rowwise import (
     _coo_inputs,
     _device_inputs,
@@ -432,7 +435,6 @@ def _matmul(
     ids: Any,
     samples: Any,
     gains: Any,
-    num_minibatches: Any,
     table: Any,
     init: Any,
     **params: Any,
@@ -471,7 +473,6 @@ def _tpu_sparse_dense_matmul(
     global_device_count: int,
     sharding_strategy: str,
     num_sc_per_device: int,
-    perform_unstacking: bool = True,
 ) -> Dict[str, Any]:
     inputs = csr.sparse_dense_matmul_input
     stacked = {
@@ -480,7 +481,6 @@ def _tpu_sparse_dense_matmul(
             inputs.lhs_embedding_ids[name],
             inputs.lhs_sample_ids[name],
             inputs.lhs_gains[name],
-            csr.num_minibatches,
             ev_w[name].table,
             jnp.zeros(
                 (
@@ -492,14 +492,12 @@ def _tpu_sparse_dense_matmul(
         )
         for name, spec in _stacked_specs(feature_specs).items()
     }
-    if not perform_unstacking:
-        return stacked
     return _unstack(stacked, feature_specs, global_device_count, num_sc_per_device)
 
 
 _FAKE_JTE = SimpleNamespace(
-    tpu_sparse_dense_matmul=_tpu_sparse_dense_matmul,
     unstack_embedding_activations=_unstack,
+    get_stacked_table_specs=_stacked_specs,
 )
 
 
@@ -510,14 +508,22 @@ def _bits(a: Any) -> np.ndarray:
 class SubTableLookupTest(unittest.TestCase):
     """The lookup of a table split into two sub-tables (rows 0-29 and 30-59, two
     features) next to an unsplit one, through ``_unique_activations`` with a
-    stand-in for JTE's matmul. Summing the sub-tables' stacked activations
-    before unstacking must give the per-feature sums of unstacked activations
-    bit for bit."""
+    stand-in for JTE's matmul. Each stack's own activation buffer, and summing
+    the sub-tables' stacked activations before unstacking, must give the
+    per-feature sums of JTE's unstacked activations bit for bit."""
 
     _D, _SUB_ROWS, _COO = 4, 30, 16
     # feature -> (table, positions); every position's row is its own sample.
     _FEATURES = {"a": ("big", 8), "b": ("big", 4), "c": ("small", 4)}
     _STACKS = {"big": ["big@0", "big@1"], "small": ["small@0"]}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        mlir.register_lowering(
+            _sc_fwd_p,
+            mlir.lower_fun(_matmul, multiple_results=False),
+            platform="cpu",
+        )
 
     def _specs(self, b_offset: int = 8) -> Dict[str, Any]:
         specs, offsets = {}, {}
@@ -535,6 +541,8 @@ class SubTableLookupTest(unittest.TestCase):
                             stack_name=stack,
                             total_sample_count=12 if t == "big" else 4,
                             stack_embedding_dim=self._D,
+                            max_ids_per_partition=64,
+                            max_unique_ids_per_partition=64,
                         )
                     ),
                 )
@@ -572,9 +580,12 @@ class SubTableLookupTest(unittest.TestCase):
                 )
         return coo
 
-    def _steps(self, sum_stacks: bool, steps: int = 3) -> Dict[str, Any]:
+    def _steps(
+        self, sum_stacks: bool, reference: bool = False, steps: int = 3
+    ) -> Dict[str, Any]:
         """``steps`` SGD steps of a linear model on the looked-up rows, with
-        row-wise Adagrad on the tables."""
+        row-wise Adagrad on the tables. ``reference``: JTE's unstacked lookup,
+        summed per feature."""
         rng = np.random.default_rng(0)
         specs = self._specs()
         sub_of = self._sub_of(specs)
@@ -601,9 +612,17 @@ class SubTableLookupTest(unittest.TestCase):
                 num_minibatches=jnp.array(1, jnp.int32),
             )
             ev_w = {s: _Variables(t) for s, t in tables.items()}
-            return _unique_activations(
-                _FAKE_JTE, csr, ev_w, specs, sub_of, sums, 1, _NUM_SC
-            )
+            if not reference:
+                return _unique_activations(
+                    _FAKE_JTE, csr, ev_w, specs, sub_of, sums, 1, _NUM_SC
+                )
+            acts = _tpu_sparse_dense_matmul(csr, ev_w, specs, 1, "MOD", _NUM_SC)
+            out = {}
+            for f, subs in sub_of.items():
+                out[f] = acts[subs[0]]
+                for sub in subs[1:]:
+                    out[f] = out[f] + acts[sub]
+            return out
 
         def loss_fn(acts: Any, w: Any) -> Any:
             return sum(jnp.mean((a @ w) ** 2) for a in acts.values())
@@ -641,19 +660,24 @@ class SubTableLookupTest(unittest.TestCase):
             "mom": mom,
         }
 
-    def test_summing_stacks_changes_no_bit_over_steps(self) -> None:
-        off = self._steps(sum_stacks=False)
-        on = self._steps(sum_stacks=True)
-
-        self.assertEqual(off["losses"], on["losses"])
-        for f in off["acts"]:
-            np.testing.assert_array_equal(_bits(off["acts"][f]), _bits(on["acts"][f]))
-        np.testing.assert_array_equal(_bits(off["w"]), _bits(on["w"]))
-        for s in off["tables"]:
-            np.testing.assert_array_equal(
-                _bits(off["tables"][s]), _bits(on["tables"][s])
-            )
-            np.testing.assert_array_equal(_bits(off["mom"][s]), _bits(on["mom"][s]))
+    def test_lookup_changes_no_bit_over_steps(self) -> None:
+        off = self._steps(sum_stacks=False, reference=True)
+        for sum_stacks in (False, True):
+            on = self._steps(sum_stacks)
+            msg = f"sum_stacks={sum_stacks}"
+            self.assertEqual(off["losses"], on["losses"], msg)
+            for f in off["acts"]:
+                np.testing.assert_array_equal(
+                    _bits(off["acts"][f]), _bits(on["acts"][f]), msg
+                )
+            np.testing.assert_array_equal(_bits(off["w"]), _bits(on["w"]), msg)
+            for s in off["tables"]:
+                np.testing.assert_array_equal(
+                    _bits(off["tables"][s]), _bits(on["tables"][s]), msg
+                )
+                np.testing.assert_array_equal(
+                    _bits(off["mom"][s]), _bits(on["mom"][s]), msg
+                )
         # The rows are real (both sub-tables), and the updates move them.
         self.assertTrue(np.all(np.any(off["acts"]["a"] != 0, axis=1)))
         # Row 33's -0.0 plus the first sub-table's +0.0 is +0.0.
@@ -668,6 +692,51 @@ class SubTableLookupTest(unittest.TestCase):
         # Feature b at another row of the second sub-table's stack.
         specs = self._specs(b_offset=10)
         self.assertEqual({}, _summable_stacks(specs, self._sub_of(specs)))
+
+    def test_own_inits_lower_to_jte_custom_calls_with_their_own_buffers(self) -> None:
+        specs = self._specs()
+        coo = self._coo(
+            {"a": np.arange(8), "b": np.arange(4), "c": np.arange(4)}, specs
+        )
+        tables = {
+            s: jnp.zeros((self._SUB_ROWS, self._D), jnp.float32)
+            for stacks in self._STACKS.values()
+            for s in stacks
+        }
+
+        def lookup(coo: Any, tables: Any) -> Any:
+            csr = SimpleNamespace(
+                sparse_dense_matmul_input=SimpleNamespace(
+                    lhs_row_pointers={
+                        s: jnp.arange(4, dtype=jnp.int32) + 1 for s in coo
+                    },
+                    lhs_sample_ids={s: c[0] for s, c in coo.items()},
+                    lhs_embedding_ids={s: c[1] for s, c in coo.items()},
+                    lhs_gains={s: c[2] for s, c in coo.items()},
+                ),
+            )
+            ev_w = {s: _Variables(t) for s, t in tables.items()}
+            return _unique_activations(
+                _FAKE_JTE, csr, ev_w, specs, self._sub_of(specs), {}, 1, _NUM_SC
+            )
+
+        hlo = (
+            jax.jit(lookup)
+            .trace(coo, tables)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        calls = re.findall(
+            r"stablehlo.custom_call @SparseDenseMatmulOp\(([^)]*)\)", hlo
+        )
+        self.assertEqual(3, len(calls))
+        operands = [[o.strip() for o in c.split(",")] for c in calls]
+        # The 4 COO arrays, the table and the activation buffer, as JTE's call has.
+        self.assertEqual([6, 6, 6], [len(o) for o in operands])
+        self.assertEqual(3, len({o[-1] for o in operands}))
+        self.assertEqual(3, hlo.count("stablehlo.optimization_barrier"))
+        self.assertEqual(3, hlo.count("\\22pad_value\\22: 2147483647"))
+        self.assertIn("\\22device_type\\22: \\22DEVICE_TYPE_SPARSECORE\\22", hlo)
 
 
 class IdOrderBlocksTest(unittest.TestCase):

@@ -66,14 +66,18 @@ def _fwd_abstract(
     si,
     gn,
     table,
-    *,
+    *activation_init,
     device_batch_size,
     max_ids,
     max_unique_ids,
     sharding_strategy,
 ):
     del rp, ei, si, gn, max_ids, max_unique_ids, sharding_strategy
-    return core.ShapedArray((device_batch_size, table.shape[1]), jnp.float32)
+    out = core.ShapedArray((device_batch_size, table.shape[1]), jnp.float32)
+    for init in activation_init:
+        if (init.shape, init.dtype) != (out.shape, out.dtype):
+            raise ValueError(f"activation buffer {init} does not match {out}")
+    return out
 
 
 _sc_fwd_p.def_impl(functools.partial(xla.apply_primitive, _sc_fwd_p))
@@ -86,18 +90,21 @@ def _fwd_lowering(
     si,
     gn,
     table,
-    *,
+    *activation_init,
     device_batch_size,
     max_ids,
     max_unique_ids,
     sharding_strategy,
 ):
     (out_aval,) = ctx.avals_out
-    dim = ir.RankedTensorType(table.type).get_dim_size(1)
-    activation_init = hlo.broadcast(
-        hlo.constant(ir.DenseElementsAttr.get(np.float32(0.0))),
-        mlir.dense_int_array([device_batch_size, dim]),
-    )
+    if activation_init:
+        (init,) = activation_init
+    else:
+        dim = ir.RankedTensorType(table.type).get_dim_size(1)
+        init = hlo.broadcast(
+            hlo.constant(ir.DenseElementsAttr.get(np.float32(0.0))),
+            mlir.dense_int_array([device_batch_size, dim]),
+        )
     backend_config = json.dumps(
         {
             "sparse_dense_matmul_config": {
@@ -115,7 +122,7 @@ def _fwd_lowering(
         api_version=1,
         backend_config=backend_config,
         skip_ffi_layout_processing=True,
-    )(ctx, rp, ei, si, gn, table, activation_init)
+    )(ctx, rp, ei, si, gn, table, init)
 
 
 mlir.register_lowering(_sc_fwd_p, _fwd_lowering)
@@ -132,14 +139,20 @@ def sc_matmul_fwd(
     max_ids,
     max_unique_ids,
     sharding_strategy=1,
+    activation_init=None,
 ):
-    """SparseCore forward (stacked activation) without jte's primitive."""
+    """SparseCore forward (stacked activation) without jte's primitive.
+
+    The SparseCore adds the rows onto ``activation_init``, a
+    ``(device_batch_size, dim)`` f32 buffer; zeros built in the lowering if None.
+    """
     return _sc_fwd_p.bind(
         rp,
         ei,
         si,
         gn,
         table,
+        *(() if activation_init is None else (activation_init,)),
         device_batch_size=device_batch_size,
         max_ids=max_ids,
         max_unique_ids=max_unique_ids,
