@@ -271,8 +271,15 @@ def _stable_argsort(keys: jax.Array) -> jax.Array:
     """``jnp.argsort(keys, stable=True)`` as int32, by an unstable sort on (key,
     position): the pairs are distinct, so the order is the same, and XLA's TPU
     sort of them takes ~16% less time than a stable sort of the keys."""
+    return _sort_by_slot(keys)[1]
+
+
+def _sort_by_slot(keys: jax.Array) -> Tuple[jax.Array, jax.Array]:
+    """``(keys[order], order)`` for ``order = _stable_argsort(keys)``. The sort
+    carries the keys along, so the sorted keys need no second gather."""
     positions = jnp.arange(keys.shape[0], dtype=jnp.int32)
-    return jax.lax.sort((keys, positions), num_keys=2, is_stable=False)[1]
+    sorted_keys, order = jax.lax.sort((keys, positions), num_keys=2, is_stable=False)
+    return sorted_keys, order
 
 
 def _sort_pair(
@@ -1815,9 +1822,8 @@ class SparseCoreRowwiseTables:
                     sorted_dest.update(zip(group, ids))
                     continue
                 for s in group:
-                    order = _stable_argsort(slots[s])
+                    sorted_dest[s], order = _sort_by_slot(slots[s])
                     sorted_grads[s] = _take_rows(g, order)
-                    sorted_dest[s] = _take_rows(slots[s], order)
             return sorted_grads, sorted_dest
 
         def exchange_local(
