@@ -29,6 +29,7 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from recir.ops.pallas.hstu_attention import (
@@ -46,7 +47,6 @@ _FUSED_BACKWARD_SCORE_TILES = 4
 # Rows per query strip when a causal tile on the diagonal is computed in strips;
 # see ``_query_strips`` for the overrides.
 _QUERY_STRIP_ROWS = 128
-_AXIS = "torch_dist"
 _PAD_SEQS_PER_DEVICE: int | None = None
 _PADDED_NUM_SEQUENCES: int | None = None
 
@@ -78,43 +78,51 @@ def clear_pad_seqs_per_device() -> None:
     _PADDED_NUM_SEQUENCES = None
 
 
-def _pad_seqs_per_device(padded_batch_size: int) -> int:
-    if _PAD_SEQS_PER_DEVICE is None or _PADDED_NUM_SEQUENCES is None:
-        raise RuntimeError("packed Pallas HSTU padding rows were not configured")
+def assert_batch_aligned(seq_offsets: Any, world_size: int, total_rows: int) -> None:
+    """Raise unless each of the ``world_size`` row shards holds exactly its
+    whole sequences (checked only on concrete offsets)."""
+    if world_size <= 1 or isinstance(seq_offsets, jax.core.Tracer):
+        return
+    seq_lengths = np.diff(np.asarray(seq_offsets))
+    if seq_lengths.shape[0] % world_size:
+        raise ValueError(
+            f"packed Pallas HSTU batch {seq_lengths.shape[0]} is not divisible by "
+            f"world_size {world_size}"
+        )
+    local_batch = seq_lengths.shape[0] // world_size
+    group_sums = seq_lengths.reshape(world_size, local_batch).sum(axis=1)
+    sums = [int(value) for value in group_sums]
+    if any(value != total_rows // world_size for value in sums):
+        raise ValueError(
+            "packed Pallas HSTU requires each token shard to contain complete "
+            f"sequences; per-device counts={sums}, expected={total_rows // world_size}"
+        )
+
+
+def device_kernel_inputs(
+    seq_offsets: Any,
+    num_targets: Any,
+    *,
+    padded_batch_size: int,
+) -> tuple[Any, Any]:
+    """One device's kernel inputs ``(seq_offsets, num_targets)``. With
+    ``set_pad_seqs_per_device`` configured, the device's trailing pad sequences
+    are dropped: their rows lie past the last offset, where the kernels write
+    zeros. Unconfigured, they pass unchanged, which only one device allows."""
+    if _PAD_SEQS_PER_DEVICE is None:
+        if len(jax.devices()) > 1:
+            raise RuntimeError(
+                "packed Pallas HSTU on several devices needs set_pad_seqs_per_device"
+            )
+        return seq_offsets, num_targets
     if padded_batch_size != _PADDED_NUM_SEQUENCES:
         raise ValueError(
             "packed Pallas HSTU traced batch does not match its padding configuration"
         )
-    return _PAD_SEQS_PER_DEVICE
-
-
-def _assert_batch_aligned(
-    seq_lengths: Any,
-    world_size: int,
-    local_token_count: int,
-) -> None:
-    if isinstance(seq_lengths, jax.core.Tracer):
-        return
-    local_batch = seq_lengths.shape[0] // world_size
-    group_sums = seq_lengths.reshape(world_size, local_batch).sum(axis=1)
-    sums = [int(value) for value in group_sums]
-    if any(value != local_token_count for value in sums):
-        raise ValueError(
-            "packed Pallas HSTU requires each token shard to contain complete "
-            f"sequences; per-device counts={sums}, expected={local_token_count}"
-        )
-
-
-def _drop_pad_rows(
-    seq_lengths: Any,
-    num_targets: Any,
-    padded_batch_size: int,
-) -> tuple[Any, Any]:
-    pad_sequences = _pad_seqs_per_device(padded_batch_size)
-    keep = int(seq_lengths.shape[0]) - pad_sequences
+    keep = int(seq_offsets.shape[0]) - 1 - _PAD_SEQS_PER_DEVICE
     if keep <= 0:
         raise ValueError("packed Pallas HSTU padding removed every local sequence")
-    return seq_lengths[:keep], num_targets[:keep]
+    return seq_offsets[: keep + 1], num_targets[:keep]
 
 
 def _packed_to_dense(
@@ -1298,69 +1306,6 @@ def _native_jagged_hstu_attention(
         )(*scalar_args, *groups, *steps, *windows, flags, *hbm_args)
     output = _zero_unvisited_tail(output, seq_offsets)
     return output[: q.shape[0]].reshape(q.shape[0], num_heads, dv)
-
-
-def sample_sharded_jagged_hstu_attention(
-    q: Any,
-    k: Any,
-    v: Any,
-    seq_offsets: Any,
-    num_targets: Any,
-    attn_scale: Any,
-    *,
-    max_seq_len: int,
-    alpha: float,
-    world_size: int,
-    mesh: Any,
-    interpret: bool,
-    run_kernel: Callable[..., Any] | None = None,
-) -> Any:
-    """Run packed attention shard-locally on complete sequences."""
-    total_length = int(q.shape[0])
-    padded_batch_size = int(seq_offsets.shape[0]) - 1
-    if total_length % world_size or padded_batch_size % world_size:
-        raise ValueError("packed token and sequence counts must divide world_size")
-    local_token_count = total_length // world_size
-    seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-    _assert_batch_aligned(seq_lengths, world_size, local_token_count)
-
-    def _default_runner(q_, k_, v_, offsets_, targets_, scale_):
-        return pallas_jagged_hstu_attention(
-            q_,
-            k_,
-            v_,
-            offsets_,
-            targets_,
-            max_seq_len=max_seq_len,
-            scale=alpha,
-            inv_n=scale_,
-            interpret=interpret,
-        )
-
-    runner = _default_runner if run_kernel is None else run_kernel
-
-    def _call(q_, k_, v_, lengths_, targets_, scale_):
-        lengths_, targets_ = _drop_pad_rows(lengths_, targets_, padded_batch_size)
-        local_offsets = jnp.concatenate(
-            (jnp.zeros((1,), dtype=lengths_.dtype), jnp.cumsum(lengths_))
-        )
-        return runner(q_, k_, v_, local_offsets, targets_, scale_)
-
-    mapped: Any = jax.shard_map(
-        _call,
-        mesh=mesh,
-        in_specs=(
-            jax.sharding.PartitionSpec(_AXIS, None, None),
-            jax.sharding.PartitionSpec(_AXIS, None, None),
-            jax.sharding.PartitionSpec(_AXIS, None, None),
-            jax.sharding.PartitionSpec(_AXIS),
-            jax.sharding.PartitionSpec(_AXIS),
-            jax.sharding.PartitionSpec(),
-        ),
-        out_specs=jax.sharding.PartitionSpec(_AXIS, None, None),
-        check_vma=False,
-    )
-    return mapped(q, k, v, seq_lengths, num_targets, attn_scale)
 
 
 def _silu_grad(x: jax.Array) -> jax.Array:
@@ -3962,73 +3907,6 @@ def pallas_jagged_hstu_attention_backward(
         )
 
 
-def sample_sharded_jagged_hstu_attention_backward(
-    grad_out: Any,
-    q: Any,
-    k: Any,
-    v: Any,
-    seq_offsets: Any,
-    num_targets: Any,
-    attn_scale: Any,
-    *,
-    max_seq_len: int,
-    alpha: float,
-    world_size: int,
-    mesh: Any,
-    interpret: bool,
-    run_kernel: Callable[..., tuple[Any, Any, Any]] | None = None,
-) -> tuple[Any, Any, Any]:
-    """Run packed-input Pallas backward inside each complete-sequence shard."""
-    total_length = int(q.shape[0])
-    padded_batch_size = int(seq_offsets.shape[0]) - 1
-    if total_length % world_size or padded_batch_size % world_size:
-        raise ValueError("packed token and sequence counts must divide world_size")
-    local_token_count = total_length // world_size
-    seq_lengths = seq_offsets[1:] - seq_offsets[:-1]
-    _assert_batch_aligned(seq_lengths, world_size, local_token_count)
-
-    def _default_runner(do_, q_, k_, v_, offsets_, targets_, scale_):
-        return pallas_jagged_hstu_attention_backward(
-            do_,
-            q_,
-            k_,
-            v_,
-            offsets_,
-            targets_,
-            scale_,
-            max_seq_len=max_seq_len,
-            alpha=alpha,
-            interpret=interpret,
-        )
-
-    runner = _default_runner if run_kernel is None else run_kernel
-
-    def _call(do_, q_, k_, v_, lengths_, targets_, scale_):
-        lengths_, targets_ = _drop_pad_rows(lengths_, targets_, padded_batch_size)
-        local_offsets = jnp.concatenate(
-            (jnp.zeros((1,), dtype=lengths_.dtype), jnp.cumsum(lengths_))
-        )
-        return runner(do_, q_, k_, v_, local_offsets, targets_, scale_)
-
-    packed_spec = jax.sharding.PartitionSpec(_AXIS, None, None)
-    mapped: Any = jax.shard_map(
-        _call,
-        mesh=mesh,
-        in_specs=(
-            packed_spec,
-            packed_spec,
-            packed_spec,
-            packed_spec,
-            jax.sharding.PartitionSpec(_AXIS),
-            jax.sharding.PartitionSpec(_AXIS),
-            jax.sharding.PartitionSpec(),
-        ),
-        out_specs=(packed_spec, packed_spec, packed_spec),
-        check_vma=False,
-    )
-    return mapped(grad_out, q, k, v, seq_lengths, num_targets, attn_scale)
-
-
 def _validate_jagged_hstu_attention_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -4121,6 +3999,8 @@ def pallas_jagged_hstu_attention(
         q_dense, lengths = _packed_to_dense(q, seq_offsets, max_seq_len)
         k_dense, _ = _packed_to_dense(k, seq_offsets, max_seq_len)
         v_dense, _ = _packed_to_dense(v, seq_offsets, max_seq_len)
+        # The dense kernel takes a static 1/n; an array one scales the output.
+        static_inv_n = isinstance(resolved_inv_n, (int, float))
         dense_output = pallas_hstu_attention(
             q_dense,
             k_dense,
@@ -4128,11 +4008,13 @@ def pallas_jagged_hstu_attention(
             lengths,
             num_targets,
             scale=scale,
-            inv_n=resolved_inv_n,
+            inv_n=resolved_inv_n if static_inv_n else 1.0,
             interpret=True,
             block_q=block_q,
             block_k=block_k,
         )
+        if not static_inv_n:
+            dense_output = (dense_output * resolved_inv_n).astype(q.dtype)
         return _dense_values_to_packed((dense_output,), seq_offsets, q.shape[0])[0]
 
     if q.dtype != jnp.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
