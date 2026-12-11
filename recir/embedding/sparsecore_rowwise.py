@@ -78,6 +78,7 @@ from recir.ops.pallas.embeddings.sparsecore_rowwise_adagrad import (
     fp16_rounding_key,
     rowwise_adagrad_update,
 )
+from recir.ops.pallas.embeddings.stack_rows_dma import stack_rows, tile_rows
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -360,8 +361,9 @@ def _stack_rows(parts: Sequence[jax.Array], fill: Any, tile: int = 8) -> jax.Arr
     """``parts`` concatenated along rows, each padded with ``fill`` to whole
     ``tile``-row tiles and the last one to a multiple of `_GATHER_BLOCK` rows in
     all. XLA concatenates at an unaligned row by shifting every row of the later
-    parts."""
-    out, total = [], 0
+    parts. Zero-padded 2-D parts are stacked by `stack_rows`' DMAs instead: XLA's
+    concat of large parts runs far below HBM bandwidth on TPU."""
+    out, rows, total = [], [], 0
     for k, part in enumerate(parts):
         total += part.shape[0]
         if k < len(parts) - 1:
@@ -369,11 +371,20 @@ def _stack_rows(parts: Sequence[jax.Array], fill: Any, tile: int = 8) -> jax.Arr
         else:
             pad = _round_up(max(total, 1), _GATHER_BLOCK) - total
         total += pad
+        rows.append(part.shape[0] + pad)
         out.append(
             jnp.pad(
                 part, ((0, pad),) + ((0, 0),) * (part.ndim - 1), constant_values=fill
             )
         )
+    dtype = parts[0].dtype
+    if (
+        fill == 0
+        and all(p.ndim == 2 for p in parts)
+        and jnp.dtype(dtype).itemsize in (2, 4)
+        and tile % tile_rows(dtype) == 0
+    ):
+        return stack_rows(parts, rows)
     return jnp.concatenate(out)
 
 

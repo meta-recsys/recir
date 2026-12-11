@@ -24,6 +24,7 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental.pallas import tpu as pltpu
 from jax.interpreters import mlir
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding import sparsecore_rowwise
@@ -38,6 +39,7 @@ from recir.embedding.sparsecore_rowwise import (
     _HostInputs,
     _owner_sizes,
     _request_ids,
+    _round_up,
     _SEGMENT_ROWS,
     _send_to_owners,
     _sort_by_slot,
@@ -190,6 +192,88 @@ class SortBySlotTest(unittest.TestCase):
             self.assertTrue(
                 np.array_equal(got_dest, np.asarray(dest)[np.asarray(order)])
             )
+
+
+def _concat_stack_rows(parts: Any, tile: int) -> Any:
+    """``_stack_rows(parts, 0.0, tile)`` as XLA's concat of the zero-padded parts."""
+    padded, total = [], 0
+    for k, part in enumerate(parts):
+        total += part.shape[0]
+        last = k == len(parts) - 1
+        pad = _round_up(total, _GATHER_BLOCK if last else tile) - total
+        total += pad
+        padded.append(jnp.pad(part, ((0, pad), (0, 0))))
+    return jnp.concatenate(padded)
+
+
+class StackRowsKernelTest(unittest.TestCase):
+    """Zero-padded 2-D parts go through `stack_rows` (in TPU interpret mode
+    here): the stack equals the padded concat bit for bit (incl. -0.0)."""
+
+    # Rows per part of sort_local's stacks at 256 and 640 rows/host, then small
+    # mixes; the wide ones run narrow.
+    _SIZES = (
+        [148467, 148467, 660, 660, 660],
+        [364419, 364419, 1620, 1620, 1620],
+        [81],
+        [13, 7, 21, 16, 3],
+        [131073, 5],
+    )
+
+    def test_matches_padded_concat(self) -> None:
+        rng = np.random.default_rng(3)
+        for case, sizes in enumerate(self._SIZES):
+            width = 256 if case >= 2 else 8
+            for dtype, tile in ((jnp.float32, 8), (jnp.bfloat16, 16)):
+                parts = []
+                for n in sizes:
+                    g = rng.standard_normal((n, width)).astype(np.float32)
+                    g.reshape(-1)[::5] = -0.0
+                    parts.append(jnp.asarray(g, dtype))
+                want = jax.jit(lambda *p, tile=tile: _concat_stack_rows(p, tile))(
+                    *parts
+                )
+                with pltpu.force_tpu_interpret_mode():
+                    got = jax.jit(lambda *p, tile=tile: _stack_rows(p, 0.0, tile))(
+                        *parts
+                    )
+                np.testing.assert_array_equal(
+                    np.asarray(got).view(np.uint16 if tile == 16 else np.uint32),
+                    np.asarray(want).view(np.uint16 if tile == 16 else np.uint32),
+                    str((sizes, dtype)),
+                )
+
+    def test_no_full_size_concat_on_tpu(self) -> None:
+        """At the 640 rows/host stack, lowered for TPU: the padded concat has
+        the f32[734208, 256] concatenate; ``_stack_rows`` runs one
+        ``stack_rows_dma`` kernel, with no concatenate, pad or update of the
+        stack."""
+        parts = [jax.ShapeDtypeStruct((n, 256), jnp.float32) for n in self._SIZES[1]]
+        rows = _round_up(sum(_round_up(n, 8) for n in self._SIZES[1]), _GATHER_BLOCK)
+        texts = {
+            name: jax.jit(lambda *p, fn=fn: fn(p, 8))
+            .trace(*parts)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+            for name, fn in (
+                ("concat", _concat_stack_rows),
+                ("kernel", lambda p, tile: _stack_rows(p, 0.0, tile)),
+            )
+        }
+
+        def full_size(text: str, op: str) -> List[str]:
+            return [
+                line
+                for line in text.splitlines()
+                if f"stablehlo.{op}" in line and f"{rows}x256" in line.split("->")[-1]
+            ]
+
+        self.assertTrue(full_size(texts["concat"], "concatenate"))
+        new = texts["kernel"]
+        self.assertEqual(full_size(new, "concatenate"), [])
+        self.assertEqual(full_size(new, "pad"), [])
+        self.assertIn("stack_rows_dma", new)
+        self.assertNotIn("dynamic_update_slice", new)
 
 
 class ExchangeLayoutTest(unittest.TestCase):
