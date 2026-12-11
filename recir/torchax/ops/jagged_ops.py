@@ -14,7 +14,7 @@ on TPU/GSPMD.
 """
 
 import os
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import jax
 import jax.numpy as jnp
@@ -254,6 +254,44 @@ def _jax_dense_to_jagged_forward_impl(
     # Malformed offsets give unspecified rows instead of the fallback's, but
     # every copy stays in bounds: the kernel clamps each size to both arrays.
     return _jax_dense_to_jagged_dma_impl(dense, offsets, total_L)
+
+
+def on_each_device(
+    per_device: Callable[..., Any],
+    arrays: tuple[Any, ...],
+    offsets: tuple[Any, ...],
+    replicated: tuple[Any, ...] = (),
+) -> Any:
+    """``per_device(*arrays, *offsets, *replicated)`` on each device's batch
+    shard, with local offsets sliced from the global ones (``_device_offsets``):
+    every array is batch-sharded on dim 0 (jagged ones batch-aligned);
+    ``replicated`` reaches every device whole."""
+    world_size = len(jax.devices())
+    if world_size <= 1:
+        return per_device(*arrays, *offsets, *replicated)
+    num_arrays, num_offsets = len(arrays), len(offsets)
+    batch = [_batch_per_device(o, world_size) for o in offsets]
+
+    def body(*args: Any) -> Any:
+        global_offsets = args[num_arrays : num_arrays + num_offsets]
+        return per_device(
+            *args[:num_arrays],
+            *(_device_offsets(o, b) for o, b in zip(global_offsets, batch)),
+            *args[num_arrays + num_offsets :],
+        )
+
+    sharded: Callable[..., Any] = jax.shard_map(
+        body,
+        mesh=Mesh(jax.devices(), (_DP_AXIS,)),
+        in_specs=(
+            *(P(_DP_AXIS) for _ in arrays),
+            *(P() for _ in range(num_offsets + len(replicated))),
+        ),
+        out_specs=P(_DP_AXIS),
+        check_vma=False,
+    )
+    result = sharded(*arrays, *offsets, *replicated)
+    return jax.tree.map(lambda x: _with_sharding_constraint(x, P(_DP_AXIS)), result)
 
 
 @op(torch.ops.recir.dense_to_jagged.default)  # pyre-ignore[56]

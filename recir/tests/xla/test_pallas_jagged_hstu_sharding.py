@@ -7,20 +7,16 @@
 from __future__ import annotations
 
 import unittest
-from typing import Any
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import recir.ops.pallas.jagged_hstu_attention as jagged_hstu
-from jax.sharding import Mesh
 
 _WORLD_SIZE = 2
 _LOCAL_PADDED_BATCH = 4
 _LOCAL_REAL_BATCH = 3
 _LOCAL_TOKENS = 20
-_HEADS = 1
-_DIM = 2
-_MAX_SEQ_LEN = 5
 _REAL_LENGTHS = ((4, 3, 5), (2, 5, 4))
 _PAD_LENGTHS = (8, 9)
 _TARGETS = (1, 2, 3, 99, 4, 5, 6, 98)
@@ -39,17 +35,17 @@ def _offsets() -> jax.Array:
     )
 
 
+def _device_window(device: int) -> tuple[jax.Array, jax.Array]:
+    """A device's offsets and targets as ``on_each_device`` slices them."""
+    offsets = _offsets()
+    start = device * _LOCAL_PADDED_BATCH
+    window = offsets[start : start + _LOCAL_PADDED_BATCH + 1] - offsets[start]
+    targets = jnp.asarray(_TARGETS, dtype=jnp.int32)
+    return window, targets[start : start + _LOCAL_PADDED_BATCH]
+
+
 class PallasJaggedHSTUShardingTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.assertEqual(len(jax.devices()), _WORLD_SIZE)
-        self.mesh = Mesh(jax.devices(), (jagged_hstu._AXIS,))
-        self.q = jnp.zeros(
-            (_LOCAL_TOKENS * _WORLD_SIZE, _HEADS, _DIM),
-            dtype=jnp.float32,
-        )
-        self.offsets = _offsets()
-        self.targets = jnp.asarray(_TARGETS, dtype=jnp.int32)
-        self.scale = jnp.asarray(0.25, dtype=jnp.float32)
         jagged_hstu.set_pad_seqs_per_device(
             real_batch_size=_LOCAL_REAL_BATCH * _WORLD_SIZE,
             padded_batch_size=_LOCAL_PADDED_BATCH * _WORLD_SIZE,
@@ -59,120 +55,47 @@ class PallasJaggedHSTUShardingTest(unittest.TestCase):
     def tearDown(self) -> None:
         jagged_hstu.clear_pad_seqs_per_device()
 
-    def test_forward_uses_local_offsets_and_drops_pad_sequences(self) -> None:
-        def runner(
-            q_: Any,
-            k_: Any,
-            v_: Any,
-            offsets_: Any,
-            targets_: Any,
-            scale_: Any,
-        ) -> Any:
-            output = jnp.zeros(
-                (_LOCAL_REAL_BATCH, _HEADS, _MAX_SEQ_LEN, _DIM),
-                dtype=q_.dtype,
-            )
-            output = output.at[:, 0, 0, 0].set(offsets_[1:].astype(q_.dtype))
-            return output.at[:, 0, 0, 1].set(targets_.astype(q_.dtype))
-
-        output = jagged_hstu.sample_sharded_jagged_hstu_attention(
-            self.q,
-            self.q,
-            self.q,
-            self.offsets,
-            self.targets,
-            self.scale,
-            max_seq_len=_MAX_SEQ_LEN,
-            alpha=1.0,
-            world_size=_WORLD_SIZE,
-            mesh=self.mesh,
-            interpret=True,
-            run_kernel=runner,
-        )
-
-        self.assertEqual(
-            output[:, 0, 0, 0].tolist(),
-            [4, 7, 12, 2, 7, 11],
-        )
-        self.assertEqual(
-            output[:, 0, 0, 1].tolist(),
-            [1, 2, 3, 4, 5, 6],
-        )
-
-    def test_backward_uses_same_sequences_and_zeros_dropped_token_tail(self) -> None:
-        grad_out = jnp.zeros(
-            (
-                _LOCAL_PADDED_BATCH * _WORLD_SIZE,
-                _HEADS,
-                _MAX_SEQ_LEN,
-                _DIM,
+    def _inputs(self, device: int, **kwargs: int) -> tuple[jax.Array, ...]:
+        offsets, targets = _device_window(device)
+        return jagged_hstu.device_kernel_inputs(
+            offsets,
+            targets,
+            padded_batch_size=kwargs.get(
+                "padded_batch_size", _LOCAL_PADDED_BATCH * _WORLD_SIZE
             ),
-            dtype=jnp.float32,
         )
 
-        def runner(
-            grad_out_: Any,
-            q_: Any,
-            k_: Any,
-            v_: Any,
-            offsets_: Any,
-            targets_: Any,
-            scale_: Any,
-        ) -> tuple[Any, Any, Any]:
-            output = jnp.zeros_like(q_)
-            output = output.at[: offsets_.shape[0], 0, 0].set(offsets_.astype(q_.dtype))
-            output = output.at[: targets_.shape[0], 0, 1].set(targets_.astype(q_.dtype))
-            valid_tokens = offsets_[-1]
-            output = jnp.where(
-                jnp.arange(q_.shape[0])[:, None, None] < valid_tokens,
-                output,
-                0,
-            )
-            return output, output, output
+    def test_drops_configured_pad_sequences(self) -> None:
+        expected = (([0, 4, 7, 12], [1, 2, 3]), ([0, 2, 7, 11], [4, 5, 6]))
+        for device, (offsets, targets) in enumerate(expected):
+            local_offsets, local_targets = self._inputs(device)
+            self.assertEqual(local_offsets.tolist(), offsets)
+            self.assertEqual(local_targets.tolist(), targets)
 
-        gradients = jagged_hstu.sample_sharded_jagged_hstu_attention_backward(
-            grad_out,
-            self.q,
-            self.q,
-            self.q,
-            self.offsets,
-            self.targets,
-            self.scale,
-            max_seq_len=_MAX_SEQ_LEN,
-            alpha=1.0,
-            world_size=_WORLD_SIZE,
-            mesh=self.mesh,
-            interpret=True,
-            run_kernel=runner,
-        )
+    def test_rejects_an_unconfigured_layout_on_several_devices(self) -> None:
+        jagged_hstu.clear_pad_seqs_per_device()
+        offsets, targets = _device_window(0)
+        with mock.patch.object(
+            jagged_hstu.jax, "devices", return_value=[None] * _WORLD_SIZE
+        ):
+            with self.assertRaisesRegex(RuntimeError, "set_pad_seqs_per_device"):
+                jagged_hstu.device_kernel_inputs(
+                    offsets,
+                    targets,
+                    padded_batch_size=_LOCAL_PADDED_BATCH * _WORLD_SIZE,
+                )
 
-        for gradient in gradients:
-            self.assertEqual(gradient.shape, self.q.shape)
-            self.assertEqual(gradient[:4, 0, 0].tolist(), [0, 4, 7, 12])
-            self.assertEqual(
-                gradient[_LOCAL_TOKENS : _LOCAL_TOKENS + 4, 0, 0].tolist(),
-                [0, 2, 7, 11],
-            )
-            self.assertTrue(bool(jnp.all(gradient[12:_LOCAL_TOKENS] == 0)))
-            self.assertTrue(bool(jnp.all(gradient[31:] == 0)))
+    def test_rejects_a_batch_other_than_the_configured_one(self) -> None:
+        with self.assertRaisesRegex(ValueError, "padding configuration"):
+            self._inputs(0, padded_batch_size=_LOCAL_PADDED_BATCH)
 
     def test_rejects_crossed_sequence_boundaries(self) -> None:
-        bad_offsets = self.offsets.at[4].set(self.offsets[4] - 1)
+        # Device 0's sequences take 21 rows of its 20.
+        bad_offsets = _offsets().at[4].set(_offsets()[4] + 1)
+        jagged_hstu.assert_batch_aligned(
+            _offsets(), _WORLD_SIZE, _LOCAL_TOKENS * _WORLD_SIZE
+        )
         with self.assertRaisesRegex(ValueError, "complete sequences"):
-            jagged_hstu.sample_sharded_jagged_hstu_attention(
-                self.q,
-                self.q,
-                self.q,
-                bad_offsets,
-                self.targets,
-                self.scale,
-                max_seq_len=_MAX_SEQ_LEN,
-                alpha=1.0,
-                world_size=_WORLD_SIZE,
-                mesh=self.mesh,
-                interpret=True,
-                run_kernel=lambda *_: jnp.zeros(
-                    (_LOCAL_REAL_BATCH, _HEADS, _MAX_SEQ_LEN, _DIM),
-                    dtype=jnp.float32,
-                ),
+            jagged_hstu.assert_batch_aligned(
+                bad_offsets, _WORLD_SIZE, _LOCAL_TOKENS * _WORLD_SIZE
             )
