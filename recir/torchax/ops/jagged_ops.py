@@ -39,6 +39,27 @@ def _with_sharding_constraint(x: Any, spec: Any) -> Any:
     return jax.lax.with_sharding_constraint(x, sharding)
 
 
+def _device_offsets(offsets: Any, batch: int) -> Any:
+    """Inside a shard_map over the batch axis: this device's ``[batch + 1]``
+    offsets, sliced from the global ``[B + 1]`` offsets passed replicated.
+    ``offsets[s:s + batch + 1] - offsets[s]`` is the running sum of this
+    device's lengths, exactly, in the dtype the cumsum form produces."""
+    start = jax.lax.axis_index(_DP_AXIS) * batch
+    window = jax.lax.dynamic_slice_in_dim(offsets, start, batch + 1)
+    dtype = jax.eval_shape(
+        _local_offsets, jax.ShapeDtypeStruct((batch,), offsets.dtype)
+    ).dtype
+    return (window - window[0]).astype(dtype)
+
+
+def _batch_per_device(offsets: Any, world_size: int) -> int:
+    b = offsets.shape[0] - 1
+    assert b % world_size == 0, (
+        f"batch {b} must be divisible by world_size={world_size}"
+    )
+    return b // world_size
+
+
 def _jax_jagged_to_padded_dense_impl(
     values: Any,
     offsets: Any,
@@ -244,9 +265,8 @@ def _recir_dense_to_jagged(
     """Lowering for recir::dense_to_jagged with shard_map.
     Runs the gather inside shard_map over the batch axis so each device
     processes its local batch shard. The output stays batch-sharded.
-    Pass lengths (not offsets) sharded by batch, recompute local offsets
-    inside the shard_map body. This ensures each device operates on its local
-    batch slice with local offsets.
+    Each device slices its local offsets from the replicated global offsets
+    (``_device_offsets``) and operates on its local batch slice.
     """
     seq_offsets = offsets[0]
     B = dense.shape[0]
@@ -258,7 +278,7 @@ def _recir_dense_to_jagged(
     if world_size <= 1:
         result = _jax_dense_to_jagged_forward_impl(dense, offsets, total_L)
         return result, seq_offsets
-    lengths = seq_offsets[1:] - seq_offsets[:-1]  # [B]
+    batch_per_device = _batch_per_device(seq_offsets, world_size)
     # pyrefly: ignore [unsupported-operation]
     assert total_L % world_size == 0, (
         f"total_L={total_L} must be divisible by world_size={world_size} for batch-aligned sharding"
@@ -269,11 +289,9 @@ def _recir_dense_to_jagged(
 
     def _per_device_dense_to_jagged(
         dense_s: Any,
-        lengths_s: Any,
+        offsets_s: Any,
     ) -> Any:
-        local_offsets = jnp.concatenate(
-            [jnp.zeros(1, dtype=lengths_s.dtype), jnp.cumsum(lengths_s)]
-        )
+        local_offsets = _device_offsets(offsets_s, batch_per_device)
         result = _jax_dense_to_jagged_forward_impl(
             dense_s, [local_offsets], local_total_L
         )
@@ -286,12 +304,12 @@ def _recir_dense_to_jagged(
         mesh=mesh,
         in_specs=(
             dense_spec,  # dense batch-sharded on dim 0
-            P(_DP_AXIS),  # lengths: [B] -> batch-sharded
+            P(),  # offsets: replicated
         ),
         out_specs=jagged_out_spec,  # jagged [local_total_L(, D)] batch-sharded
         check_vma=False,
         # pyrefly: ignore [bad-argument-count]
-    )(dense, lengths)
+    )(dense, seq_offsets)
     result = _with_sharding_constraint(result, jagged_out_spec)
     return result, seq_offsets
 
@@ -313,7 +331,7 @@ def _recir_jagged_to_padded_dense(
         return _jax_jagged_to_padded_dense_forward(
             values, offsets, max_lengths, padding_value
         )
-    lengths = seq_offsets[1:] - seq_offsets[:-1]  # [B]
+    batch_per_device = _batch_per_device(seq_offsets, world_size)
     total_L = values.shape[0]
     assert total_L % world_size == 0, (
         f"total_L={total_L} must be divisible by world_size={world_size}"
@@ -322,11 +340,9 @@ def _recir_jagged_to_padded_dense(
 
     def _per_device_jagged_to_padded(
         values_s: Any,
-        lengths_s: Any,
+        offsets_s: Any,
     ) -> Any:
-        local_offsets = jnp.concatenate(
-            [jnp.zeros(1, dtype=lengths_s.dtype), jnp.cumsum(lengths_s)]
-        )
+        local_offsets = _device_offsets(offsets_s, batch_per_device)
         return _jax_jagged_to_padded_dense_forward(
             values_s, [local_offsets], max_lengths, padding_value
         )
@@ -338,12 +354,12 @@ def _recir_jagged_to_padded_dense(
         mesh=mesh,
         in_specs=(
             values_spec,  # values batch-sharded on the jagged dim
-            P(_DP_AXIS),  # lengths: [B] -> batch-sharded
+            P(),  # offsets: replicated
         ),
         out_specs=dense_out_spec,  # dense [B_local, max_len(, D)] batch-sharded
         check_vma=False,
         # pyrefly: ignore [bad-argument-count]
-    )(values, lengths)
+    )(values, seq_offsets)
     result = _with_sharding_constraint(result, dense_out_spec)
     return result
 
@@ -712,8 +728,7 @@ def _recir_concat_2d_jagged_with_output_size(
             values_left, offsets_left, values_right, offsets_right, output_size
         )
 
-    lengths_left = offsets_left[1:] - offsets_left[:-1]
-    lengths_right = offsets_right[1:] - offsets_right[:-1]
+    batch_per_device = _batch_per_device(offsets_left, world_size)
     total_left = values_left.shape[0]
     total_right = values_right.shape[0]
     assert total_left % world_size == 0 and total_right % world_size == 0, (
@@ -728,22 +743,12 @@ def _recir_concat_2d_jagged_with_output_size(
 
     def _per_device(
         values_left_shard: Any,
-        lengths_left_shard: Any,
+        offsets_left_shard: Any,
         values_right_shard: Any,
-        lengths_right_shard: Any,
+        offsets_right_shard: Any,
     ) -> Any:
-        offsets_left_local = jnp.concatenate(
-            [
-                jnp.zeros(1, dtype=lengths_left_shard.dtype),
-                jnp.cumsum(lengths_left_shard),
-            ]
-        )
-        offsets_right_local = jnp.concatenate(
-            [
-                jnp.zeros(1, dtype=lengths_right_shard.dtype),
-                jnp.cumsum(lengths_right_shard),
-            ]
-        )
+        offsets_left_local = _device_offsets(offsets_left_shard, batch_per_device)
+        offsets_right_local = _device_offsets(offsets_right_shard, batch_per_device)
         return _jax_concat_2d_jagged(
             values_left_shard,
             offsets_left_local,
@@ -758,11 +763,11 @@ def _recir_concat_2d_jagged_with_output_size(
     result = jax.shard_map(
         _per_device,
         mesh=mesh,
-        in_specs=(values_left_spec, P(_DP_AXIS), values_right_spec, P(_DP_AXIS)),
+        in_specs=(values_left_spec, P(), values_right_spec, P()),
         out_specs=out_spec,
         check_vma=False,
         # pyrefly: ignore [bad-argument-count]
-    )(values_left, lengths_left, values_right, lengths_right)
+    )(values_left, offsets_left, values_right, offsets_right)
     return _with_sharding_constraint(result, out_spec)
 
 
@@ -786,8 +791,7 @@ def _recir_split_2d_jagged(
             values, offsets_left, offsets_right, seq_len_a, seq_len_b
         )
 
-    lengths_left = offsets_left[1:] - offsets_left[:-1]
-    lengths_right = offsets_right[1:] - offsets_right[:-1]
+    batch_per_device = _batch_per_device(offsets_left, world_size)
     assert seq_len_a % world_size == 0 and seq_len_b % world_size == 0, (
         f"split sizes ({seq_len_a},{seq_len_b}) must be divisible by world_size={world_size}"
     )
@@ -796,20 +800,10 @@ def _recir_split_2d_jagged(
     mesh = Mesh(jax.devices(), (_DP_AXIS,))
 
     def _per_device(
-        values_shard: Any, lengths_left_shard: Any, lengths_right_shard: Any
+        values_shard: Any, offsets_left_shard: Any, offsets_right_shard: Any
     ) -> Any:
-        offsets_left_local = jnp.concatenate(
-            [
-                jnp.zeros(1, dtype=lengths_left_shard.dtype),
-                jnp.cumsum(lengths_left_shard),
-            ]
-        )
-        offsets_right_local = jnp.concatenate(
-            [
-                jnp.zeros(1, dtype=lengths_right_shard.dtype),
-                jnp.cumsum(lengths_right_shard),
-            ]
-        )
+        offsets_left_local = _device_offsets(offsets_left_shard, batch_per_device)
+        offsets_right_local = _device_offsets(offsets_right_shard, batch_per_device)
         return _jax_split_2d_jagged(
             values_shard, offsets_left_local, offsets_right_local, local_a, local_b
         )
@@ -820,11 +814,11 @@ def _recir_split_2d_jagged(
     left, right = jax.shard_map(
         _per_device,
         mesh=mesh,
-        in_specs=(values_spec, P(_DP_AXIS), P(_DP_AXIS)),
+        in_specs=(values_spec, P(), P()),
         out_specs=(out_spec, out_spec),
         check_vma=False,
         # pyrefly: ignore [bad-argument-count]
-    )(values, lengths_left, lengths_right)
+    )(values, offsets_left, offsets_right)
     return (
         _with_sharding_constraint(left, out_spec),
         _with_sharding_constraint(right, out_spec),
@@ -908,19 +902,25 @@ def _shard_replace_last_n(
             f"replace rows {x.shape[0]} must be divisible by world_size={world_size}"
         )
 
+    batch_per_device = _batch_per_device(offsets_left, world_size)
+
     def _per_device(*args: Any) -> Any:
-        *shards, lengths_left, lengths_right = args
-        return fn(*shards, _local_offsets(lengths_left), _local_offsets(lengths_right))
+        *shards, left_s, right_s = args
+        return fn(
+            *shards,
+            _device_offsets(left_s, batch_per_device),
+            _device_offsets(right_s, batch_per_device),
+        )
 
     row_specs = tuple(P(*([_DP_AXIS] + [None] * (x.ndim - 1))) for x in row_inputs)
     return jax.shard_map(
         _per_device,
         mesh=Mesh(jax.devices(), (_DP_AXIS,)),
-        in_specs=(*row_specs, P(_DP_AXIS), P(_DP_AXIS)),
+        in_specs=(*row_specs, P(), P()),
         out_specs=out_specs,
         check_vma=False,
         # pyrefly: ignore [bad-argument-count]
-    )(*row_inputs, jnp.diff(offsets_left), jnp.diff(offsets_right))
+    )(*row_inputs, offsets_left, offsets_right)
 
 
 @op(torch.ops.recir.replace_last_n_jagged.default)  # pyre-ignore[56]
