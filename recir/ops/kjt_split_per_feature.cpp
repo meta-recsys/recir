@@ -3,7 +3,10 @@
 #include "recir/ops/kjt_split_per_feature.h"
 
 #include <ATen/ATen.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <torch/library.h>
+
+#include <atomic>
 
 namespace facebook::recir {
 namespace {
@@ -258,6 +261,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> weightedLayerNorm(
         "bias must match the feature dimension");
   }
 
+  const bool parametersMatchInput = !weight.has_value() ||
+      (weight->scalar_type() == x.scalar_type() &&
+       bias->scalar_type() == x.scalar_type());
+  if (!isSwish && !mean.has_value() && !reciprocalStd.has_value() &&
+      parametersMatchInput) {
+    // One fused kernel. native_layer_norm accumulates in fp32 and returns the
+    // output in x's dtype, like the per-op computation below. Its CUDA kernel
+    // needs weight and bias in x's dtype, so mixed dtypes take the slow path.
+    const auto [output, outputMean, outputReciprocalStd] =
+        at::native_layer_norm(
+            x.contiguous(), {x.size(1)}, weight, bias, epsilon);
+    return {
+        output,
+        outputMean.to(at::kFloat).view({-1}),
+        outputReciprocalStd.to(at::kFloat).view({-1})};
+  }
+
   const auto xFloat = x.to(at::kFloat);
   at::Tensor outputMean;
   at::Tensor outputReciprocalStd;
@@ -388,76 +408,53 @@ addTimestampPositionEmbeddings(
       !numTargets.has_value() || numTargets->numel() == batchSize,
       "num_targets size must match the batch size");
 
-  const auto cpuOffsets = sequenceOffsets.cpu().contiguous();
-  const auto cpuLengths = sequenceLengths.cpu().contiguous();
-  const auto cpuNumTargets = numTargets.has_value()
-      ? std::make_optional(numTargets->cpu().contiguous())
-      : std::nullopt;
-  std::vector<at::Tensor> outputBatches;
-  std::vector<at::Tensor> positionIndexBatches;
-  std::vector<at::Tensor> timestampIndexBatches;
-  outputBatches.reserve(batchSize);
-  positionIndexBatches.reserve(batchSize);
-  timestampIndexBatches.reserve(batchSize);
-
-  const auto indexOptions = sequenceEmbeddings.options().dtype(at::kLong);
-  for (int64_t batch = 0; batch < batchSize; ++batch) {
-    const auto range =
-        getJaggedRange(cpuOffsets, batch, sequenceEmbeddings.size(0));
-    const auto jaggedLength = range.end - range.start;
-    const auto sequenceLength = cpuLengths.select(0, batch).item<int64_t>();
-    TORCH_CHECK(
-        sequenceLength > 0 && sequenceLength <= timestamps.size(1),
-        "sequence length is outside the timestamp range");
-
-    auto highIndex = sequenceLength;
-    if (cpuNumTargets.has_value()) {
-      const auto targets = cpuNumTargets->select(0, batch).item<int64_t>();
-      highIndex -= targets * (interleaveTargets ? 2 : 1);
-    }
-    TORCH_CHECK(highIndex >= 0, "target count exceeds the sequence length");
-
-    const auto sequenceIndices = at::arange(jaggedLength, indexOptions);
-    auto positionIndices = highIndex -
-        at::clamp_max(sequenceIndices, highIndex) + maxContextualSeqLen;
-    positionIndices =
-        at::clamp_max(positionIndices, positionEmbeddings.size(0) - 1);
-    positionIndices = at::where(
-        sequenceIndices < maxContextualSeqLen,
-        sequenceIndices,
-        positionIndices);
-
-    const auto batchTimestamps = timestamps.select(0, batch);
-    auto timestampDeltas = (batchTimestamps.select(0, sequenceLength - 1) -
-                            batchTimestamps.slice(0, 0, jaggedLength))
-                               .to(at::kFloat);
-    timestampDeltas = at::clamp_min(timestampDeltas, 1e-6) / 60.0;
-    timestampDeltas = timeBucketFunction == "log" ? at::log(timestampDeltas)
-                                                  : at::sqrt(timestampDeltas);
-    const auto timestampIndices =
-        at::clamp(timestampDeltas.to(at::kLong), 0, 2048);
-
-    const auto sequenceBatch =
-        sequenceEmbeddings.slice(0, range.start, range.end);
-    const auto addedEmbeddings =
-        (positionEmbeddings.index_select(0, positionIndices) +
-         timestampEmbeddings.index_select(0, timestampIndices))
-            .to(sequenceEmbeddings.scalar_type());
-    outputBatches.push_back(sequenceBatch + addedEmbeddings);
-    positionIndexBatches.push_back(positionIndices.to(at::kInt));
-    timestampIndexBatches.push_back(timestampIndices.to(at::kInt));
+  // Every row's sequence and position come from the offsets on the device
+  // (see rowSequenceAndPosition), so nothing is read on the host and the op
+  // count does not depend on the batch size. The per-sequence host checks of
+  // the old loop (sequence length within the timestamp range, target count
+  // within the sequence) are dropped, matching the Triton kernel used in
+  // training; indices into timestamps are clamped so bad lengths cannot read
+  // out of bounds.
+  const auto numRows = sequenceEmbeddings.size(0);
+  const auto offsets = sequenceOffsets.to(at::kLong);
+  const auto [sequence, position] = rowSequenceAndPosition(offsets, numRows);
+  const auto lengths = sequenceLengths.to(at::kLong);
+  auto highIndex = lengths;
+  if (numTargets.has_value()) {
+    highIndex =
+        highIndex - numTargets->to(at::kLong) * (interleaveTargets ? 2 : 1);
   }
+  const auto rowHighIndex = highIndex.index_select(0, sequence);
+  auto positionIndices =
+      rowHighIndex - at::minimum(position, rowHighIndex) + maxContextualSeqLen;
+  positionIndices =
+      at::clamp_max(positionIndices, positionEmbeddings.size(0) - 1);
+  positionIndices =
+      at::where(position < maxContextualSeqLen, position, positionIndices);
 
-  const auto emptyIndex =
-      at::empty({0}, sequenceEmbeddings.options().dtype(at::kInt));
-  const auto output = outputBatches.empty() ? at::empty_like(sequenceEmbeddings)
-                                            : at::cat(outputBatches, 0);
-  const auto positionIndices = positionIndexBatches.empty()
-      ? emptyIndex
-      : at::cat(positionIndexBatches, 0);
-  const auto timestampIndices = timestampIndexBatches.empty()
-      ? emptyIndex
-      : at::cat(timestampIndexBatches, 0);
+  const auto maxTimestampIndex = timestamps.size(1) - 1;
+  const auto flatTimestamps = timestamps.contiguous().view({-1});
+  const auto rowBase = sequence * timestamps.size(1);
+  const auto lastTimestamp = flatTimestamps.index_select(
+      0,
+      rowBase +
+          at::clamp(
+              lengths.index_select(0, sequence) - 1, 0, maxTimestampIndex));
+  const auto rowTimestamp = flatTimestamps.index_select(
+      0, rowBase + at::clamp(position, 0, maxTimestampIndex));
+  auto timestampDeltas = (lastTimestamp - rowTimestamp).to(at::kFloat);
+  timestampDeltas = at::clamp_min(timestampDeltas, 1e-6) / 60.0;
+  timestampDeltas = timeBucketFunction == "log" ? at::log(timestampDeltas)
+                                                : at::sqrt(timestampDeltas);
+  auto timestampIndices = at::clamp(timestampDeltas.to(at::kLong), 0, 2048);
+
+  const auto addedEmbeddings =
+      (positionEmbeddings.index_select(0, positionIndices) +
+       timestampEmbeddings.index_select(0, timestampIndices))
+          .to(sequenceEmbeddings.scalar_type());
+  const auto output = sequenceEmbeddings + addedEmbeddings;
+  positionIndices = positionIndices.to(at::kInt);
+  timestampIndices = timestampIndices.to(at::kInt);
   const auto [sortedPositionIndices, positionOrder] = at::sort(positionIndices);
   const auto [sortedTimestampIndices, timestampOrder] =
       at::sort(timestampIndices);
@@ -516,6 +513,32 @@ std::tuple<at::Tensor, at::Tensor> split2DJagged(
 namespace {
 
 std::pair<at::Tensor, at::Tensor> quantizeFp8Rowwise(const at::Tensor& values) {
+  // fbgemm's fused rowwise quantization: one kernel, same dequantization scale
+  // (row max / 448). It floors the scale at 1 / (448 * 512) instead of
+  // 1e-12 / 448, which only matters for rows whose max magnitude is < 1/512.
+  if (values.is_cuda() && values.dim() == 2 &&
+      (values.scalar_type() == at::kBFloat16 ||
+       values.scalar_type() == at::kFloat ||
+       values.scalar_type() == at::kHalf)) {
+    static const auto fbgemmQuantize = c10::Dispatcher::singleton().findOp(
+        c10::OperatorName("fbgemm::quantize_fp8_per_row", ""));
+    if (fbgemmQuantize.has_value()) {
+      const auto outputs = fbgemmQuantize
+                               ->typed<std::vector<at::Tensor>(
+                                   at::Tensor,
+                                   std::optional<at::Tensor>,
+                                   std::optional<at::Tensor>,
+                                   std::optional<c10::ScalarType>,
+                                   bool)>()
+                               .call(
+                                   values.contiguous(),
+                                   std::nullopt,
+                                   std::nullopt,
+                                   at::kFloat8_e4m3fn,
+                                   false);
+      return {outputs[1], outputs[0]};
+    }
+  }
   constexpr double kMaxFp8 = 448.0;
   const auto rowMaximum =
       std::get<0>(at::max(at::abs(values.to(at::kFloat)), 1, false));
@@ -568,9 +591,35 @@ at::Tensor fp8RowwiseAddMm(
     at::ScalarType outputType,
     bool allowTf32,
     bool useFastAccumulation) {
-  static_cast<void>(biasIs2D);
   static_cast<void>(allowTf32);
-  static_cast<void>(useFastAccumulation);
+  // One fp8 tensor-core GEMM with rowwise scales instead of dequantizing both
+  // operands to fp32 and running an fp32 GEMM. Falls back below when the
+  // inputs or the device do not support rowwise _scaled_mm (e.g. pre-sm90).
+  static std::atomic<bool> scaledMmUnavailable{false};
+  if (a.is_cuda() && a.dim() == 2 && b.dim() == 2 &&
+      a.scalar_type() == at::kFloat8_e4m3fn &&
+      b.scalar_type() == at::kFloat8_e4m3fn && outputType == at::kBFloat16 &&
+      a.size(1) % 16 == 0 && b.size(0) % 16 == 0 &&
+      !scaledMmUnavailable.load(std::memory_order_relaxed)) {
+    try {
+      const bool fuseBias = hasBias && !biasIs2D && bias.dim() == 1;
+      auto output = at::_scaled_mm(
+          a.contiguous(),
+          b.contiguous().t(),
+          aScale.to(at::kFloat).reshape({-1, 1}).contiguous(),
+          bScale.to(at::kFloat).reshape({1, -1}).contiguous(),
+          fuseBias ? std::make_optional(bias.to(at::kBFloat16)) : std::nullopt,
+          std::nullopt,
+          at::kBFloat16,
+          useFastAccumulation);
+      if (hasBias && !fuseBias) {
+        output = (output.to(at::kFloat) + bias.to(at::kFloat)).to(outputType);
+      }
+      return output;
+    } catch (const c10::Error&) {
+      scaledMmUnavailable.store(true, std::memory_order_relaxed);
+    }
+  }
   const auto dequantizedA = a.to(at::kFloat) * aScale.unsqueeze(1);
   const auto dequantizedB = b.to(at::kFloat) * bScale.unsqueeze(1);
   auto output = at::mm(dequantizedA, dequantizedB.transpose(0, 1));
@@ -604,12 +653,15 @@ layerNormMulQuantized(
       x, weight, bias, epsilon, std::nullopt, std::nullopt, false);
   auto multiplier = u;
   if (multiplyActivation == "silu") {
-    multiplier = u * at::sigmoid(u);
+    multiplier = at::silu(u);
   } else if (multiplyActivation == "sigmoid") {
     multiplier = at::sigmoid(u);
   }
   auto multiplied = normalized * multiplier;
-  auto outputU = siluU ? u * at::sigmoid(u) : u;
+  auto outputU = u;
+  if (siluU) {
+    outputU = multiplyActivation == "silu" ? multiplier : at::silu(u);
+  }
   std::vector<at::Tensor> outputParts;
   if (concatU) {
     outputParts.push_back(outputU);
