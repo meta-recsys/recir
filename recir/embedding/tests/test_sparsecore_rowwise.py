@@ -37,6 +37,7 @@ from recir.embedding.sparsecore_rowwise import (
     _request_ids,
     _SEGMENT_ROWS,
     _send_to_owners,
+    _sort_by_slot,
     _sort_pair,
     _split_table,
     _stack_rows,
@@ -169,6 +170,21 @@ class SortPairTest(unittest.TestCase):
             d1 = np.where(owner == 0, rng.integers(0, w1, n), w1).astype(np.int32)
             d2 = np.where(owner == 1, rng.integers(0, w2, n), w2).astype(np.int32)
             self._check(d1, d2, w1, w2)
+
+
+class SortBySlotTest(unittest.TestCase):
+    def test_matches_stable_argsort_and_gather(self) -> None:
+        rng = np.random.default_rng(1)
+        for n in (1, 9, 1000):
+            # Few distinct slots, so ties are frequent.
+            dest = jnp.asarray(rng.integers(0, 6, size=n).astype(np.int32))
+            got_dest, got_order = jax.jit(_sort_by_slot)(dest)
+            order = jnp.argsort(dest, stable=True).astype(jnp.int32)
+            self.assertEqual(got_order.dtype, jnp.int32)
+            self.assertTrue(np.array_equal(got_order, order))
+            self.assertTrue(
+                np.array_equal(got_dest, np.asarray(dest)[np.asarray(order)])
+            )
 
 
 class ExchangeLayoutTest(unittest.TestCase):
