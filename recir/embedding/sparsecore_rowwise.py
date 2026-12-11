@@ -55,6 +55,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.layout import Format
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from recir.embedding.sparsecore_custom_call import sc_matmul_fwd
 from recir.embedding.sparsecore_host_process import HostInputProcess
 from recir.embedding.uvm_server import cpu_set, host_rows, WindowConfig, WindowServer
 from recir.embedding.uvm_window import (
@@ -108,6 +109,36 @@ def _jte() -> Tuple[Any, Any, Any, Any]:
     from jax_tpu_embedding.sparsecore.utils import utils as jte_utils
 
     return jte_embedding, jte_spec, jte_stacking, jte_utils
+
+
+def _stacked_activations_own_inits(
+    jte: Any, csr: Any, ev_w: Any, specs: Dict[str, Any], world: int
+) -> Dict[str, jax.Array]:
+    """``jte.tpu_sparse_dense_matmul(..., perform_unstacking=False)``, through
+    ``sc_matmul_fwd`` with each stack's own zero activation buffer."""
+    inputs = csr.sparse_dense_matmul_input
+    out = {}
+    for name, stacked in jte.get_stacked_table_specs(specs).items():
+        table = ev_w[name].table
+        row_pointers = inputs.lhs_row_pointers[name]
+        batch = stacked.total_sample_count // world
+        # Tied to this stack's input, so that XLA cannot merge two stacks' zero
+        # buffers into one operand, which the SparseCore would copy.
+        zero, _ = jax.lax.optimization_barrier(
+            (jnp.zeros((), jnp.float32), row_pointers)
+        )
+        out[name] = sc_matmul_fwd(
+            row_pointers,
+            inputs.lhs_embedding_ids[name],
+            inputs.lhs_sample_ids[name],
+            inputs.lhs_gains[name],
+            table,
+            device_batch_size=batch,
+            max_ids=stacked.max_ids_per_partition,
+            max_unique_ids=stacked.max_unique_ids_per_partition,
+            activation_init=jnp.broadcast_to(zero, (batch, table.shape[1])),
+        )
+    return out
 
 
 def _summable_stacks(
@@ -170,15 +201,7 @@ def _unique_activations(
     that each feature is read from its first sub-table only; every row is the
     same sum of the same values in the same order.
     """
-    stacked = jte.tpu_sparse_dense_matmul(
-        csr,
-        ev_w,
-        feature_specs=specs,
-        perform_unstacking=False,
-        global_device_count=world,
-        sharding_strategy="MOD",
-        num_sc_per_device=num_sc,
-    )
+    stacked = _stacked_activations_own_inits(jte, csr, ev_w, specs, world)
     for first, stacks in sums.items():
         stacked[first] = _sum_flat([stacked[s] for s in stacks])
     summed_away = {s for stacks in sums.values() for s in stacks[1:]}
