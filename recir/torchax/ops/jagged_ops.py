@@ -464,6 +464,14 @@ def _gather_rows(table: Any, index: Any, valid: Any) -> Any:
     return table[index][:n]
 
 
+def _bf16_out(outputs: Any) -> Any:
+    """``outputs`` of a concat/split DMA cond, behind an optimization barrier when
+    bf16, so XLA leaves the consumers' f32 upcast outside both branches."""
+    if any(x.dtype != jnp.bfloat16 for x in jax.tree.leaves(outputs)):
+        return outputs
+    return jax.lax.optimization_barrier(outputs)
+
+
 def _jax_concat_2d_jagged(
     values_left: Any,
     offsets_left: Any,
@@ -489,14 +497,16 @@ def _jax_concat_2d_jagged(
     valid_sources = (offsets_left[-1] <= values_left.shape[0]) & (
         offsets_right[-1] <= values_right.shape[0]
     )
-    return jax.lax.cond(
-        valid_sources,
-        lambda: concat(
-            values_left, offsets_left, values_right, offsets_right, out_total
-        ),
-        lambda: _jax_concat_2d_jagged_gather(
-            values_left, offsets_left, values_right, offsets_right, out_total
-        ),
+    return _bf16_out(
+        jax.lax.cond(
+            valid_sources,
+            lambda: concat(
+                values_left, offsets_left, values_right, offsets_right, out_total
+            ),
+            lambda: _jax_concat_2d_jagged_gather(
+                values_left, offsets_left, values_right, offsets_right, out_total
+            ),
+        )
     )
 
 
@@ -522,12 +532,14 @@ def _jax_split_2d_jagged(
         else split_jagged_dma
     )
 
-    return jax.lax.cond(
-        offsets_left[-1] + offsets_right[-1] <= values.shape[0],
-        lambda: split(values, offsets_left, offsets_right, seq_len_a, seq_len_b),
-        lambda: _jax_split_2d_jagged_gather(
-            values, offsets_left, offsets_right, seq_len_a, seq_len_b
-        ),
+    return _bf16_out(
+        jax.lax.cond(
+            offsets_left[-1] + offsets_right[-1] <= values.shape[0],
+            lambda: split(values, offsets_left, offsets_right, seq_len_a, seq_len_b),
+            lambda: _jax_split_2d_jagged_gather(
+                values, offsets_left, offsets_right, seq_len_a, seq_len_b
+            ),
+        )
     )
 
 
