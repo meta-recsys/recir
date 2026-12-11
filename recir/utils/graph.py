@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Callable, cast, Dict, Iterable, List, Set
 
+import torch
 import torch.fx as fx
 from torch.fx.passes.shape_prop import TensorMetadata
 from torch.utils import _pytree as pytree
@@ -154,3 +155,34 @@ def dump_graphs_to_files(graphs: Mapping[str, object], folder: str = "") -> str:
     logger.warning("Dump graphs to %s", folder)
 
     return folder
+
+
+def _schema_argument(node: fx.Node, name: str) -> tuple[int, torch.Argument]:
+    """The position and schema of argument ``name`` of the op ``node`` calls."""
+    target = node.target
+    if not isinstance(target, torch._ops.OpOverload):
+        raise TypeError(f"Node {node.name} calls {target}, which has no schema.")
+    for position, argument in enumerate(target._schema.arguments):
+        if argument.name == name:
+            return position, argument
+    raise ValueError(f"Op {target.name()} has no argument {name!r}.")
+
+
+def node_argument(node: fx.Node, name: str) -> object:
+    """Argument ``name`` of ``node``'s op call: positional, keyword or, when
+    the call omits it, the schema's default."""
+    position, argument = _schema_argument(node, name)
+    if position < len(node.args):
+        return node.args[position]
+    if name in node.kwargs:
+        return node.kwargs[name]
+    return argument.default_value if argument.has_default_value() else None
+
+
+def set_node_argument(node: fx.Node, name: str, value: fx.node.Argument) -> None:
+    """Set argument ``name`` of ``node``'s op call where the call passes it."""
+    position, _ = _schema_argument(node, name)
+    if position < len(node.args):
+        node.update_arg(position, value)
+    else:
+        node.update_kwarg(name, value)
