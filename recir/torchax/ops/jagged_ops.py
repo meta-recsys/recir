@@ -25,6 +25,7 @@ import torch
 from jax.sharding import Mesh, PartitionSpec as P
 from recir.ops.pallas.prefix_sums import int32_cumsum
 from recir.torchax.ops.decorators import op
+from recir.torchax.ops.jagged_dma_ops import copy_jagged_tiled_segments
 
 _DP_AXIS = "torch_dist"
 
@@ -68,6 +69,56 @@ def _jax_jagged_to_padded_dense_impl(
     return jnp.where(
         mask[:, :, None], gathered, jnp.asarray(padding_value, dtype=values.dtype)
     )
+
+
+def _tile_dma_rows(x: Any) -> bool:
+    """Whether jagged <-> padded conversions copy ``x``'s rows per sequence with the
+    output-tile DMA kernel, bit-identical to the gather: lane-dense floats (the
+    activations), as the kernel's blocks are 128 lanes wide. Only on TPU (elsewhere
+    the kernel would run in Pallas interpret mode), and RECIR_JAGGED_PADDED_DMA=0
+    keeps the gather there too."""
+    enabled = os.environ.get("RECIR_JAGGED_PADDED_DMA", "1")
+    if enabled not in ("0", "1"):
+        raise ValueError(f"invalid RECIR_JAGGED_PADDED_DMA: {enabled!r}")
+    return (
+        enabled == "1"
+        and jax.default_backend() == "tpu"
+        and x.dtype in (jnp.bfloat16, jnp.float32)
+        and x.shape[-1] % 128 == 0
+    )
+
+
+def _jax_jagged_to_padded_dense_forward(
+    values: Any,
+    offsets: Any,
+    max_lengths: Any,
+    padding_value: float = 0.0,
+) -> Any:
+    seq_offsets = offsets[0]
+    max_len: int = int(max_lengths[0])
+    b: int = seq_offsets.shape[0] - 1
+    if (
+        values.ndim != 2
+        or padding_value != 0.0
+        or b == 0
+        or max_len == 0
+        or not _tile_dma_rows(values)
+    ):
+        return _jax_jagged_to_padded_dense_impl(
+            values, offsets, max_lengths, padding_value
+        )
+    lengths = jnp.diff(seq_offsets)
+    out = copy_jagged_tiled_segments(
+        values,
+        # In-bounds starts even for malformed offsets (the kernel clamps sizes).
+        jnp.clip(seq_offsets[:-1], 0, values.shape[0]),
+        jnp.arange(b, dtype=jnp.int32) * max_len,
+        jnp.minimum(lengths, max_len),
+        b * max_len,
+        jax.default_backend() != "tpu",
+        pad_sources=False,
+    )
+    return out.reshape(b, max_len, values.shape[1])
 
 
 def _jax_dense_to_jagged_scatter_impl(
@@ -144,6 +195,22 @@ def _jax_dense_to_jagged_gather_impl(
     )
 
 
+def _jax_dense_to_jagged_dma_impl(dense: Any, offsets: Any, total_L: int) -> Any:
+    """The represented prefix of each sequence, copied with the output-tile DMA
+    kernel; equal bit for bit to the scatter and the gather."""
+    seq_offsets = offsets[0]
+    b, n, d = dense.shape
+    return copy_jagged_tiled_segments(
+        dense.reshape(b * n, d),
+        jnp.arange(b, dtype=jnp.int32) * n,
+        seq_offsets[:-1],
+        jnp.clip(jnp.diff(seq_offsets), 0, n),
+        total_L,
+        jax.default_backend() != "tpu",
+        pad_sources=False,
+    )
+
+
 def _jax_dense_to_jagged_forward_impl(
     dense: Any, offsets: Any, total_L: Any = None
 ) -> Any:
@@ -151,8 +218,21 @@ def _jax_dense_to_jagged_forward_impl(
     if gather not in ("0", "1"):
         raise ValueError(f"invalid RECIR_DENSE_TO_JAGGED_GATHER: {gather!r}")
     if gather == "1":
-        return _jax_dense_to_jagged_gather_impl(dense, offsets, total_L)
-    return _jax_dense_to_jagged_scatter_impl(dense, offsets, total_L)
+        fallback = _jax_dense_to_jagged_gather_impl
+    else:
+        fallback = _jax_dense_to_jagged_scatter_impl
+    if total_L is None:
+        total_L = dense.shape[0] * dense.shape[1]
+    if (
+        dense.ndim != 3
+        or total_L == 0
+        or dense.shape[0] * dense.shape[1] == 0
+        or not _tile_dma_rows(dense)
+    ):
+        return fallback(dense, offsets, total_L)
+    # Malformed offsets give unspecified rows instead of the fallback's, but
+    # every copy stays in bounds: the kernel clamps each size to both arrays.
+    return _jax_dense_to_jagged_dma_impl(dense, offsets, total_L)
 
 
 @op(torch.ops.recir.dense_to_jagged.default)  # pyre-ignore[56]
@@ -230,10 +310,9 @@ def _recir_jagged_to_padded_dense(
     seq_offsets = offsets[0]
     world_size = len(jax.devices())
     if world_size <= 1:
-        result = _jax_jagged_to_padded_dense_impl(
+        return _jax_jagged_to_padded_dense_forward(
             values, offsets, max_lengths, padding_value
         )
-        return result
     lengths = seq_offsets[1:] - seq_offsets[:-1]  # [B]
     total_L = values.shape[0]
     assert total_L % world_size == 0, (
@@ -248,10 +327,9 @@ def _recir_jagged_to_padded_dense(
         local_offsets = jnp.concatenate(
             [jnp.zeros(1, dtype=lengths_s.dtype), jnp.cumsum(lengths_s)]
         )
-        result = _jax_jagged_to_padded_dense_impl(
+        return _jax_jagged_to_padded_dense_forward(
             values_s, [local_offsets], max_lengths, padding_value
         )
-        return result
 
     values_spec = P(*([_DP_AXIS] + [None] * (values.ndim - 1)))
     dense_out_spec = P(*([_DP_AXIS] + [None] * values.ndim))

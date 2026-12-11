@@ -842,5 +842,337 @@ class RecirDenseToJaggedOracleTest(unittest.TestCase):
         self.assertEqual(checked, 5)
 
 
+class CoScalingJaggedDmaTest(unittest.TestCase):
+    """Lane-dense float jagged <-> padded conversions copy with the DMA kernel on
+    TPU (forced here, in Pallas interpret mode on CPU) and must equal the gather
+    they replace bit for bit. Each op is the other's backward (fbgemm_fallback routes both directions
+    here), so this covers forward and backward."""
+
+    @staticmethod
+    def _bits(x: "Any") -> "Any":
+        import jax.numpy as jnp
+        import numpy as np
+
+        if x.dtype == jnp.bfloat16:
+            return np.asarray(x.view(jnp.uint16))
+        if x.dtype == jnp.float32:
+            return np.asarray(x.view(jnp.uint32))
+        return np.asarray(x)
+
+    @staticmethod
+    def _values(rng: "Any", shape: tuple[int, ...], dtype: "Any") -> "Any":
+        import jax.numpy as jnp
+        import numpy as np
+
+        if dtype == jnp.int32:
+            return jnp.asarray(rng.integers(-1000, 1000, shape), jnp.int32)
+        x = rng.standard_normal(shape).astype(np.float32)
+        x.reshape(-1)[:: max(1, x.size // 7)] = -0.0  # sign of zero must survive
+        return jnp.asarray(x, dtype)
+
+    @staticmethod
+    def _dma(dtype: "Any", width: int) -> bool:
+        import jax.numpy as jnp
+
+        return dtype in (jnp.float32, jnp.bfloat16) and width % 128 == 0
+
+    @staticmethod
+    def _gather() -> "Any":
+        """The row gather the DMA path replaced, as the reference."""
+        from unittest.mock import patch
+
+        from recir.torchax.ops import jagged_ops
+
+        return patch.object(jagged_ops, "_tile_dma_rows", return_value=False)
+
+    @staticmethod
+    def _copy() -> "Any":
+        """The DMA path as on TPU, for the arrays it takes there."""
+        from unittest.mock import patch
+
+        from recir.torchax.ops import jagged_ops
+
+        return patch.object(
+            jagged_ops,
+            "_tile_dma_rows",
+            side_effect=lambda x: CoScalingJaggedDmaTest._dma(x.dtype, x.shape[-1]),
+        )
+
+    def _cases(self) -> "Any":
+        import jax.numpy as jnp
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        for case in range(12):
+            for dtype in (jnp.float32, jnp.bfloat16, jnp.int32):
+                b = int(rng.integers(1, 6))
+                n = int(rng.integers(1, 300))
+                width = (128, 256, 8)[case % 3]  # 8: stays on the gather
+                lengths = rng.integers(0, n + 40, size=b)  # some over-length
+                lengths[case % b] = 0
+                offsets = jnp.asarray(
+                    np.concatenate([[0], np.cumsum(lengths)]), jnp.int32
+                )
+                # >= 1 row: the gather cannot index empty values.
+                total = int(lengths.sum()) + int(rng.integers(1, 9))
+                yield rng, dtype, b, n, width, offsets, total
+
+    def test_copy_only_on_tpu_unless_disabled(self) -> None:
+        from unittest.mock import patch
+
+        import jax
+        import jax.numpy as jnp
+        from recir.torchax.ops.jagged_ops import (
+            _jax_jagged_to_padded_dense_forward,
+            _tile_dma_rows,
+        )
+
+        x = jnp.zeros((16, 128), jnp.bfloat16)
+        offsets = jnp.asarray([0, 5, 16], jnp.int32)
+        jaxpr = jax.make_jaxpr(
+            lambda v, o: _jax_jagged_to_padded_dense_forward(v, [o], (8,))
+        )(x, offsets)
+        self.assertNotIn("pallas_call", str(jaxpr))
+        with patch.object(jax, "default_backend", return_value="tpu"):
+            self.assertTrue(_tile_dma_rows(x))
+            self.assertFalse(_tile_dma_rows(x.astype(jnp.int32)))
+            self.assertFalse(_tile_dma_rows(jnp.zeros((16, 8), jnp.bfloat16)))
+            with patch.dict("os.environ", {"RECIR_JAGGED_PADDED_DMA": "0"}):
+                self.assertFalse(_tile_dma_rows(x))
+            with patch.dict("os.environ", {"RECIR_JAGGED_PADDED_DMA": "yes"}):
+                with self.assertRaises(ValueError):
+                    _tile_dma_rows(x)
+
+    def test_jagged_to_padded_dense_bit_exact(self) -> None:
+        import jax
+        from recir.torchax.ops.jagged_ops import _jax_jagged_to_padded_dense_forward
+
+        for rng, dtype, _, n, width, offsets, total in self._cases():
+            values = self._values(rng, (total, width), dtype)
+
+            # A fresh closure per path: jax caches traces per function.
+            def f(v: "Any", o: "Any", n: int = n) -> "Any":
+                return _jax_jagged_to_padded_dense_forward(v, [o], (n,))
+
+            with self._gather():
+                want = jax.jit(f)(values, offsets)
+            with self._copy():
+                got = jax.jit(lambda v, o: f(v, o))(values, offsets)
+                jaxpr = jax.make_jaxpr(lambda v, o: f(v, o))(values, offsets)
+            self.assertEqual(self._dma(dtype, width), "pallas_call" in str(jaxpr))
+            self.assertEqual(got.dtype, want.dtype)
+            self.assertEqual(got.shape, want.shape)
+            self.assertTrue((self._bits(got) == self._bits(want)).all())
+
+    def test_dense_to_jagged_bit_exact(self) -> None:
+        from unittest.mock import patch
+
+        import jax
+        from recir.torchax.ops import jagged_ops
+        from recir.torchax.ops.jagged_ops import _jax_dense_to_jagged_forward_impl
+
+        for rng, dtype, b, n, width, offsets, total in self._cases():
+            dense = self._values(rng, (b, n, width), dtype)
+
+            def f(x: "Any", o: "Any", total: int = total) -> "Any":
+                return _jax_dense_to_jagged_forward_impl(x, [o], total)
+
+            for gather in ("0", "1"):
+                env = {"RECIR_DENSE_TO_JAGGED_GATHER": gather}
+                with patch.dict("os.environ", env), self._gather():
+                    want = jax.jit(lambda x, o: f(x, o))(dense, offsets)
+                with (
+                    patch.dict("os.environ", env),
+                    self._copy(),
+                    patch.object(
+                        jagged_ops,
+                        "copy_jagged_tiled_segments",
+                        wraps=jagged_ops.copy_jagged_tiled_segments,
+                    ) as dma,
+                ):
+                    got = jax.jit(lambda x, o: f(x, o))(dense, offsets)
+                self.assertEqual(self._dma(dtype, width), dma.called)
+                self.assertEqual(got.dtype, want.dtype)
+                self.assertTrue((self._bits(got) == self._bits(want)).all())
+
+    def test_multidevice_lowerings_bit_exact(self) -> None:
+        from unittest.mock import patch
+
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_ops import (
+            _recir_dense_to_jagged,
+            _recir_jagged_to_padded_dense,
+        )
+
+        w = len(jax.devices())
+        if w < 2:
+            self.skipTest("need >= 2 jax devices")
+        rng = np.random.default_rng(1)
+        per_device, n, d, local_total = 3, 50, 256, 120
+        lengths = np.concatenate(
+            [
+                (lambda x: np.minimum(x, local_total // per_device))(
+                    rng.integers(0, n + 10, per_device)
+                )
+                for _ in range(w)
+            ]
+        )
+        lengths[1] = 0
+        offsets = jnp.asarray(np.concatenate([[0], np.cumsum(lengths)]), jnp.int32)
+        values = self._values(rng, (w * local_total, d), jnp.bfloat16)
+        dense = self._values(rng, (w * per_device, n, d), jnp.float32)
+
+        def run() -> tuple["Any", "Any"]:
+            padded = jax.jit(
+                lambda v, o: _recir_jagged_to_padded_dense(v, [o], [n], 0.0)
+            )(values, offsets)
+            jagged = jax.jit(
+                lambda x, o: _recir_dense_to_jagged(x, [o], w * local_total)[0]
+            )(dense, offsets)
+            return padded, jagged
+
+        with patch.dict("os.environ", {"RECIR_DENSE_TO_JAGGED_GATHER": "1"}):
+            with self._gather():
+                want = run()
+            with self._copy():
+                got = run()
+                jaxpr = jax.make_jaxpr(
+                    lambda v, o: _recir_jagged_to_padded_dense(v, [o], [n], 0.0)
+                )(values, offsets)
+        self.assertIn("pallas_call", str(jaxpr))
+        for g, r in zip(got, want):
+            self.assertTrue((self._bits(g) == self._bits(r)).all())
+
+    @staticmethod
+    def _largest_pad_rows(jaxpr: "Any") -> int:
+        """Rows of the largest 2-D ``pad`` output anywhere in the program."""
+        largest = 0
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "pad" and eqn.outvars[0].aval.ndim >= 2:
+                largest = max(largest, eqn.outvars[0].aval.shape[0])
+            for param in eqn.params.values():
+                for sub in param if isinstance(param, (list, tuple)) else [param]:
+                    inner = getattr(sub, "jaxpr", sub)
+                    if hasattr(inner, "eqns"):
+                        largest = max(
+                            largest, CoScalingJaggedDmaTest._largest_pad_rows(inner)
+                        )
+        return largest
+
+    def test_unpadded_sources_match_padded(self) -> None:
+        """pad_sources=False reads the source in place (window clamped at row 0,
+        a 1040-row tail copy past the end) and equals the padded-source kernel
+        and a numpy copy bit for bit, at every source edge."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_dma_ops import copy_jagged_tiled_segments
+
+        rng = np.random.default_rng(3)
+        for rows in (1, 7, 519, 520, 521, 1039, 1041, 2051, 2603):
+            for dtype, width in ((jnp.bfloat16, 128), (jnp.float32, 256)):
+                values = self._values(rng, (rows, width), dtype)
+                # Segments at row 0, at the very end, one past the end (clamped),
+                # and random ones; destinations packed with random gaps.
+                starts = [0, max(0, rows - 1), max(0, rows - 9), max(0, rows - 600)]
+                sizes = [min(rows, 3), 1, 50, 700]
+                for _ in range(6):
+                    start = int(rng.integers(0, rows))
+                    starts.append(start)
+                    sizes.append(int(rng.integers(0, rows - start + 20)))
+                destinations, position = [], int(rng.integers(0, 9))
+                for size in sizes:
+                    destinations.append(position)
+                    position += size + int(rng.integers(0, 9))
+                capacity = position - int(rng.integers(0, 5))
+                want = np.zeros((capacity, width), np.float32)
+                ref = np.asarray(values.astype(jnp.float32))
+                for start, destination, size in zip(starts, destinations, sizes):
+                    size = max(0, min(size, rows - start, capacity - destination))
+                    want[destination : destination + size] = ref[start : start + size]
+                args = [
+                    jnp.asarray(x, jnp.int32) for x in (starts, destinations, sizes)
+                ]
+
+                def copy(
+                    v: "Any", pad: bool, capacity: int = capacity, args: "Any" = args
+                ) -> "Any":
+                    return copy_jagged_tiled_segments(
+                        v, args[0], args[1], args[2], capacity, True, pad_sources=pad
+                    )
+
+                padded = jax.jit(lambda v: copy(v, True))(values)
+                got = jax.jit(lambda v: copy(v, False))(values)
+                case = (rows, dtype, width)
+                self.assertTrue((self._bits(got) == self._bits(padded)).all(), case)
+                self.assertTrue(
+                    (self._bits(got) == self._bits(jnp.asarray(want, dtype))).all(),
+                    case,
+                )
+                largest = self._largest_pad_rows(
+                    jax.make_jaxpr(lambda v: copy(v, False))(values).jaxpr
+                )
+                self.assertLessEqual(largest, 1040, case)
+                self.assertEqual(
+                    self._largest_pad_rows(
+                        jax.make_jaxpr(lambda v: copy(v, True))(values).jaxpr
+                    ),
+                    rows + 1032,
+                )
+
+    def test_multitile_no_full_size_pad(self) -> None:
+        """Sources and outputs over one 2048-row tile, rows not a multiple of 8,
+        the last segment ending on the source's last row: both directions stay
+        bit-exact with the gather, with no cond, and pad nothing near the
+        source's size."""
+        from unittest.mock import patch
+
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from recir.torchax.ops.jagged_ops import (
+            _jax_dense_to_jagged_forward_impl,
+            _jax_jagged_to_padded_dense_forward,
+        )
+
+        rng = np.random.default_rng(4)
+        b, n, d = 7, 333, 128
+        lengths = rng.integers(200, n + 40, size=b)
+        lengths[2] = 0
+        offsets = jnp.asarray(np.concatenate([[0], np.cumsum(lengths)]), jnp.int32)
+        total = int(lengths.sum())
+        values = self._values(rng, (total, d), jnp.bfloat16)
+        dense = self._values(rng, (b, n, d), jnp.bfloat16)
+
+        def j2pd(v: "Any", o: "Any") -> "Any":
+            return _jax_jagged_to_padded_dense_forward(v, [o], (n,))
+
+        def d2j(x: "Any", o: "Any") -> "Any":
+            return _jax_dense_to_jagged_forward_impl(x, [o], total)
+
+        with patch.dict("os.environ", {"RECIR_DENSE_TO_JAGGED_GATHER": "1"}):
+            with self._gather():
+                want = (
+                    jax.jit(lambda v, o: j2pd(v, o))(values, offsets),
+                    jax.jit(lambda x, o: d2j(x, o))(dense, offsets),
+                )
+            with self._copy():
+                padded = jax.jit(lambda v, o: j2pd(v, o))(values, offsets)
+                jagged = jax.jit(lambda x, o: d2j(x, o))(dense, offsets)
+                jaxprs = (
+                    jax.make_jaxpr(lambda v, o: j2pd(v, o))(values, offsets).jaxpr,
+                    jax.make_jaxpr(lambda x, o: d2j(x, o))(dense, offsets).jaxpr,
+                )
+        self.assertTrue((self._bits(padded) == self._bits(want[0])).all())
+        self.assertTrue((self._bits(jagged) == self._bits(want[1])).all())
+        for jaxpr in jaxprs:
+            self.assertLessEqual(self._largest_pad_rows(jaxpr), 1040)
+            # No lax.cond fallback around the copy (the kernel's own pl.when
+            # conds live inside the pallas_call).
+            self.assertNotIn("cond", {e.primitive.name for e in jaxpr.eqns})
+
+
 if __name__ == "__main__":
     unittest.main()
