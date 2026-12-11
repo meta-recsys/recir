@@ -449,6 +449,136 @@ TEST(AddTimestampPositionEmbeddingsTest, AddsPositionAndTimestampBuckets) {
   EXPECT_EQ(timeOrder.numel(), 3);
 }
 
+// Per-sequence reference: the loop the serving op used before it was
+// vectorized.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> referenceTimestampPosition(
+    const at::Tensor& sequenceEmbeddings,
+    const at::Tensor& sequenceOffsets,
+    const at::Tensor& positionEmbeddings,
+    const at::Tensor& timestampEmbeddings,
+    const at::Tensor& timestamps,
+    const at::Tensor& sequenceLengths,
+    const std::optional<at::Tensor>& numTargets,
+    int64_t maxContextualSeqLen,
+    bool interleaveTargets,
+    const std::string& timeBucketFunction) {
+  std::vector<at::Tensor> outputs, positions, times;
+  const auto indexOptions = sequenceEmbeddings.options().dtype(at::kLong);
+  for (int64_t b = 0; b < sequenceLengths.numel(); ++b) {
+    const auto start = sequenceOffsets[b].item<int64_t>();
+    const auto end = sequenceOffsets[b + 1].item<int64_t>();
+    const auto length = sequenceLengths[b].item<int64_t>();
+    auto high = length;
+    if (numTargets.has_value()) {
+      high -= (*numTargets)[b].item<int64_t>() * (interleaveTargets ? 2 : 1);
+    }
+    const auto idx = at::arange(end - start, indexOptions);
+    auto pos = high - at::clamp_max(idx, high) + maxContextualSeqLen;
+    pos = at::clamp_max(pos, positionEmbeddings.size(0) - 1);
+    pos = at::where(idx < maxContextualSeqLen, idx, pos);
+    const auto ts = timestamps.select(0, b);
+    auto delta =
+        (ts.select(0, length - 1) - ts.slice(0, 0, end - start)).to(at::kFloat);
+    delta = at::clamp_min(delta, 1e-6) / 60.0;
+    delta = timeBucketFunction == "log" ? at::log(delta) : at::sqrt(delta);
+    const auto tsIdx = at::clamp(delta.to(at::kLong), 0, 2048);
+    outputs.push_back(
+        sequenceEmbeddings.slice(0, start, end) +
+        (positionEmbeddings.index_select(0, pos) +
+         timestampEmbeddings.index_select(0, tsIdx))
+            .to(sequenceEmbeddings.scalar_type()));
+    positions.push_back(pos.to(at::kInt));
+    times.push_back(tsIdx.to(at::kInt));
+  }
+  return {at::cat(outputs, 0), at::cat(positions, 0), at::cat(times, 0)};
+}
+
+TEST(AddTimestampPositionEmbeddingsTest, MatchesPerSequenceReference) {
+  const auto floatOptions = at::TensorOptions().dtype(at::kFloat);
+  const auto longOptions = at::TensorOptions().dtype(at::kLong);
+  at::manual_seed(0);
+  for (const bool interleave : {false, true}) {
+    for (const std::string bucket : {"sqrt", "log"}) {
+      for (const bool withTargets : {false, true}) {
+        // Sequence lengths include an empty jagged sequence (length 0 rows)
+        // and a sequence shorter than its timestamp row.
+        const auto jaggedLengths = at::tensor({3, 0, 5, 1, 4}, longOptions);
+        const auto lengths = at::tensor({3, 2, 6, 1, 4}, longOptions);
+        const auto offsets = at::cat(
+            {at::zeros({1}, longOptions), at::cumsum(jaggedLengths, 0)});
+        const auto numRows = offsets[-1].item<int64_t>();
+        const auto embeddings = at::randn({numRows, 4}, floatOptions);
+        const auto positionEmbeddings = at::randn({8, 4}, floatOptions);
+        const auto timestampEmbeddings = at::randn({2049, 4}, floatOptions);
+        const auto timestamps =
+            at::cumsum(at::randint(0, 100000, {5, 6}, longOptions), 1);
+        const std::optional<at::Tensor> targets = withTargets
+            ? std::make_optional(at::tensor({1, 0, 1, 0, 1}, longOptions))
+            : std::nullopt;
+
+        const auto
+            [result, sortedPositions, positionOrder, sortedTimes, timeOrder] =
+                addTimestampPositionEmbeddings(
+                    embeddings,
+                    offsets,
+                    positionEmbeddings,
+                    timestampEmbeddings,
+                    timestamps,
+                    lengths,
+                    targets,
+                    6,
+                    1,
+                    interleave,
+                    bucket);
+        const auto [expected, expectedPositions, expectedTimes] =
+            referenceTimestampPosition(
+                embeddings,
+                offsets,
+                positionEmbeddings,
+                timestampEmbeddings,
+                timestamps,
+                lengths,
+                targets,
+                1,
+                interleave,
+                bucket);
+
+        EXPECT_TRUE(result.equal(expected));
+        EXPECT_TRUE(
+            sortedPositions.equal(std::get<0>(at::sort(expectedPositions))));
+        EXPECT_TRUE(sortedTimes.equal(std::get<0>(at::sort(expectedTimes))));
+        EXPECT_TRUE(
+            expectedPositions.index_select(0, positionOrder.to(at::kLong))
+                .equal(sortedPositions));
+        EXPECT_TRUE(expectedTimes.index_select(0, timeOrder.to(at::kLong))
+                        .equal(sortedTimes));
+      }
+    }
+  }
+}
+
+TEST(WeightedLayerNormTest, FusedPathMatchesPerOpFormula) {
+  const auto options = at::TensorOptions().dtype(at::kFloat);
+  at::manual_seed(0);
+  const auto x = at::randn({7, 33}, options);
+  const auto weight = at::randn({33}, options);
+  const auto bias = at::randn({33}, options);
+  const double eps = 1e-5;
+
+  const auto [result, mean, reciprocalStd] = weightedLayerNorm(
+      x, weight, bias, eps, std::nullopt, std::nullopt, false);
+
+  const auto expectedMean = x.mean(1);
+  const auto centered = x - expectedMean.unsqueeze(1);
+  const auto expectedRstd = at::rsqrt((centered * centered).mean(1) + eps);
+  const auto expected = centered * expectedRstd.unsqueeze(1) * weight + bias;
+  EXPECT_TRUE(at::allclose(result, expected, 1e-5, 1e-5));
+  EXPECT_TRUE(at::allclose(mean, expectedMean, 1e-5, 1e-5));
+  EXPECT_TRUE(at::allclose(reciprocalStd, expectedRstd, 1e-5, 1e-5));
+  EXPECT_EQ(mean.sizes(), at::IntArrayRef({7}));
+  EXPECT_EQ(reciprocalStd.sizes(), at::IntArrayRef({7}));
+}
+
 TEST(Split2DJaggedTest, ReversesConcatenationWithRightPrefix) {
   const auto options = at::TensorOptions().dtype(at::kLong);
   const auto values =
