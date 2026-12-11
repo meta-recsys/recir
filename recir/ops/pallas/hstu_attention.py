@@ -20,10 +20,12 @@ This keeps score VMEM at ``O(block_q * block_k)`` instead of ``O(L^2)``, so it f
 S=4096 (the earlier fully-materialized kernel OOMed VMEM at ~65MB for one
 ``[L,L]`` f32 tile).
 
-Math (matches pt_hstu_attention.py, causal + num_targets, no contextual / local):
+Math (matches pt_hstu_attention.py, causal + num_targets, optionally semi-local;
+no contextual):
     scores  = (q @ k^T) * alpha            # alpha = 1/sqrt(Dqk)
     weights = silu(scores) * inv_n         # inv_n = 1/max_seq_len; NOT softmax
     weights = where(valid_mask, weights, 0)    # causal + target + length
+                                           # (+ semi-local band)
     out     = weights @ v
 
 Query and KV axes are tiled. The grid is ``(ceil(L / block_q), H, B)``;
@@ -59,6 +61,40 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 
+def _first_global_row(max_id: Any, full_attn_size: int) -> Any:
+    """Hammer's semi-local mask: the last ``full_attn_size`` history rows and
+    the targets (rows from here on) see their whole causal prefix."""
+    return jnp.maximum(max_id - full_attn_size, 0)
+
+
+def _semi_local_band(
+    q_pos: Any, k_pos: Any, max_id: Any, max_attn_len: int, full_attn_size: int
+) -> Any:
+    """``[q, k]`` pairs the semi-local mask keeps on top of the causal one: a
+    row before the global rows sees only the ``max_attn_len`` rows before it."""
+    first_global = _first_global_row(max_id, full_attn_size)
+    return (q_pos[:, None] >= first_global) | (
+        q_pos[:, None] - k_pos[None, :] <= max_attn_len
+    )
+
+
+def _semi_local_first_kv_block(
+    q_start: Any,
+    q_end: Any,
+    max_id: Any,
+    block_k: int,
+    max_attn_len: int,
+    full_attn_size: int,
+) -> Any:
+    """The first KV block query rows ``[q_start, q_end)`` see under the
+    semi-local mask: 0 if one of them is a global row, else the block holding
+    the key ``max_attn_len`` rows before the first."""
+    first_global = _first_global_row(max_id, full_attn_size)
+    return jnp.where(
+        q_end > first_global, 0, jnp.maximum(q_start - max_attn_len, 0) // block_k
+    )
+
+
 def _fwd_kernel(
     q_ref,
     k_ref,
@@ -71,6 +107,8 @@ def _fwd_kernel(
     inv_n: float,
     block_k: int,
     block_q: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     # One (batch, head, query-block) tile. seq_len is the padded KV length.
     q_block = pl.program_id(0)
@@ -110,6 +148,10 @@ def _fwd_kernel(
         causal = (q_id[:, None] - k_id[None, :]) > 0
         eye = q_pos[:, None] == k_pos[None, :]
         valid = (causal | eye) & (q_pos[:, None] < length) & (k_pos[None, :] < length)
+        if max_attn_len:
+            valid = valid & _semi_local_band(
+                q_pos, k_pos, max_id, max_attn_len, full_attn_size
+            )
         weights = jnp.where(valid, weights, 0.0).astype(v_blk.dtype)
         return out + jax.lax.dot_general(
             weights,
@@ -125,8 +167,13 @@ def _fwd_kernel(
     causal_upper = pl.cdiv(q_end, block_k)
     causal_upper = jnp.where(q_start < length, causal_upper, 0)
     num_kv_blocks = seq_len // block_k
+    first_kv_block = 0
+    if max_attn_len:
+        first_kv_block = _semi_local_first_kv_block(
+            q_start, q_end, max_id, block_k, max_attn_len, full_attn_size
+        )
     out: Any = jax.lax.fori_loop(
-        0,
+        first_kv_block,
         jnp.minimum(num_kv_blocks, causal_upper),
         body,
         jnp.zeros((block_q, dv), dtype=jnp.float32),
@@ -148,6 +195,8 @@ def _pallas_fwd(
     interpret: bool,
     block_k: int,
     block_q: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> jax.Array:
     b, h, seq_len, dqk = q.shape
     dv = v.shape[-1]
@@ -167,6 +216,8 @@ def _pallas_fwd(
         inv_n=inv_n,
         block_k=block_k,
         block_q=block_q,
+        max_attn_len=max_attn_len,
+        full_attn_size=full_attn_size,
     )
     out = pl.pallas_call(
         kernel,
@@ -203,6 +254,8 @@ def _bwd_dq_kernel(
     inv_n: float,
     block_k: int,
     block_q: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     q_block = pl.program_id(0)
     b = pl.program_id(2)
@@ -236,6 +289,10 @@ def _bwd_dq_kernel(
         causal = (q_id[:, None] - k_id[None, :]) > 0
         eye = q_pos[:, None] == k_pos[None, :]
         valid = (causal | eye) & (q_pos[:, None] < length) & (k_pos[None, :] < length)
+        if max_attn_len:
+            valid = valid & _semi_local_band(
+                q_pos, k_pos, max_id, max_attn_len, full_attn_size
+            )
         ds = jnp.where(valid, dp * _silu_grad(scores * alpha) * inv_n, 0.0)
         return dq + alpha * jax.lax.dot_general(
             ds.astype(k.dtype),
@@ -246,8 +303,13 @@ def _bwd_dq_kernel(
 
     q_end = jnp.minimum(q_start + block_q, length)
     upper = jnp.where(q_start < length, pl.cdiv(q_end, block_k), 0)
+    first_kv_block = 0
+    if max_attn_len:
+        first_kv_block = _semi_local_first_kv_block(
+            q_start, q_end, max_id, block_k, max_attn_len, full_attn_size
+        )
     dq: Any = jax.lax.fori_loop(
-        0,
+        first_kv_block,
         jnp.minimum(seq_len // block_k, upper),
         body,
         jnp.zeros_like(q, dtype=jnp.float32),
@@ -271,6 +333,8 @@ def _bwd_dkv_kernel(
     inv_n: float,
     block_k: int,
     block_q: int,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> None:
     kv_block = pl.program_id(0)
     b = pl.program_id(2)
@@ -300,6 +364,10 @@ def _bwd_dkv_kernel(
         causal = (q_id[:, None] - k_id[None, :]) > 0
         eye = q_pos[:, None] == k_pos[None, :]
         valid = (causal | eye) & (q_pos[:, None] < length) & (k_pos[None, :] < length)
+        if max_attn_len:
+            valid = valid & _semi_local_band(
+                q_pos, k_pos, max_id, max_attn_len, full_attn_size
+            )
         weights = jnp.where(valid, jax.nn.silu(scaled_scores) * inv_n, 0.0)
         dv_curr = jax.lax.dot_general(
             weights.astype(do.dtype),
@@ -322,12 +390,26 @@ def _bwd_dkv_kernel(
         )
         return dk + alpha * dk_curr, dv + dv_curr
 
-    dk, dv = jax.lax.fori_loop(
-        k_start // block_q,
-        seq_len // block_q,
-        body,
-        (jnp.zeros_like(k, dtype=jnp.float32), jnp.zeros_like(v, dtype=jnp.float32)),
+    init = (
+        jnp.zeros_like(k, dtype=jnp.float32),
+        jnp.zeros_like(v, dtype=jnp.float32),
     )
+    if max_attn_len:
+        # Local rows see this block up to ``max_attn_len`` rows past it; then
+        # the blocks holding global rows.
+        band_end = jnp.minimum(
+            pl.cdiv(k_start + block_k + max_attn_len, block_q), seq_len // block_q
+        )
+        first_global = _first_global_row(max_id, full_attn_size)
+        carry = jax.lax.fori_loop(k_start // block_q, band_end, body, init)
+        dk, dv = jax.lax.fori_loop(
+            jnp.maximum(first_global // block_q, band_end),
+            seq_len // block_q,
+            body,
+            carry,
+        )
+    else:
+        dk, dv = jax.lax.fori_loop(k_start // block_q, seq_len // block_q, body, init)
     valid_k = k_pos[:, None] < length
     dk_ref[0, 0] = jnp.asarray(jnp.where(valid_k, dk, 0.0), dtype=dk_ref.dtype)
     dv_ref[0, 0] = jnp.asarray(jnp.where(valid_k, dv, 0.0), dtype=dv_ref.dtype)
@@ -345,6 +427,8 @@ def pallas_hstu_attention_backward(
     interpret: bool = False,
     block_k: int = 512,
     block_q: int = 512,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Tiled Pallas backward for HSTU SiLU attention."""
     b, h, seq_len, dqk = q.shape
@@ -354,11 +438,17 @@ def pallas_hstu_attention_backward(
         cfg = ((0, 0), (0, 0), (0, pad), (0, 0))
         q, k, v, grad_out = (jnp.pad(x, cfg) for x in (q, k, v, grad_out))
     seq_pad = seq_len + pad
+    params = {
+        "alpha": alpha,
+        "inv_n": inv_n,
+        "block_k": block_k,
+        "block_q": block_q,
+        "max_attn_len": max_attn_len,
+        "full_attn_size": full_attn_size,
+    }
 
     dq = pl.pallas_call(
-        functools.partial(
-            _bwd_dq_kernel, alpha=alpha, inv_n=inv_n, block_k=block_k, block_q=block_q
-        ),
+        functools.partial(_bwd_dq_kernel, **params),
         out_shape=jax.ShapeDtypeStruct((b, h, seq_pad, dqk), q.dtype),
         grid=(seq_pad // block_q, h, b),
         in_specs=[
@@ -376,9 +466,7 @@ def pallas_hstu_attention_backward(
     )(q, k, v, grad_out, lengths, num_targets)
 
     dk, dv = pl.pallas_call(
-        functools.partial(
-            _bwd_dkv_kernel, alpha=alpha, inv_n=inv_n, block_k=block_k, block_q=block_q
-        ),
+        functools.partial(_bwd_dkv_kernel, **params),
         out_shape=[
             jax.ShapeDtypeStruct((b, h, seq_pad, dqk), k.dtype),
             jax.ShapeDtypeStruct((b, h, seq_pad, dv_dim), v.dtype),
@@ -430,28 +518,94 @@ def hstu_attention_reference(
     return jnp.where(valid_pos[:, None, :, None], out, 0.0)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11))
 def _attention(
-    q, k, v, lengths, num_targets, alpha, inv_n, interpret, block_k, block_q
+    q,
+    k,
+    v,
+    lengths,
+    num_targets,
+    alpha,
+    inv_n,
+    interpret,
+    block_k,
+    block_q,
+    max_attn_len,
+    full_attn_size,
 ):
     return _pallas_fwd(
-        q, k, v, lengths, num_targets, alpha, inv_n, interpret, block_k, block_q
+        q,
+        k,
+        v,
+        lengths,
+        num_targets,
+        alpha,
+        inv_n,
+        interpret,
+        block_k,
+        block_q,
+        max_attn_len,
+        full_attn_size,
     )
 
 
 def _attention_fwd(
-    q, k, v, lengths, num_targets, alpha, inv_n, interpret, block_k, block_q
+    q,
+    k,
+    v,
+    lengths,
+    num_targets,
+    alpha,
+    inv_n,
+    interpret,
+    block_k,
+    block_q,
+    max_attn_len,
+    full_attn_size,
 ):
     out = _pallas_fwd(
-        q, k, v, lengths, num_targets, alpha, inv_n, interpret, block_k, block_q
+        q,
+        k,
+        v,
+        lengths,
+        num_targets,
+        alpha,
+        inv_n,
+        interpret,
+        block_k,
+        block_q,
+        max_attn_len,
+        full_attn_size,
     )
     return out, (q, k, v, lengths, num_targets)
 
 
-def _attention_bwd(alpha, inv_n, interpret, block_k, block_q, residuals, g):
+def _attention_bwd(
+    alpha,
+    inv_n,
+    interpret,
+    block_k,
+    block_q,
+    max_attn_len,
+    full_attn_size,
+    residuals,
+    g,
+):
     q, k, v, lengths, num_targets = residuals
     dq, dk, dv = pallas_hstu_attention_backward(
-        g, q, k, v, lengths, num_targets, alpha, inv_n, interpret, block_k, block_q
+        g,
+        q,
+        k,
+        v,
+        lengths,
+        num_targets,
+        alpha,
+        inv_n,
+        interpret,
+        block_k,
+        block_q,
+        max_attn_len,
+        full_attn_size,
     )
     return (dq, dk, dv, None, None)  # no grads for int lengths / num_targets
 
@@ -470,6 +624,8 @@ def pallas_hstu_attention(
     interpret: bool = False,
     block_k: int = 512,
     block_q: int = 512,
+    max_attn_len: int = 0,
+    full_attn_size: int = 0,
 ) -> jax.Array:
     """Flash-style (query- and KV-tiled) HSTU SiLU attention over ``[B, H, L, D]``.
 
@@ -486,6 +642,13 @@ def pallas_hstu_attention(
         block_q: Query tile length. Controls each program's score and output
             working set and the number of query programs. Should be a multiple
             of 128 on TPU. ``L`` is padded to a common block boundary.
+        max_attn_len: semi-local window (hammer's ``max_attn_len``), 0 for
+            plain causal attention. A history row before the last
+            ``full_attn_size`` sees only the ``max_attn_len`` rows before it
+            and itself; those last history rows and the targets see their whole
+            causal prefix.
+        full_attn_size: the history rows with full causal attention under
+            ``max_attn_len`` (hammer's ``full_attn_size``).
 
     Returns:
         ``[B, H, L, Dv]`` attention output; padded query rows are zero.
@@ -508,4 +671,6 @@ def pallas_hstu_attention(
         interpret,
         block_k,
         block_q,
+        max_attn_len,
+        full_attn_size,
     )
