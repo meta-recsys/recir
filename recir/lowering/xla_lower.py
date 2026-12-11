@@ -591,6 +591,7 @@ class _XLAModule(LazilyBuiltModule):
             raise ValueError("Abstract precompile requires a torchax/JAX backend")
         gspmd = self.backend_type == BackendType.XLA_GSPMD
         hosts = len(_get_global_devices()) // len(_get_local_devices())
+        shard_batch = self.gm.meta.get("gspmd_shard_batch", True)
         fsdp_size = int(
             self.gm.meta.get("gspmd_fsdp_axis_size", len(_get_global_devices()))
         )
@@ -603,7 +604,7 @@ class _XLAModule(LazilyBuiltModule):
             if not isinstance(val, torch.Tensor):
                 raise ValueError(f"Missing tensor metadata for {node.name}")
             shape = list(val.shape)
-            if gspmd and node.meta.get("is_batch_input", False):
+            if gspmd and shard_batch and node.meta.get("is_batch_input", False):
                 dim, divisor = node.meta.get("batch_dim", 0), hosts
             elif gspmd and node.meta.get("is_fsdp_sharded", False):
                 dim, divisor = node.meta.get("fsdp_shard_dim", 0), fsdp_hosts
@@ -941,6 +942,8 @@ class _XLAModule(LazilyBuiltModule):
         batch_axis_resource: Any = "torch_dist",
         fsdp_axis_name: str = "torch_dist",
         fsdp_host_shard_count: int = 1,
+        *,
+        shard_batch: bool = True,
     ) -> Any:
         """Convert a PyTorch tensor to a properly sharded JAX array.
 
@@ -952,6 +955,7 @@ class _XLAModule(LazilyBuiltModule):
         (``fp32 torch -> numpy fp32 -> astype(jnp.bfloat16)``) emitted
         and that deadlocked multi-host TPU runs above ~50 bf16 weights.
         """
+        is_batch_sharded = shard_batch and is_batch_input
         if tensor is None:
             return None
         if (_AOT_TOPOLOGY.get() is not None or _PRECOMPILE.get()) and isinstance(
@@ -959,7 +963,7 @@ class _XLAModule(LazilyBuiltModule):
         ):
             shape = list(tensor.shape)
             abstract_spec: List[Any] = [None] * len(shape)
-            if is_batch_input and 0 <= input_batch_dim < len(shape):
+            if is_batch_sharded and 0 <= input_batch_dim < len(shape):
                 shape[input_batch_dim] *= len(_get_global_devices()) // len(
                     _get_local_devices()
                 )
@@ -992,7 +996,7 @@ class _XLAModule(LazilyBuiltModule):
                 return tensor
             # Target sharding for this input (mirrors the torch branches below).
             ndim = tensor.ndim
-            if is_batch_input and 0 <= input_batch_dim < ndim:
+            if is_batch_sharded and 0 <= input_batch_dim < ndim:
                 _spec: List[Any] = [None] * max(ndim, input_batch_dim + 1)
                 _spec[input_batch_dim] = batch_axis_resource
                 target = NamedSharding(mesh, P(*_spec))
@@ -1021,7 +1025,7 @@ class _XLAModule(LazilyBuiltModule):
             # Resharding changes only their layout, so rebuild them as global batches.
             if not tensor.is_fully_addressable:
                 replicated = NamedSharding(mesh, P())
-                if is_batch_input and tensor.sharding == replicated:
+                if is_batch_sharded and tensor.sharding == replicated:
                     shards = tensor.addressable_shards
                     nparray = np.asarray(jax.device_get(shards[0].data))
                 else:
@@ -1065,7 +1069,7 @@ class _XLAModule(LazilyBuiltModule):
         # the same multiplier (see GSPMDParallel.num_processes for the
         # matching property).
         host_count = num_global // num_local
-        if is_batch_input and 0 <= input_batch_dim < nparray.ndim:
+        if is_batch_sharded and 0 <= input_batch_dim < nparray.ndim:
             global_shape = list(nparray.shape)
             global_shape[input_batch_dim] *= host_count
             ndim = len(global_shape)
@@ -1397,6 +1401,8 @@ class _XLAModule(LazilyBuiltModule):
         leaf: Any,
         mesh: Mesh,
         batch_axis_resource: Any = "torch_dist",
+        *,
+        shard_batch: bool = True,
     ) -> Optional[NamedSharding]:
         if not isinstance(leaf, torch.fx.Node) or not leaf.meta.get(
             "is_batch_input", False
@@ -1407,6 +1413,8 @@ class _XLAModule(LazilyBuiltModule):
         batch_dim = leaf.meta.get("batch_dim", 0)
         if not 0 <= batch_dim < ndim:
             return None
+        if not shard_batch:
+            return NamedSharding(mesh, P())
         partitions: List[Any] = [None] * ndim
         partitions[batch_dim] = batch_axis_resource
         return NamedSharding(mesh, P(*partitions))
@@ -1470,6 +1478,7 @@ class _XLAModule(LazilyBuiltModule):
         input_device: torch.device,
     ) -> Any:
         """jax.jit with GSPMD in_shardings/out_shardings."""
+        shard_batch = self.gm.meta.get("gspmd_shard_batch", True)
         devices = _get_global_devices()
         fsdp_axis_size = int(
             getattr(self.gm, "meta", {}).get("gspmd_fsdp_axis_size", len(devices))
@@ -1513,7 +1522,7 @@ class _XLAModule(LazilyBuiltModule):
                 if ndim == 0 and i < len(args) and hasattr(args[i], "ndim"):
                     ndim = args[i].ndim
                 bd = per_input_batch_dim[i]
-                if 0 <= bd < ndim:
+                if shard_batch and 0 <= bd < ndim:
                     spec_parts: List[Any] = [None] * max(ndim, bd + 1)
                     spec_parts[bd] = batch_axis_resource
                     in_shardings.append(NamedSharding(mesh, P(*spec_parts)))
@@ -1534,7 +1543,9 @@ class _XLAModule(LazilyBuiltModule):
                 in_shardings.append(replicated)
                 is_batch_sharded.append(False)
                 is_fsdp_sharded.append(False)
-        batch_sharded = NamedSharding(mesh, P(batch_axis_resource))
+        eager_boundary_sharding = (
+            NamedSharding(mesh, P(batch_axis_resource)) if shard_batch else replicated
+        )
         out_node = next(n for n in self.gm.graph.nodes if n.op == "output")
         torch_indices: set[int] = self.torch_output_indices or set()
         out_leaves, out_treedef = jax.tree.flatten(out_node.args[0])
@@ -1550,7 +1561,7 @@ class _XLAModule(LazilyBuiltModule):
                 out_sharding_list.append(replicated)
                 continue
             if i in torch_indices or i in self.device_output_indices:
-                out_sharding_list.append(batch_sharded)
+                out_sharding_list.append(eager_boundary_sharding)
                 continue
             if self._is_replicated_final_output(i, leaf, self.final_output_indices):
                 out_sharding_list.append(replicated)
@@ -1559,6 +1570,7 @@ class _XLAModule(LazilyBuiltModule):
                 leaf,
                 mesh,
                 batch_axis_resource,
+                shard_batch=shard_batch,
             )
             if batch_sharding is not None:
                 out_sharding_list.append(batch_sharding)
@@ -1735,6 +1747,7 @@ class _XLAModule(LazilyBuiltModule):
                         batch_axis_resource=runtime_batch_axis_resource,
                         fsdp_axis_name=_GSPMD_FSDP_AXIS,
                         fsdp_host_shard_count=runtime_fsdp_host_shard_count,
+                        shard_batch=shard_batch,
                     ),
                     cache_layout,
                 )
@@ -1804,6 +1817,7 @@ class _XLAModule(LazilyBuiltModule):
                 batch_axis_resource=batch_axis_resource,
                 fsdp_axis_name=_GSPMD_FSDP_AXIS,
                 fsdp_host_shard_count=fsdp_host_shard_count,
+                shard_batch=shard_batch,
             )
             for j, a in enumerate(args)
         )
@@ -2528,10 +2542,13 @@ def partial_lower_xla(
     if os.environ.get("RECIR_LATE_BACKWARD_DISPATCH", "0") == "1":
         _defer_late_graph_breaks(gm)
     gspmd_fsdp_axis_size = getattr(gm, "meta", {}).get("gspmd_fsdp_axis_size")
+    gspmd_shard_batch = getattr(gm, "meta", {}).get("gspmd_shard_batch", True)
 
     def _module_factory(sub_gm: torch.fx.GraphModule) -> _XLAModule:
         if gspmd_fsdp_axis_size is not None:
             sub_gm.meta["gspmd_fsdp_axis_size"] = gspmd_fsdp_axis_size
+        if backend_type == BackendType.XLA_GSPMD:
+            sub_gm.meta["gspmd_shard_batch"] = gspmd_shard_batch
         return _XLAModule(
             sub_gm,
             backend_type,

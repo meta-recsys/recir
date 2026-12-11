@@ -155,12 +155,11 @@ def _resolve_trace_batch_ratio(
     batch transform (e.g., when ``parallel_mode`` is ``None`` or an
     unrecognized mode).
 
-    For GSPMD-style modes (the partition is a no-op; XLA inflates
-    placeholder shardings at compile time), the trace should see global
+    For batch-sharded GSPMD, the trace should see global
     batch shapes so HuggingFace's modeling code bakes the correct
     Python-int literals into ``expand``/``view`` calls.  The ratio is
-    ``num_processes`` (per-host -> per-process global; for single-host
-    runs ``num_processes == 1`` and the transform is a no-op).
+    ``num_processes`` (per-host -> global). Replicated GSPMD batches
+    keep their input shape and are limited to a single process.
 
     ``DataParallel`` and ``HybridParallel`` use their dedicated ratio in the
     data-parallel trace preparation path, so this helper returns ``None`` for
@@ -169,12 +168,7 @@ def _resolve_trace_batch_ratio(
     if parallel_mode is None:
         return None
     if isinstance(parallel_mode, GSPMDParallel):
-        # GSPMD: partition is a no-op; XLA lowering inflates placeholders
-        # to the global batch via _to_sharded_jax + _jit_gspmd shardings.
-        # Tracing with the global batch makes baked Python-int literals
-        # (HF Gemma3 / Llama / Qwen modeling code) consistent with the
-        # GSPMD runtime shape.
-        return float(parallel_mode.num_processes)
+        return float(parallel_mode.resolve_trace_batch_ratio())
     # DataParallel / HybridParallel: the v2 parametrization-based trace path
     # (in :func:`trace`) applies its own per-process -> per-device batch
     # transform via ``1/(world_size // num_processes)``.  Returning ``None``
@@ -704,13 +698,13 @@ def _finish_data_parallel_trace(
 
 def _trace_without_pre_sharding(spec: _GraphSpec) -> _TraceResult:
     """Trace a GSPMD or non-parallel graph, which has no pre-trace shard phase."""
+    trace_batch_ratio = _resolve_trace_batch_ratio(spec.parallel_mode)
     mod, _ = _trace_module_and_optimizers(spec)
     transforms = list(spec.region_transforms)
     _bind_transform_signatures(transforms, spec.fn)
     fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
     trace_args = spec.args
     trace_kwargs = spec.kwargs
-    trace_batch_ratio = _resolve_trace_batch_ratio(spec.parallel_mode)
     if trace_batch_ratio is not None and trace_batch_ratio != 1:
         input_transform = _make_trace_input_transform(
             spec.resolved_input_batch_dim,
@@ -743,6 +737,8 @@ def _trace_without_pre_sharding(spec: _GraphSpec) -> _TraceResult:
             _tensor_attr_holders=spec.tensor_attr_holders,
             **trace_kwargs,
         )
+    if isinstance(spec.parallel_mode, GSPMDParallel):
+        local_result.gm.meta["gspmd_shard_batch"] = spec.parallel_mode.shard_batch
     return _finalize_trace_result(
         local_result,
         traced=spec.fn,

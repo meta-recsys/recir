@@ -38,7 +38,7 @@ import jax
 import jax.numpy as jnp
 import recir.ops.seq_embedding_op  # noqa: F401
 import torch
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, PartitionSpec as P
 from recir.ops.pallas.embeddings import (
     ringshift_embedding_lookup_block_backward_local,
     ringshift_embedding_lookup_block_local,
@@ -46,6 +46,7 @@ from recir.ops.pallas.embeddings import (
 from recir.ops.pallas.embeddings.ringshift import fan_out_pooled_grad
 from recir.torchax.gspmd_context import batch_mesh_layout, current_gspmd_mesh_context
 from recir.torchax.ops.decorators import op
+from recir.torchax.ops.jsharding_marker import apply_sharding_marker
 
 _AXIS = "torch_dist"
 _DATA_AXIS = "gspmd_data"
@@ -556,10 +557,9 @@ def _jringshift_embedding_backward(
     )(grad_out, ids, lengths, weight)
 
 
-@op(torch.ops.recir.shard_batch0)  # pyre-ignore[56]
+@op(torch.ops.recir.shard_batch0)
 def _jshard_batch0(x: Any) -> Any:
-    spec = P(_AXIS, *([None] * (x.ndim - 1)))
-    return jax.lax.with_sharding_constraint(x, NamedSharding(_device_mesh(), spec))
+    return apply_sharding_marker(x=x, dim=0, should_use_batch_resource=True)
 
 
 @op(torch.ops.recir.fsdp_embedding)  # pyre-ignore[56]

@@ -349,6 +349,8 @@ def _compile_from_gm(  # noqa: C901 — orchestration: stages 4-8 of the pipelin
     _sharded_by: Optional[_CompiledResult],
     _shard_optimizers: Optional[Sequence[torch.optim.Optimizer]],
 ) -> _CompiledResult:
+    if isinstance(parallel_mode, GSPMDParallel) and not parallel_mode.shard_batch:
+        parallel_mode.resolve_trace_batch_ratio()
     # Validate backend ↔ parallel_mode compatibility early.
     backend.validate_with(parallel_mode)
 
@@ -625,6 +627,8 @@ def _compile_from_gm(  # noqa: C901 — orchestration: stages 4-8 of the pipelin
 
         cast(IterGraphModule, gm).finalize_setup()
 
+    if isinstance(parallel_mode, GSPMDParallel):
+        gm.meta["gspmd_shard_batch"] = parallel_mode.shard_batch
     scheduled_gm: nn.Module = build_pipeline(gm, pipeline)
 
     # Stage 8: dispatch (backend.dispatch returns an nn.Module — typically
@@ -1002,6 +1006,7 @@ def _compile_gspmd(
     to the user's forward methods during tracing.  They are scoped to the
     trace via an ``ExitStack`` and reverted before this function returns.
     """
+    trace_batch_ratio = parallel_mode.resolve_trace_batch_ratio()
     fake_mode: FakeTensorMode = FakeTensorMode()
     transforms = region_transforms or []
     # Apply the per-process → global batch transform up front, so discovery,
@@ -1011,7 +1016,7 @@ def _compile_gspmd(
     # lists) that conflict with the outer trace's expanded inputs.
     input_transform = _make_trace_input_transform(
         parallel_mode.input_batch_dim,
-        ratio=parallel_mode.num_processes,
+        ratio=trace_batch_ratio,
         fake_mode=fake_mode,
     )
     args = pytree.tree_map_only(torch.Tensor, input_transform, args)
@@ -1086,6 +1091,7 @@ def _compile_gspmd(
         dedup=False,
     )
     result.gm.meta["gspmd_fsdp_axis_size"] = parallel_mode.fsdp_axis_size
+    result.gm.meta["gspmd_shard_batch"] = parallel_mode.shard_batch
     # Set is_fsdp_sharded on placeholder nodes so _jit_gspmd knows
     # which inputs are local shards.
     if sharded_parameter_fqns or optimizer_state_only_sharded_keys:
