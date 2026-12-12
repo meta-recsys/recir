@@ -7,15 +7,27 @@
 
 from __future__ import annotations
 
+import copy
+import gc
 import unittest
+import weakref
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
+from recir.compiler.tracing import (
+    _discover_for_region_transforms,
+    _enter_region_transform_contexts,
+    _local_compile,
+    _make_trace_input_transform,
+)
+from recir.distributed.data_parallel import collectives_insertion, DataParallelStyle
 from recir.region_transforms import (
     _apply_region_transforms,
     _discover_called_modules,
@@ -29,6 +41,8 @@ from recir.region_transforms import (
 )
 from recir.utils.graph import OP
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.distributed.tensor import DeviceMesh
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import run_tests
 
 
@@ -700,6 +714,177 @@ class TestApplyRegionTransforms(unittest.TestCase):
                 original_forward_fn,
             )
 
+    def test_trace_keeps_no_parameter_that_a_transform_replaces(self) -> None:
+        """As the TBE transform replaces each table with a view of its group's
+        storage: holding the old tables would double setup memory."""
+        model = SimpleMLP()
+        fake_mode = _make_fake_mode()
+        x = torch.randn(4, 50)
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        freed: list[bool] = []
+
+        class ReplacingTransform(RegionTransform):
+            def transform_graph(
+                self,
+                gm: fx.GraphModule,
+                called_modules: OrderedDict[
+                    str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]
+                ],
+            ) -> None:
+                replaced = weakref.ref(model.net1.weight)
+                model.net1.weight = nn.Parameter(model.net1.weight.detach().clone())
+                gc.collect()
+                freed.append(replaced() is None)
+
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [ReplacingTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+
+        self.assertEqual(freed, [True])
+
+
+class _NoOpTransform(RegionTransform):
+    """Leaves the region graph as traced, so its root replays it."""
+
+    def transform_graph(
+        self,
+        gm: fx.GraphModule,
+        called_modules: OrderedDict[
+            str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]
+        ],
+    ) -> None:
+        pass
+
+
+class _Scale(nn.Module):
+    def scaled(self, x: torch.Tensor) -> torch.Tensor:
+        return x * (2.0 if self.training else 3.0)
+
+
+class _ModeDependent(nn.Module):
+    """Dropout, and a training-dependent branch that the model reaches through a
+    method other than forward, so no forward hook sees its call."""
+
+    def __init__(self, dropout: float) -> None:
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+        self.dropout = nn.Dropout(dropout)
+        self.scale = _Scale()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.scale.scaled(self.dropout(self.linear(x)))
+
+
+def _eval_step(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    was_training = model.training
+    model.eval()
+    try:
+        return model(x)
+    finally:
+        model.train(was_training)
+
+
+def _train_step(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    return model(x)
+
+
+class TestRegionTraceModes(unittest.TestCase):
+    def _replayed(
+        self,
+        model: nn.Module,
+        step: Callable[[nn.Module, torch.Tensor], torch.Tensor],
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """``step(model, x)`` with ``model``'s forward roots replaced by their
+        region graphs, traced before the step as recir traces them."""
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+        discovery = _discover_for_region_transforms(
+            transforms, step, (model, x), {}, fake_mode=fake_mode
+        )
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(stack, transforms, discovery, fake_mode)
+            return step(model, x)
+
+    def test_eval_step_traces_its_roots_in_eval_mode(self) -> None:
+        torch.manual_seed(0)
+        model = _ModeDependent(dropout=0.5)
+        x = torch.randn(3, 4)
+        expected = _eval_step(model, x)
+
+        # The region trace runs before the step, with the model in training
+        # mode; in it, dropout is a no-op and the branch takes its eval path.
+        actual = self._replayed(model, _eval_step, x)
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual, 3.0 * model.linear(x))
+        self.assertTrue(all(module.training for module in model.modules()))
+
+    def test_train_graph_discovered_after_an_eval_graph_keeps_training_paths(
+        self,
+    ) -> None:
+        model = _ModeDependent(dropout=0.0)
+        # A module the caller leaves in eval mode stays in it.
+        model.linear.eval()
+        x = torch.randn(3, 4)
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+
+        def eval_step(module: nn.Module, inp: torch.Tensor) -> torch.Tensor:
+            module.eval()
+            return module(inp)
+
+        # Compiling several graphs together discovers every graph before
+        # tracing any.
+        _discover_for_region_transforms(
+            transforms, eval_step, (model, x), {}, fake_mode=fake_mode
+        )
+        train_discovery = _discover_for_region_transforms(
+            transforms, _train_step, (model, x), {}, fake_mode=fake_mode
+        )
+        self.assertEqual(
+            [module.training for module in model.modules()], [True, False, True, True]
+        )
+        assert train_discovery is not None
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(
+                stack, transforms, train_discovery, fake_mode
+            )
+            actual = model(x)
+
+        torch.testing.assert_close(actual, 2.0 * model.linear(x))
+
+    def test_replaced_child_submodule_receives_discovered_eval_mode(self) -> None:
+        """Simulates `localize_mpzch_table` replacing a child submodule between
+        discovery and region tracing."""
+        model = _ModeDependent(dropout=0.0)
+        x = torch.randn(3, 4)
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+        discovery = _discover_for_region_transforms(
+            transforms, _eval_step, (model, x), {}, fake_mode=fake_mode
+        )
+        # Replace child submodule after discovery (new object, same FQN).
+        model.scale = _Scale()
+        assert model.scale.training
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(stack, transforms, discovery, fake_mode)
+            actual = model(x)
+
+        torch.testing.assert_close(actual, 3.0 * model.linear(x))
+        self.assertTrue(model.scale.training)
+
 
 # ---------------------------------------------------------------------------
 # Unit tests: RegatherTransform._wrap_checkpoint
@@ -1152,6 +1337,391 @@ class TestApplyRegionTransformsWithLeaves(unittest.TestCase):
         # shape rather than checking exact values.
         self.assertEqual(grad.shape, x_test.shape)
         self.assertFalse(torch.all(grad == 0))
+
+
+class TestTracingEagerParity(unittest.TestCase):
+    def test_batch_size_one_and_matching_weight_dim_stay_dynamic(self) -> None:
+        class _Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = nn.Linear(4, 4)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                # Pad and broadcast against bias with trace batch size 1 and
+                # hidden size 4: neither may specialize the batch symbol.
+                y = torch.nn.functional.pad(self.linear(x), (0, 2))
+                return y[:, :4] + self.linear.bias
+
+        for trace_batch_size in (1, 4):
+            with self.subTest(trace_batch_size=trace_batch_size):
+                torch.manual_seed(0)
+                model = _Model()
+                ref = copy.deepcopy(model)
+                opt = torch.optim.SGD(model.parameters(), lr=0.1, foreach=True)
+                ref_opt = torch.optim.SGD(ref.parameters(), lr=0.1, foreach=True)
+
+                def step(
+                    m: nn.Module, o: torch.optim.Optimizer, x: torch.Tensor
+                ) -> torch.Tensor:
+                    o.zero_grad()
+                    out = m(x)
+                    out.sum().backward()
+                    o.step()
+                    return out.detach()
+
+                fake_mode = FakeTensorMode(
+                    allow_non_fake_inputs=True, shape_env=ShapeEnv()
+                )
+                to_fake = _make_trace_input_transform(
+                    0, 1.0, fake_mode, dynamic_batch_dim=True
+                )
+                # trace_batch_size=1 tests backed_size_oblivious (F.pad + bias
+                # broadcast); trace_batch_size=4 matches Linear(4, 4)'s static
+                # weight dims so duck sizing would merge them without _static_fakes.
+                fake_x = to_fake(torch.randn(trace_batch_size, 4))
+                called = _discover_called_modules(
+                    model, fake_mode, step, model, opt, fake_x
+                )
+                with ExitStack() as stack:
+                    for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(
+                        called
+                    ):
+                        stack.enter_context(
+                            _apply_region_transforms(
+                                root_mod,
+                                fake_args,
+                                called,
+                                [_NoOpTransform()],
+                                fake_mode,
+                                fake_kwargs=fake_kwargs,
+                            )
+                        )
+                    compiled = _local_compile(
+                        step,
+                        model,
+                        opt,
+                        fake_x,
+                        fake_mode=fake_mode,
+                    )
+
+                for batch_size in (5, 4, 1, 0):
+                    x = torch.randn(batch_size, 4)
+                    expected = step(ref, ref_opt, x)
+                    with torch.no_grad():
+                        actual, *_ = compiled.gm(
+                            compiled.params,
+                            compiled.buffers,
+                            compiled.named_states,
+                            (model, opt, x),
+                            {},
+                        )
+                    self.assertEqual(actual.shape, expected.shape)
+                    torch.testing.assert_close(actual, expected)
+                    for p_actual, p_ref in zip(model.parameters(), ref.parameters()):
+                        torch.testing.assert_close(p_actual, p_ref)
+
+    def test_non_aten_op_with_own_autograd_stays_differentiable(self) -> None:
+        lib = torch.library.Library("recir_test_own_autograd", "DEF")
+        lib.define("scale_impl(Tensor x) -> Tensor")
+        lib.define("scale_autograd(Tensor x) -> Tensor")
+
+        class _ScaleFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+                return torch.ops.recir_test_own_autograd.scale_impl(x)
+
+            @staticmethod
+            def backward(ctx: Any, *grad_outputs: Any) -> Any:
+                return grad_outputs[0] * 3.0
+
+        lib.impl("scale_impl", lambda x: x * 2.0, "CPU")
+        lib.impl("scale_impl", lambda x: torch.empty_like(x), "Meta")
+        lib.impl("scale_autograd", lambda x: _ScaleFn.apply(x), "Autograd")
+
+        class _OpModel(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.ops.recir_test_own_autograd.scale_autograd(x)
+
+        model = _OpModel()
+        x = torch.randn(3, 4, requires_grad=True)
+        fake_mode = _make_fake_mode()
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [_NoOpTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            out = model(x)
+            out.sum().backward()
+
+        assert x.grad is not None
+        torch.testing.assert_close(x.grad, torch.full_like(x, 3.0))
+
+    def test_aliased_parameters_keep_real_tensors_after_trace(self) -> None:
+        class _Aliased(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.a = nn.Linear(4, 4, bias=False)
+                self.b = nn.Linear(4, 4, bias=False)
+                self.b.weight = self.a.weight
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.a(x) + self.b(x)
+
+        model = _Aliased()
+        x = torch.randn(2, 4)
+        fake_mode = _make_fake_mode()
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [_NoOpTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            _local_compile(lambda m, inp: m(inp), model, x, fake_mode=fake_mode)
+        self.assertIs(model.a.weight, model.b.weight)
+        self.assertNotIsInstance(model.a.weight, torch._subclasses.FakeTensor)
+
+    def test_region_trace_preserves_deferred_runtime_asserts(self) -> None:
+        class _CheckModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = nn.Linear(4, 4)
+
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                selected = mask.nonzero().flatten()
+                torch._check(selected.size(0) == x.size(0))
+                return self.linear(x)
+
+        model = _CheckModel()
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv())
+        to_fake = _make_trace_input_transform(0, 1.0, fake_mode, dynamic_batch_dim=True)
+        fake_x = to_fake(torch.randn(3, 4))
+        fake_mask = to_fake(torch.ones(3, dtype=torch.bool))
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, a, b: m(a, b), model, fake_x, fake_mask
+        )
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [_NoOpTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            compiled = _local_compile(
+                lambda m, a, b: m(a, b),
+                model,
+                fake_x,
+                fake_mask,
+                fake_mode=fake_mode,
+            )
+
+        # Matching mask count runs cleanly; mismatched count must trigger the
+        # deferred runtime assert preserved from the inner region trace.
+        ok_x = torch.randn(4, 4)
+        ok_mask = torch.ones(4, dtype=torch.bool)
+        with torch.no_grad():
+            actual, *_ = compiled.gm(
+                compiled.params,
+                compiled.buffers,
+                compiled.named_states,
+                (model, ok_x, ok_mask),
+                {},
+            )
+            torch.testing.assert_close(actual, model(ok_x, ok_mask))
+            bad_mask = torch.tensor([True, False, True, False])
+            with self.assertRaises(RuntimeError):
+                compiled.gm(
+                    compiled.params,
+                    compiled.buffers,
+                    compiled.named_states,
+                    (model, ok_x, bad_mask),
+                    {},
+                )
+
+    def test_discovery_does_not_mutate_real_state(self) -> None:
+        class _EMAModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = nn.Linear(4, 4)
+                self.register_buffer("ema", torch.zeros(4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    self.ema.add_(1.0)
+                return self.linear(x) + self.ema
+
+        model = _EMAModel()
+        fake_mode = _make_fake_mode()
+        _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, torch.randn(2, 4)
+        )
+        torch.testing.assert_close(model.ema, torch.zeros(4))
+
+    def test_no_grad_region_stops_gradients_on_replay(self) -> None:
+        class _SplitGradModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.frozen_branch = nn.Linear(4, 4, bias=False)
+                self.active_branch = nn.Linear(4, 4, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    no_grad_out = self.frozen_branch(x)
+                return self.active_branch(x) + no_grad_out
+
+        torch.manual_seed(0)
+        model = _SplitGradModel()
+        ref = copy.deepcopy(model)
+        x = torch.randn(3, 4)
+        fake_mode = _make_fake_mode()
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [_NoOpTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            out = model(x)
+            out.sum().backward()
+
+        ref(x).sum().backward()
+        self.assertIsNone(model.frozen_branch.weight.grad)
+        assert model.active_branch.weight.grad is not None
+        assert ref.active_branch.weight.grad is not None
+        torch.testing.assert_close(
+            model.active_branch.weight.grad, ref.active_branch.weight.grad
+        )
+
+    def test_frozen_replicated_param_stays_unwrapped_in_collectives_insertion(
+        self,
+    ) -> None:
+        mesh = MagicMock(spec=DeviceMesh)
+        for style in (DataParallelStyle.REPLICATE, DataParallelStyle.FULLY_SHARD):
+            fn = collectives_insertion(style, mesh)
+            frozen = nn.Parameter(torch.ones(4), requires_grad=False)
+            self.assertIs(fn(frozen), frozen)
+
+    def test_discover_forwards_user_modes_kwarg(self) -> None:
+        received: list[object] = []
+
+        def step(mod: nn.Module, x: torch.Tensor, *, modes: str) -> torch.Tensor:
+            received.append(modes)
+            return mod(x)
+
+        model = nn.Linear(4, 4)
+        fake_mode = _make_fake_mode()
+        _discover_called_modules(
+            model, fake_mode, step, model, torch.randn(2, 4), modes="train_only"
+        )
+        self.assertEqual(received, ["train_only"])
+
+    def test_region_replacement_consuming_no_grad_tensor_keeps_gradients(self) -> None:
+        """A differentiable region (e.g. RecomputeTransform) reading a tensor
+        produced in an earlier `no_grad` block must not be placed before
+        `_set_grad_enabled(True)` and silently zero its gradients."""
+
+        class _NoGradThenActive(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.prep = nn.Linear(4, 4, bias=False)
+                self.active = nn.Linear(4, 4, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    prep_out = self.prep(x)
+                return self.active(prep_out)
+
+        torch.manual_seed(0)
+        model = _NoGradThenActive()
+        x = torch.randn(2, 4)
+        fake_mode = _make_fake_mode()
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        roots = _find_forward_roots(called)
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in roots:
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [RecomputeTransform(submodule_fqns={"active"})],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            out = model(x)
+            out.sum().backward()
+
+        self.assertIsNone(model.prep.weight.grad)
+        assert model.active.weight.grad is not None
+        self.assertFalse(torch.all(model.active.weight.grad == 0))
+
+    def test_exception_inside_no_grad_span_restores_outer_grad_mode(self) -> None:
+        class _FailingNoGrad(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    torch._check(x.shape[0] > 0)
+                    y = x + 1
+                return y * 2
+
+        model = _FailingNoGrad()
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
+        with fake_mode:
+            fake_x = fake_mode.from_tensor(torch.randn(2, 4), static_shapes=False)
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, fake_x
+        )
+        roots = _find_forward_roots(called)
+        self.assertTrue(torch.is_grad_enabled())
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in roots:
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+            with self.assertRaises(RuntimeError):
+                model(torch.empty(0, 4))
+        self.assertTrue(torch.is_grad_enabled())
 
 
 if __name__ == "__main__":

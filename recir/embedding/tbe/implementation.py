@@ -31,6 +31,7 @@ from fbgemm_gpu.tbe.config.embedding_config import (
     PoolingMode,
 )
 from recir.embedding.tbe.ops import (
+    mpzch_lookup_group,
     mpzch_prepare_lookup,
     register_tbe_group,
     TBEFunction,
@@ -38,9 +39,10 @@ from recir.embedding.tbe.ops import (
 
 # Maps a table's raw IDs to its local rows given its MPZCH identities and TTL
 # metadata, which it updates in place. Returns the rows and the local rows whose
-# IDs it evicted.
+# IDs it evicted. Without metadata, it maps them read-only and evicts nothing.
 MPZCHRemap = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    [torch.Tensor, torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor, torch.Tensor | None],
 ]
 
 
@@ -71,23 +73,34 @@ def _length_tensor(indices: torch.Tensor) -> torch.Tensor:
     )
 
 
+def balanced_segment_lengths(lengths: torch.Tensor, segments: int) -> torch.Tensor:
+    """Split each of the 1-D ``lengths`` into ``segments`` balanced work items:
+    a ``[len(lengths), segments]`` tensor of item lengths."""
+    if lengths.dim() != 1:
+        raise ValueError(
+            f"balanced_segment_lengths requires 1-D lengths, got {lengths.dim()}-D."
+        )
+    if segments <= 0:
+        raise ValueError(f"segments must be positive, got {segments}.")
+    segment_boundaries = torch.arange(
+        segments + 1,
+        dtype=torch.int64,
+        device=lengths.device,
+    )
+    boundaries = torch.div(
+        lengths[:, None] * segment_boundaries,
+        segments,
+        rounding_mode="floor",
+    )
+    return boundaries[:, 1:] - boundaries[:, :-1]
+
+
 def nobag_tbe_offsets(
     feature_lengths: torch.Tensor,
     segments_per_feature: int,
 ) -> torch.Tensor:
     """Split each feature's flat IDs into balanced no-bag TBE work items."""
-    # Citrine C3: create segment boundaries directly on the feature device.
-    segment_boundaries = torch.arange(
-        segments_per_feature + 1,
-        dtype=torch.int64,
-        device=feature_lengths.device,
-    )
-    feature_boundaries = torch.div(
-        feature_lengths[:, None] * segment_boundaries,
-        segments_per_feature,
-        rounding_mode="floor",
-    )
-    segment_lengths = feature_boundaries[:, 1:] - feature_boundaries[:, :-1]
+    segment_lengths = balanced_segment_lengths(feature_lengths, segments_per_feature)
     return torch.cat(
         (feature_lengths.new_zeros((1,)), segment_lengths.reshape(-1))
     ).cumsum(dim=0)
@@ -243,6 +256,7 @@ class LocalTBEGroup(torch.nn.Module):
     separate ``torch.optim.Optimizer``. ``cache_load_factor`` and
     ``cache_algorithm``, a ``CacheAlgorithm`` or its name, set up the cache of
     its ``UVM_CACHING`` tables; None keeps FBGEMM's defaults, 0.2 and LRU.
+    ``use_experimental_tbe`` selects FBGEMM's TBE v2 forward kernel on CUDA.
 
     A pooled group of MPZCH tables, each looked up by one feature in table
     order, takes raw IDs and remaps them to rows before its lookup.
@@ -264,6 +278,7 @@ class LocalTBEGroup(torch.nn.Module):
         pooling_mode: str = "none",
         cache_load_factor: float | None = None,
         cache_algorithm: CacheAlgorithm | str | None = None,
+        use_experimental_tbe: bool = False,
     ) -> None:
         super().__init__()
         resolved_pooling_mode = _pooling_mode(pooling_mode)
@@ -351,6 +366,7 @@ class LocalTBEGroup(torch.nn.Module):
                 cache_algorithm=_cache_algorithm(cache_algorithm),
                 device=device,
                 table_names=list(self.table_names),
+                use_experimental_tbe=use_experimental_tbe,
             )
         )
         if learning_rate_tensor is not None:
@@ -431,6 +447,74 @@ class LocalTBEGroup(torch.nn.Module):
         self.register_load_state_dict_pre_hook(_track_cache_load)
         self.register_load_state_dict_post_hook(_reset_loaded_cache)
 
+    def _pack_pooled_inputs(
+        self,
+        feature_indices: Sequence[torch.Tensor],
+        feature_offsets: Sequence[torch.Tensor] | None,
+        weights: Sequence[torch.Tensor] | None,
+        packed_lengths: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if packed_lengths is not None:
+            if feature_offsets is not None:
+                raise ValueError(
+                    "Pooled local TBE accepts either feature_offsets or packed_lengths, "
+                    "not both."
+                )
+            if len(feature_indices) != 1 or feature_indices[0].dim() != 1:
+                raise ValueError(
+                    "Packed KJT local TBE expects a single 1-D values tensor."
+                )
+            if packed_lengths.dim() != 1:
+                raise ValueError("Packed KJT lengths must be one-dimensional.")
+            num_features = len(self.feature_table_map)
+            torch._check(
+                packed_lengths.shape[0] % num_features == 0,
+                lambda: (
+                    f"Packed KJT lengths must be divisible by feature count {num_features}."
+                ),
+            )
+            flat_indices = feature_indices[0]
+            flat_weights: torch.Tensor | None = None
+            if weights is not None:
+                if len(weights) != 1 or weights[0].dim() != 1:
+                    raise ValueError(
+                        "Packed KJT local TBE expects a single 1-D weights tensor."
+                    )
+                flat_weights = weights[0]
+                if flat_weights.shape != flat_indices.shape:
+                    raise ValueError(
+                        "Packed KJT local TBE weights must match values shape."
+                    )
+            packed_offsets = torch.cat(
+                (packed_lengths.new_zeros((1,)), packed_lengths)
+            ).cumsum(dim=0)
+            return flat_indices, packed_offsets, packed_lengths, flat_weights
+
+        if feature_offsets is None:
+            raise ValueError("Pooled local TBE requires per-feature offsets.")
+        if len(feature_offsets) != len(feature_indices):
+            raise ValueError(
+                f"Expected {len(feature_indices)} feature offsets tensors, "
+                f"got {len(feature_offsets)}."
+            )
+        if any(offsets.dim() != 1 for offsets in feature_offsets):
+            raise ValueError("Local TBE feature offsets must be one-dimensional.")
+        bag_count = feature_offsets[0].shape[0]
+        if any(offsets.shape[0] != bag_count for offsets in feature_offsets[1:]):
+            raise ValueError(
+                "Pooled local TBE features must have the same number of bags."
+            )
+        _validate_pooled_offset_spans(feature_indices, feature_offsets)
+        flat_weights = _pack_weights(feature_indices, weights)
+        per_feature_lengths = torch.cat(
+            tuple(offsets[1:] - offsets[:-1] for offsets in feature_offsets)
+        )
+        flat_indices = torch.cat(tuple(feature_indices))
+        packed_offsets = torch.cat(
+            (per_feature_lengths.new_zeros((1,)), per_feature_lengths)
+        ).cumsum(dim=0)
+        return flat_indices, packed_offsets, per_feature_lengths, flat_weights
+
     def forward(
         self,
         feature_indices: Sequence[torch.Tensor],
@@ -438,68 +522,80 @@ class LocalTBEGroup(torch.nn.Module):
         identities: Sequence[torch.Tensor] | None = None,
         metadata: Sequence[torch.Tensor] | None = None,
         weights: Sequence[torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, ...]:
-        """Pack per-feature routed IDs into one grouped local lookup.
+        return_flat: bool = False,
+        packed_lengths: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        """Pack per-feature or flat-KJT routed IDs into one grouped local lookup.
 
-        Pooled callers provide canonical ``include_last_offset=True`` offsets
-        spanning each corresponding ID tensor. RecIR's EBC tracing and routing
-        paths construct that representation before calling this module.
-        Weighted SUM callers also provide each feature's per-ID ``weights``,
-        which scale the lookups and get no gradient.
+        Pooled callers provide either canonical ``include_last_offset=True``
+        per-feature ``feature_offsets`` or a single flat KJT
+        ``(values,)`` tensor paired with feature-major ``packed_lengths``.
+        Weighted SUM callers also provide per-ID ``weights``, which scale the
+        lookups and get no gradient.
 
         A group of MPZCH tables takes raw IDs and each table's MPZCH
-        ``identities`` and TTL ``metadata``, which its remap updates.
+        ``identities`` and TTL ``metadata``, which its remap updates. Without
+        ``metadata``, it looks the IDs up read-only.
         """
-        if len(feature_indices) != len(self.feature_table_map):
+        if packed_lengths is None and len(feature_indices) != len(
+            self.feature_table_map
+        ):
             raise ValueError(
                 f"Expected {len(self.feature_table_map)} feature tensors, "
                 f"got {len(feature_indices)}."
             )
         if any(indices.dim() != 1 for indices in feature_indices):
             raise ValueError("Local TBE feature indices must be one-dimensional.")
-        if (identities is None or metadata is None) != (not self._mpzch_remaps):
+        if (identities is None) != (not self._mpzch_remaps) or (
+            metadata is not None and identities is None
+        ):
             raise ValueError(
-                "A group takes MPZCH identities and metadata if and only if its "
-                "tables are MPZCH tables."
+                "A group takes MPZCH identities, and metadata to remap, if and only "
+                "if its tables are MPZCH tables."
             )
 
         if self.pooling_mode in ("sum", "mean"):
-            if feature_offsets is None:
-                raise ValueError("Pooled local TBE requires per-feature offsets.")
-            if len(feature_offsets) != len(feature_indices):
-                raise ValueError(
-                    f"Expected {len(feature_indices)} feature offsets tensors, "
-                    f"got {len(feature_offsets)}."
+            flat_indices, packed_offsets, lengths, flat_weights = (
+                self._pack_pooled_inputs(
+                    feature_indices, feature_offsets, weights, packed_lengths
                 )
-            if any(offsets.dim() != 1 for offsets in feature_offsets):
-                raise ValueError("Local TBE feature offsets must be one-dimensional.")
-            bag_count = feature_offsets[0].shape[0]
-            if any(offsets.shape[0] != bag_count for offsets in feature_offsets[1:]):
-                raise ValueError(
-                    "Pooled local TBE features must have the same number of bags."
-                )
-            _validate_pooled_offset_spans(feature_indices, feature_offsets)
-            flat_weights = _pack_weights(feature_indices, weights)
-            packed_lengths = torch.cat(
-                tuple(offsets[1:] - offsets[:-1] for offsets in feature_offsets)
             )
-            flat_indices = torch.cat(tuple(feature_indices))
-            packed_offsets = torch.cat(
-                (packed_lengths.new_zeros((1,)), packed_lengths)
-            ).cumsum(dim=0)
+            id_counts = (
+                []
+                if packed_lengths is not None
+                else [indices.shape[0] for indices in feature_indices]
+            )
+            mpzch_lengths = lengths if packed_lengths is not None else None
             if identities is not None and metadata is not None:
                 flat_indices = mpzch_prepare_lookup(
                     self._recir_handle,
                     flat_indices,
-                    [indices.shape[0] for indices in feature_indices],
+                    id_counts,
                     list(identities),
                     list(metadata),
                     self._recir_state_token,
                     self._tbe_state(),
+                    mpzch_lengths,
                 )
-            flat_output = self.forward_flat(flat_indices, packed_offsets, flat_weights)
+            elif identities is not None:
+                flat_indices = mpzch_lookup_group(
+                    self._recir_handle,
+                    flat_indices,
+                    id_counts,
+                    list(identities),
+                    mpzch_lengths,
+                )
+            flat_output = self.forward_flat(
+                flat_indices, packed_offsets, flat_weights, lengths=lengths
+            )
+            if return_flat:
+                return flat_output
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
 
+        if return_flat or packed_lengths is not None:
+            raise ValueError(
+                "return_flat and packed_lengths are supported for pooled TBE groups only."
+            )
         if feature_offsets is not None or weights is not None:
             raise ValueError(
                 "Unpooled local TBE does not accept feature offsets or weights."
@@ -518,6 +614,7 @@ class LocalTBEGroup(torch.nn.Module):
         indices: torch.Tensor,
         offsets: torch.Tensor,
         per_sample_weights: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run a grouped local lookup with TBE-native flat inputs."""
         if per_sample_weights is not None:
@@ -538,18 +635,21 @@ class LocalTBEGroup(torch.nn.Module):
             offsets,
             self.pooling_mode != "none",
             per_sample_weights,
+            lengths,
         )
 
     @torch.no_grad()
-    def _prepare_mpzch_lookup_impl(
+    def _remap_mpzch_impl(
         self,
         raw_indices: torch.Tensor,
         feature_id_counts: Sequence[int],
         identities: Sequence[torch.Tensor],
-        metadata: Sequence[torch.Tensor],
+        metadata: Sequence[torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """``recir::mpzch_prepare_lookup``'s kernel, as DMP's MC-EBC runs it:
-        remap every table's IDs, then reset every table's evicted rows."""
+        """The kernel of ``recir::mpzch_prepare_lookup``, as DMP's MC-EBC runs
+        it: remap every table's IDs, then reset every table's evicted rows.
+        Without ``metadata``, ``recir::mpzch_lookup_group``'s: remap them
+        read-only."""
         # FBGEMM routes an ID to the owner of its unsigned bucket, and MPZCH
         # probes the rows of its signed one: for a negative ID, rows of another
         # rank.
@@ -559,14 +659,15 @@ class LocalTBEGroup(torch.nn.Module):
             self._mpzch_remaps,
             torch.split(raw_indices, list(feature_id_counts)),
             identities,
-            metadata,
+            [None] * len(identities) if metadata is None else metadata,
             strict=True,
         ):
             table_rows, table_evicted = remap(ids, table_identities, table_metadata)
             rows.append(table_rows)
             evicted.append(table_evicted)
         for table_index, table_evicted in enumerate(evicted):
-            self._reset_rows_impl(table_index, table_evicted)
+            if table_evicted is not None:
+                self._reset_rows_impl(table_index, table_evicted)
         return torch.cat(rows)
 
     @torch.no_grad()

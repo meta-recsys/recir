@@ -108,6 +108,18 @@ class TBESparseConfig:
     # `length_per_key`; a packed EC (`recir.ops.fake.packed_ec`) needs it, so
     # name the module that builds the KJT, or one above it.
     forward_root_fqn: Optional[str] = None
+    # Unpooled TBE work items per feature and rank; None keeps the transform's
+    # default.
+    segments_per_feature: Optional[int] = None
+    # FBGEMM's TBE v2 forward kernel on CUDA, matching TorchRec's fused param.
+    use_experimental_tbe: bool = False
+
+    def __post_init__(self) -> None:
+        if self.segments_per_feature is not None and self.segments_per_feature <= 0:
+            raise ValueError(
+                "segments_per_feature must be positive, got "
+                f"{self.segments_per_feature}."
+            )
 
 
 @dataclass
@@ -477,6 +489,9 @@ def compile_hdp_step(
         def _tbe_sparse_transform_factory(
             fqns: set[str], mesh: DeviceMesh, module: nn.Module
         ) -> Any:
+            kwargs: dict[str, Any] = {}
+            if tbe_sparse_config.segments_per_feature is not None:
+                kwargs["segments_per_feature"] = tbe_sparse_config.segments_per_feature
             return TBESparseEmbeddingTransform(
                 fqns,
                 mesh,
@@ -485,6 +500,8 @@ def compile_hdp_step(
                 embedding_plan=spec.embedding_plan,
                 use_index_dedup=tbe_sparse_config.use_index_dedup,
                 forward_root_fqn=tbe_sparse_config.forward_root_fqn,
+                use_experimental_tbe=tbe_sparse_config.use_experimental_tbe,
+                **kwargs,
             )
 
         sparse_transform_factory = _tbe_sparse_transform_factory

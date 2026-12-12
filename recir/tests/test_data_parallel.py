@@ -2148,6 +2148,41 @@ class TestShardParamsByPlan(DTensorTestBase):
 
     @skip_if_lt_x_gpu(2)
     @with_comms
+    def test_fully_shard_skips_frozen_dense_parameter_but_shards_frozen_embedding(
+        self,
+    ) -> None:
+        """FULLY_SHARD keeps frozen dense nn.Parameters unsharded (for in-place
+        forward updates such as EMA) while still sharding frozen embedding tables."""
+        model = EmbeddingMLP().cuda(self.rank)
+        model.emb.weight.requires_grad_(False)
+        model.frozen_ema = nn.Parameter(
+            torch.ones(6, 4, device=f"cuda:{self.rank}"), requires_grad=False
+        )
+        params: dict[str, torch.Tensor] = dict(model.named_parameters())
+        orig_emb_rows = params["emb.weight"].shape[0]
+        orig_lin_rows = params["linear.weight"].shape[0]
+        orig_ema_rows = params["frozen_ema"].shape[0]
+        mesh = DeviceMesh("cuda", torch.arange(self.world_size))
+        shard_params_by_plan(
+            model,
+            params,
+            None,
+            mesh,
+            DataParallelStyle.FULLY_SHARD,
+            embedding_plan=EmbeddingShardingPlan(
+                sharding_map={"emb.weight": EmbeddingShardingType.ROW_WISE}
+            ),
+        )
+        self.assertEqual(
+            params["emb.weight"].shape[0], orig_emb_rows // self.world_size
+        )
+        self.assertEqual(
+            params["linear.weight"].shape[0], orig_lin_rows // self.world_size
+        )
+        self.assertEqual(params["frozen_ema"].shape[0], orig_ema_rows)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
     def test_hybrid_parallel_shards_selected_dense_module(self) -> None:
         model = EmbeddingMLP().cuda(self.rank)
         params = OrderedDict(
