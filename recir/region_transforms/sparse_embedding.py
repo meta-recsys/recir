@@ -507,14 +507,20 @@ _EMBEDDING_BAG_OPS: Tuple[torch._ops.OpOverload, ...] = (
 )
 
 
-def _is_mpzch_remap(node: fx.Node) -> bool:
-    """Whether ``node`` calls ``recir::mpzch_remap``, matched by name so the
-    native transform does not depend on the op's TorchRec library."""
+def _calls_op(node: fx.Node, name: str) -> bool:
+    """Whether ``node`` calls op ``name``, matched by name so the native
+    transform does not depend on the op's TorchRec library."""
     target = node.target
-    return (
-        isinstance(target, torch._ops.OpOverload)
-        and target.name() == "recir::mpzch_remap"
-    )
+    return isinstance(target, torch._ops.OpOverload) and target.name() == name
+
+
+def _is_mpzch_remap(node: fx.Node) -> bool:
+    return _calls_op(node, "recir::mpzch_remap")
+
+
+def _is_mpzch_lookup(node: fx.Node) -> bool:
+    """Whether ``node`` calls ``recir::mpzch_lookup``, eval's read-only remap."""
+    return _calls_op(node, "recir::mpzch_lookup")
 
 
 def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
@@ -526,8 +532,8 @@ def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
         for node in gm.graph.nodes
     ):
         raise NotImplementedError(
-            "SparseEmbeddingTransform, which also lowers every forward-only "
-            "graph, does not support MPZCH tables (recir::mpzch_* ops)."
+            "SparseEmbeddingTransform does not support MPZCH tables "
+            "(recir::mpzch_* ops)."
         )
 
 
@@ -670,9 +676,8 @@ class SparseEmbeddingTransform(RegionTransform):
                 embedding_plan is None or embedding_plan.is_row_wise(fqn)
             ) and row_wise_local_rows(rows, self.world_size, self.world_size - 1) == 0:
                 raise NotImplementedError(
-                    "Native sparse lowering, which also lowers every forward-only "
-                    "graph, does not support an empty row-wise shard: "
-                    f"{fqn!r} has {rows} rows on {self.world_size} ranks."
+                    "Native sparse lowering does not support an empty row-wise "
+                    f"shard: {fqn!r} has {rows} rows on {self.world_size} ranks."
                 )
 
     def finalize_compiled_graph(
