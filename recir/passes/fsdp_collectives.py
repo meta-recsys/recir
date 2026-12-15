@@ -36,6 +36,17 @@ import torch
 from recir.distributed.sharding_spec import get_state_layout
 from recir.torchax.ops.decorators import op
 
+try:
+    from torch._subclasses.fake_tensor import get_fake_mode
+except ImportError:  # TODO: delete once recir requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -365,7 +376,7 @@ def _emit_bucket(
 ) -> None:
     """View each grad to [rows, cols], cat on dim 1, ONE reduce_scatter, slice the
     /N result back per weight, and rewire each grad leaf to its slice."""
-    fmode = members[0][2].meta["val"].fake_mode
+    fmode = get_fake_mode(members[0][2].meta["val"])
     total_cols = sum(c for (_r, _w, _g, c, _o) in members)
     with graph.inserting_before(anchor):
         flats = []

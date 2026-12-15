@@ -20,6 +20,18 @@ from recir.utils.graph import OP, rebuild_graph
 import recir.ops.random_op  # noqa: F401  # isort: skip
 from recir.region_transforms.base import RegionTransform
 
+try:
+    from torch._subclasses.fake_tensor import get_fake_mode
+except ImportError:  # TODO: delete once recir requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 logger: logging.Logger = logging.getLogger(__name__)
 
 
@@ -172,7 +184,7 @@ class DropoutPRNGTransform(RegionTransform):
             )
         val = node.meta.get("val")
         if val is not None:
-            with val.fake_mode:
+            with get_fake_mode(val):
                 keyed.meta["val"] = torch.empty_like(val)
         for key, value in node.meta.items():
             # ``val`` is recomputed above. ``xla_graph_break`` must NOT be
