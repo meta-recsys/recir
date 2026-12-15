@@ -79,6 +79,7 @@ Device Propagation ... meta, cpu").
 
 import torch
 import torch.nn.functional as F
+from recir.ops.sharding_marker import clone_sharding_marker
 
 _LIB = torch.library.Library("recir", "FRAGMENT")
 
@@ -94,17 +95,18 @@ _BWD_SCHEMA = (
 _LIB.define(_SCHEMA)
 _LIB.define(_BWD_SCHEMA)
 
-# Identity op that hints the activation must be batch-sharded on dim 0 (mesh axis
-# "torch_dist"). Eager/CPU = identity; the torchax lowering applies
-# with_sharding_constraint. Needed because constant activations (e.g. a zeros
-# embedding for a skipped table) otherwise constant-fold to a REPLICATED scalar
-# broadcast -> materialized full per device -> XLA SPMD partitioner segfault.
+# Pin activation dim 0 to the active context's batch resource, which can combine
+# data and TP/FSDP axes. Eager/CPU preserves values without aliasing storage.
+# The torchax lowering applies with_sharding_constraint to automatic mesh axes.
+#
+# Constant activations (e.g. zeros for a skipped table) need this constraint to
+# avoid replicated broadcasts that can crash the XLA SPMD partitioner.
 _SHARD_SCHEMA = "shard_batch0(Tensor x) -> Tensor"
 _LIB.define(_SHARD_SCHEMA)
 
 
 def _shard_batch0_fallback(x: torch.Tensor) -> torch.Tensor:
-    return x
+    return clone_sharding_marker(x=x)
 
 
 _LIB.impl("shard_batch0", _shard_batch0_fallback, "CompositeExplicitAutograd")
@@ -112,7 +114,7 @@ _LIB.impl("shard_batch0", _shard_batch0_fallback, "CompositeExplicitAutograd")
 
 @torch.library.register_fake("recir::shard_batch0")
 def _shard_batch0_meta(x: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(x)
+    return clone_sharding_marker(x=x)
 
 
 # pyre-ignore
