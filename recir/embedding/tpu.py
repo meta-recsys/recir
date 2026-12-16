@@ -671,6 +671,64 @@ def _bf16_gradients(gm: torch.fx.GraphModule, bwd_prefix: str) -> None:
     gm.recompile()
 
 
+def _bf16_activations(gm: torch.fx.GraphModule, out_prefix: str) -> List[int]:
+    """Cast a SparseCore lookup output to bf16 before its graph-break marker where
+    the model's only use of it is that cast (through sharding annotations), so the
+    lookup returns bf16 rows: they are expanded to positions and passed on at half
+    the bytes, with the same values. Returns the outputs' indices."""
+    casts = (
+        torch.ops.aten._to_copy.default,
+        torch.ops.prims.convert_element_type.default,
+    )
+    indices = []
+    for marker in list(gm.graph.nodes):
+        if not (
+            marker.op == "call_function"
+            and marker.target is torch.ops.recir.mark_boundary.default
+            and isinstance(marker.args[1], str)
+            and marker.args[1].startswith(out_prefix)
+        ):
+            continue
+        chain, node = [], marker
+        while len(node.users) == 1:
+            user = next(iter(node.users))
+            if user.target is not torch.ops.recir.shard_batch0.default:
+                break
+            chain.append(user)
+            node = user
+        cast = next(iter(node.users)) if len(node.users) == 1 else None
+        if not (
+            cast is not None
+            and cast.op == "call_function"
+            and cast.target in casts
+            and cast.args[0] is node
+        ):
+            continue
+        out_val, in_val = cast.meta.get("val"), node.meta.get("val")
+        if not (
+            isinstance(out_val, torch.Tensor)
+            and isinstance(in_val, torch.Tensor)
+            and out_val.dtype == torch.bfloat16
+            and in_val.dtype == torch.float32
+            and out_val.shape == in_val.shape
+        ):
+            continue
+        with gm.graph.inserting_before(marker):
+            early = gm.graph.call_function(
+                cast.target, (marker.args[0], *cast.args[1:]), dict(cast.kwargs)
+            )
+        early.meta = dict(cast.meta)
+        cast.replace_all_uses_with(node)
+        gm.graph.erase_node(cast)
+        marker.replace_input_with(marker.args[0], early)
+        for n in [marker, *chain]:
+            n.meta["val"] = n.meta["val"].to(torch.bfloat16)
+            n.meta.pop("tensor_meta", None)
+        indices.append(int(marker.args[1][len(out_prefix) :]))
+    gm.recompile()
+    return sorted(indices)
+
+
 def _sparsecore_state_dict_hook(
     module: "TPUSparseArch",
     state_dict: Dict[str, Any],
@@ -900,6 +958,8 @@ class TPUSparseArchDispatcher:
                 )
             sparsecore.expect_gradients(grad_indices)
             _bf16_gradients(gm, bwd_prefix)
+            bf16 = _bf16_activations(gm, f"{_sparsecore_prefix(oid)}::output::")
+            sparsecore.bf16_outputs([sc_keys[i] for i in bf16])
 
             def _host_ids(
                 values: torch.Tensor,

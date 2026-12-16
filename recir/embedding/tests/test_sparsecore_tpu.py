@@ -25,6 +25,7 @@ from typing import Any, cast, Dict, List, Mapping, Tuple
 from unittest import mock
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import torch
 import torch.nn as nn
@@ -98,7 +99,12 @@ class _NumpySparseCore(SparseCoreRowwiseTables):
         ]
         if self.jax_sharding is None:
             return [torch.from_numpy(r) for r in rows]
-        return [jax.device_put(r, self.jax_sharding) for r in rows]
+        return [
+            jax.device_put(r, self.jax_sharding).astype(
+                jnp.bfloat16 if f in self._bf16_features else jnp.float32
+            )
+            for f, r in zip(host_ids, rows)
+        ]
 
     def _apply(self, pending: Dict[int, Any]) -> None:
         self.applied.append(sorted(pending))
@@ -146,14 +152,20 @@ class _OverlapSparseCore(_NumpySparseCore):
 
 
 class _Wrapper(nn.Module):
-    def __init__(self, arch: TPUSparseArch, used: List[str]) -> None:
+    def __init__(
+        self, arch: TPUSparseArch, used: List[str], bf16: bool = False
+    ) -> None:
         super().__init__()
         self.arch, self.lin, self.used = arch, nn.Linear(_D, _CHIPS), used
+        self.bf16 = bf16
 
     def forward(self, values: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         out = self.arch(KeyedJaggedTensor(keys=_KEYS, values=values, lengths=lengths))
+        acts = [out[k].values() for k in self.used]
+        if self.bf16:
+            acts = [a.to(torch.bfloat16).float() for a in acts]
         return torch.stack(
-            [self.lin(out[k].values()).sum() * (i + 1) for i, k in enumerate(self.used)]
+            [self.lin(a).sum() * (i + 1) for i, a in enumerate(acts)]
         ).sum()
 
 
@@ -216,7 +228,7 @@ def _run(
         {"big": w0}, {"f0": "big", "f1": "big"}
     )
     arch.sparsecore = sparsecore
-    wrapper = _Wrapper(arch, used)
+    wrapper = _Wrapper(arch, used, bf16)
     ref = {n: p.detach().clone() for n, p in wrapper.named_parameters()}
     # Citrine C2: foreach=True for the multi-tensor optimizer step
     opt = torch.optim.SGD(wrapper.parameters(), lr=_LR, foreach=True)
@@ -263,6 +275,8 @@ def _run(
         "f1": big[torch.from_numpy(ids["f1"])],
         "f2": p["arch._dp_tables.rep"][torch.from_numpy(ids["f2"])],
     }
+    if bf16:
+        acts = {k: a.to(torch.bfloat16).double() for k, a in acts.items()}
     ref_loss = torch.stack(
         [
             (acts[k] @ p["lin.weight"].T + p["lin.bias"]).sum() * (i + 1)
@@ -298,6 +312,13 @@ class SparseCoreInGraphTest(unittest.TestCase):
         self.assertLess(out["dense_err"], 1e-5)
         self.assertLess(out["table_err"], 1e-6)
         self.assertEqual(applied, out["applied"])
+
+    def test_lowered_bf16_cast_moves_into_the_lookup(self) -> None:
+        # The model only uses the SparseCore activations cast to bf16, so the
+        # lookup returns them as bf16; the rep table's activation stays f32.
+        out = _run(["f0", "f1", "f2"], lower=True, bf16=True)
+        self._check(out, [[0, 1]])
+        self.assertEqual(out["bf16_features"], {"f0", "f1"})
 
     def test_eager_step_matches_torch(self) -> None:
         self._check(_run(["f0", "f1", "f2"], lower=False), [[0, 1]])
