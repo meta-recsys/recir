@@ -62,6 +62,11 @@ def _target_tpu(interpret: bool) -> Iterator[None]:
         yield
 
 
+def _split_heads(num_heads: int, *xs: jax.Array) -> list[jax.Array]:
+    """``[rows, heads * dim]`` -> ``[rows, heads, dim]``, the kernels' API."""
+    return [x.reshape(x.shape[0], num_heads, -1) for x in xs]
+
+
 def hstu_attention_fwd(
     q: jax.Array,
     k: jax.Array,
@@ -70,13 +75,12 @@ def hstu_attention_fwd(
     num_targets: jax.Array,
     alpha: float,
     max_seq_len: int,
+    num_heads: int,
     interpret: bool,
 ) -> jax.Array:
     with _target_tpu(interpret):
-        return pallas.pallas_jagged_hstu_attention(
-            q,
-            k,
-            v,
+        out = pallas.pallas_jagged_hstu_attention(
+            *_split_heads(num_heads, q, k, v),
             seq_offsets,
             num_targets,
             max_seq_len=max_seq_len,
@@ -84,6 +88,7 @@ def hstu_attention_fwd(
             inv_n=1.0 / max_seq_len,
             interpret=interpret,
         )
+    return out.reshape(out.shape[0], -1)
 
 
 def hstu_attention_bwd(
@@ -95,14 +100,12 @@ def hstu_attention_bwd(
     num_targets: jax.Array,
     alpha: float,
     max_seq_len: int,
+    num_heads: int,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     with _target_tpu(interpret):
-        return pallas.pallas_jagged_hstu_attention_backward(
-            grad_out,
-            q,
-            k,
-            v,
+        grads = pallas.pallas_jagged_hstu_attention_backward(
+            *_split_heads(num_heads, grad_out, q, k, v),
             seq_offsets,
             num_targets,
             jnp.asarray(1.0 / max_seq_len, jnp.float32),
@@ -110,6 +113,7 @@ def hstu_attention_bwd(
             alpha=alpha,
             interpret=interpret,
         )
+    return tuple(g.reshape(g.shape[0], -1) for g in grads)
 
 
 class HstuOps(NamedTuple):
@@ -126,13 +130,13 @@ def make_ops(
     bwd = jax_op(f"{namespace}::hstu_attention_bwd", hstu_attention_bwd)
 
     def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
-        *tensors, alpha, max_seq_len, interpret = inputs
+        *tensors, alpha, max_seq_len, num_heads, interpret = inputs
         ctx.save_for_backward(*tensors)
-        ctx.static = (alpha, max_seq_len, interpret)
+        ctx.static = (alpha, max_seq_len, num_heads, interpret)
 
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         grads = bwd(grad_out.contiguous(), *ctx.saved_tensors, *ctx.static)
-        return (*grads, None, None, None, None, None)
+        return (*grads, None, None, None, None, None, None)
 
     fwd.register_autograd(backward, setup_context=setup_context)
     return HstuOps(fwd, bwd)
@@ -190,19 +194,24 @@ def make_hstu_mha(ops: HstuOps, interpret: bool = False) -> Callable[..., Tensor
             if num_targets is None
             else num_targets.to(torch.int32)
         )
-        # q/k/v are column slices of GR's fused uvqk projection; saved for
-        # backward as views, each would cross into the backward graph as the
-        # whole [T, 2048] buffer.
-        return ops.fwd(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
+        rows, num_heads = q.shape[:2]
+        # The op takes and returns [rows, heads * dim]: at its boundary a
+        # [rows, heads, dim] tensor gets a different TPU layout, and converting
+        # costs a copy. q/k/v are column slices of GR's fused uvqk projection;
+        # saved for backward as views, each would cross into the backward graph
+        # as the whole [T, 2048] buffer.
+        out = ops.fwd(
+            q.reshape(rows, -1).contiguous(),
+            k.reshape(rows, -1).contiguous(),
+            v.reshape(rows, -1).contiguous(),
             offsets,
             targets,
             alpha,
             max_seq_len,
+            num_heads,
             interpret,
         )
+        return out.view(rows, num_heads, -1)
 
     return hstu_mha
 
