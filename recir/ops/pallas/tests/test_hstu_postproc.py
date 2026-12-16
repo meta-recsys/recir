@@ -184,6 +184,47 @@ class HstuPostprocTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "TANH_SILU"):
                 hstu_postproc_proj_fwd(res, x, u, w, b, wo, 7, **common, interpret=True)
 
+    def test_without_silu_matches_reference(self) -> None:
+        # GR's mul_u_activation_type="none" form: cat([u, x, u * norm(x)]).
+        x, u, w, b, g = _inputs(self.ROWS, self.DIM)
+        common = {"eps": _EPS, "keep_prob": 1.0, "rows": self.TILE, "silu": False}
+        y = hstu_postproc_fwd(x, u, w, b, 7, **common, interpret=True)
+        reference = hstu_postproc_reference(x, u, w, b, eps=_EPS, silu=False)
+        self.assertLess(_rel(y, reference), 1e-3)
+        grads = hstu_postproc_bwd(g, x, u, w, b, 7, **common, interpret=True)
+        _, vjp = jax.vjp(
+            lambda x, u, w, b: hstu_postproc_reference(
+                x, u, w, b, eps=_EPS, silu=False
+            ).astype(jnp.float32),
+            x,
+            u,
+            w.astype(jnp.float32),
+            b.astype(jnp.float32),
+        )
+        for name, got, want in zip(
+            ("dx", "du", "dw", "db"), grads, vjp(g.astype(jnp.float32))
+        ):
+            with self.subTest(name):
+                self.assertLess(_rel(got, want), 1e-3)
+        res, wo, g_out = _projection_inputs(self.ROWS, self.DIM)
+        out = hstu_postproc_proj_fwd(res, x, u, w, b, wo, 7, **common, interpret=True)
+        expected = res.astype(jnp.float32) + jnp.dot(
+            y, wo, preferred_element_type=jnp.float32
+        )
+        self.assertLess(_rel(out, expected), 1e-2)
+        got = hstu_postproc_proj_bwd(g_out, x, u, w, b, wo, 7, **common, interpret=True)
+        expected_grads = (
+            *hstu_postproc_bwd(
+                jnp.dot(g_out, wo.T), x, u, w, b, 7, **common, interpret=True
+            ),
+            jnp.dot(y.T, g_out, preferred_element_type=jnp.float32),
+        )
+        for name, got_, want in zip(
+            ("dx", "du", "dw", "db", "dwo"), got, expected_grads
+        ):
+            with self.subTest(f"proj {name}"):
+                self.assertLess(_rel(got_, want), 1e-2)
+
     def test_keep_threshold_and_scale_match_the_hash_dropout(self) -> None:
         # recir/torchax/ops/jrandom.py: round(f32(p) * 65536), and noise / p.
         self.assertEqual(keep_threshold(0.9), 58982)
