@@ -36,8 +36,16 @@ from recir.ops.pallas.hstu_attention import (
     hstu_attention_reference,
     pallas_hstu_attention,
 )
+from recir.ops.pallas.packed_rows import (
+    ALIGNMENT_ROWS as _ALIGNMENT_ROWS,
+    in_32bit_index_mode as _in_32bit_index_mode,
+    pipeline_flags as _pipeline_flags,
+    round_up_bits as _round_up_bits,
+    tile_rows as _tile_rows,
+    window as _window,
+    window_pipeline as _window_pipeline,
+)
 
-_ALIGNMENT_ROWS = 8
 _SAFE_TAIL_ROWS = _ALIGNMENT_ROWS - 1
 _DEFAULT_BLOCK = 640
 _DEFAULT_QUERY_TILES_PER_PROGRAM = 4
@@ -167,27 +175,6 @@ def _packed_row_sources(
     sequence_ids = jnp.cumsum(boundary_counts) - 1
     positions = packed_rows - seq_offsets[sequence_ids]
     return sequence_ids, positions
-
-
-def _in_32bit_index_mode(fn: Any) -> Any:
-    """Trace the pallas kernels with 32-bit integer defaults.
-
-    Scoped rather than global, so callers that need ``JAX_ENABLE_X64=1``
-    elsewhere keep it.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        previous = jax.config.values["jax_enable_x64"]
-        if not previous:
-            return fn(*args, **kwargs)
-        jax.config.update("jax_enable_x64", False)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            jax.config.update("jax_enable_x64", previous)
-
-    return wrapper
 
 
 def _aligned_sequence_offsets(seq_offsets: jax.Array) -> jax.Array:
@@ -418,13 +405,6 @@ def _flat_rows(values: tuple[Any, ...]) -> tuple[Any, ...]:
     return tuple(value.reshape(value.shape[0], -1) for value in values)
 
 
-def _tile_rows(rows: int) -> int:
-    """The rows of a 2-D HBM array's buffer: its (8, 128) tiles are whole, so DMA
-    windows may run up to here. A window ending in a partial final tile would
-    drop the rows in it."""
-    return rows + (-rows) % _ALIGNMENT_ROWS
-
-
 def _native_qkv_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -501,17 +481,6 @@ def _stage_bits(seq_offsets_ref, sequence):
     return pl.multiple_of(start - prefix, _ALIGNMENT_ROWS), length, prefix
 
 
-def _round_up_bits(rows):
-    """``rows`` rounded up to whole 8-row groups (bit operations)."""
-    return jnp.bitwise_and(rows + _ALIGNMENT_ROWS - 1, -_ALIGNMENT_ROWS)
-
-
-def _window(start_ref, size_ref, index):
-    """The ``pl.ds`` of a precomputed DMA window (8-row aligned): the pipelines'
-    index maps, evaluated several times per step, are then two SMEM loads."""
-    return pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), size_ref[index])
-
-
 def _out_rows_bits(local_end, block: int, last):
     """Rows an output window of ``block`` rows writes, ``local_end`` being the
     sequence's end in its rows: the 8-row groups before the end, and for the
@@ -549,137 +518,6 @@ def _carry_row_groups_bits(
             tile_ref[pl.ds(end_group, _ALIGNMENT_ROWS)] = jnp.where(
                 row < end - end_group, carry_ref[...], 0
             ).astype(tile_ref.dtype)
-
-
-# A step's pipeline flags (``_pipeline_flags``): per input window ``w``, bit
-# ``3 w`` (the step's window is new) and bits ``3 w + 1``-``3 w + 2`` (its stage);
-# for the output window, whether it is new, its stage and whether the step is
-# its last.
-_FLAG_OUT_NEW = 1 << 9
-_FLAG_OUT_STAGE = 10
-_FLAG_OUT_LAST = 1 << 11
-
-
-def _pipeline_flags(input_windows, output_window, count, stages: int):
-    """Per step, the decisions ``pltpu.emit_pipeline`` makes from the DMA
-    windows (``(start, rows)`` arrays per step; ``count`` steps): which windows
-    are new (differ from the previous step's), which stage holds each (inputs
-    have ``stages``, the output 2), and whether the step is its output window's
-    last."""
-    step = jnp.arange(output_window[0].shape[0], dtype=jnp.int32)
-
-    def new(start, rows):
-        return (step == 0) | (start != jnp.roll(start, 1)) | (rows != jnp.roll(rows, 1))
-
-    def stage(is_new, count: int):
-        return (jnp.cumsum(is_new.astype(jnp.int32)) - 1) % count
-
-    flags = jnp.zeros_like(step)
-    for window, (start, rows) in enumerate(input_windows):
-        is_new = new(start, rows)
-        flags |= jnp.left_shift(is_new.astype(jnp.int32), 3 * window)
-        flags |= jnp.left_shift(stage(is_new, stages), 3 * window + 1)
-    out_new = new(*output_window)
-    out_last = jnp.roll(out_new, -1) | (step == count[0] - 1)
-    flags |= jnp.where(out_new, _FLAG_OUT_NEW, 0)
-    flags |= jnp.left_shift(stage(out_new, 2), _FLAG_OUT_STAGE)
-    flags |= jnp.where(out_last, _FLAG_OUT_LAST, 0)
-    return flags.astype(jnp.int32)
-
-
-def _window_pipeline(
-    body, num_steps, flags_ref, input_windows, output_window, outputs, *, stages: int
-) -> None:
-    """``pltpu.emit_pipeline`` over ``num_steps`` steps with BoundedSlice row
-    windows, its decisions precomputed (``_pipeline_flags``), so that a step's
-    bookkeeping is a few SMEM loads. ``input_windows`` holds per window ``(start
-    ref, rows ref, operands)``, an operand being ``(hbm ref, stage buffers
-    [stages, rows, cols], DMA semaphores [stages])``; ``output_window`` the
-    output's ``(start ref, rows ref)`` and ``outputs`` its operands (2 stages).
-    A step fetches the inputs of the step ``stages - 1`` ahead whose window is
-    new, waits for its own, runs ``body(step, inputs, outputs)`` on the stages,
-    and at its output window's last step writes it; the next window's first
-    step waits for the write before the stage is reused."""
-    assert 2 <= stages <= 4, stages  # the flags hold 2 bits per stage index
-
-    def _stage(flags, shift: int, mask: int):
-        return jnp.bitwise_and(jnp.right_shift(flags, shift), mask)
-
-    def _input_copy(index, flags, window: int, operand):
-        start_ref, rows_ref, _ = input_windows[window]
-        hbm_ref, buffers, semaphores = operand
-        rows = pl.multiple_of(rows_ref[index], _ALIGNMENT_ROWS)
-        stage = _stage(flags, 3 * window + 1, 3)
-        return pltpu.make_async_copy(
-            hbm_ref.at[pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), rows)],
-            buffers.at[stage, pl.ds(0, rows)],
-            semaphores.at[stage],
-        )
-
-    def _output_copy(index, flags, operand):
-        start_ref, rows_ref = output_window
-        hbm_ref, buffers, semaphores = operand
-        rows = pl.multiple_of(rows_ref[index], _ALIGNMENT_ROWS)
-        stage = _stage(flags, _FLAG_OUT_STAGE, 1)
-        return pltpu.make_async_copy(
-            buffers.at[stage, pl.ds(0, rows)],
-            hbm_ref.at[pl.ds(pl.multiple_of(start_ref[index], _ALIGNMENT_ROWS), rows)],
-            semaphores.at[stage],
-        )
-
-    def _inputs(index, flags, action: str) -> None:
-        for window, (_, _, operands) in enumerate(input_windows):
-
-            @pl.when(_stage(flags, 3 * window, 1) != 0)
-            def _copy(window=window, operands=operands) -> None:
-                for operand in operands:
-                    copy = _input_copy(index, flags, window, operand)
-                    copy.start() if action == "start" else copy.wait()
-
-    def _fetch(index) -> None:
-        _inputs(index, flags_ref[index], "start")
-
-    def _step(step, carry):
-        flags = flags_ref[step]
-        ahead = step + stages - 1
-        pl.when(ahead < num_steps)(functools.partial(_fetch, ahead))
-        _inputs(step, flags, "wait")
-        out_stage = _stage(flags, _FLAG_OUT_STAGE, 1)
-        body(
-            step,
-            tuple(
-                tuple(
-                    operand[1].at[_stage(flags, 3 * window + 1, 3)]
-                    for operand in operands
-                )
-                for window, (_, _, operands) in enumerate(input_windows)
-            ),
-            tuple(operand[1].at[out_stage] for operand in outputs),
-        )
-
-        @pl.when(jnp.bitwise_and(flags, _FLAG_OUT_LAST) != 0)
-        def _write() -> None:
-            for operand in outputs:
-                _output_copy(step, flags, operand).start()
-
-        @pl.when((jnp.bitwise_and(flags, _FLAG_OUT_NEW) != 0) & (step > 0))
-        def _wait_previous() -> None:
-            previous = step - 1
-            previous_flags = flags_ref[previous]
-            for operand in outputs:
-                _output_copy(previous, previous_flags, operand).wait()
-
-        return carry
-
-    @pl.when(num_steps > 0)
-    def _run() -> None:
-        for index in range(stages - 1):
-            pl.when(index < num_steps)(functools.partial(_fetch, index))
-        jax.lax.fori_loop(0, num_steps, _step, 0)
-        last = num_steps - 1
-        last_flags = flags_ref[last]
-        for operand in outputs:
-            _output_copy(last, last_flags, operand).wait()
 
 
 def _jagged_fwd_kernel(  # noqa: C901
@@ -1054,7 +892,9 @@ def _jagged_fwd_kernel(  # noqa: C901
     # group the group's queries; a group's output is written once the next
     # group computes (see ``_window_pipeline``).
     _window_pipeline(
-        lambda step, inputs, outputs: _key_step(step, *inputs[1], *inputs[0], *outputs),
+        lambda step, inputs, outputs: _key_step(
+            step, *inputs[1], *inputs[0], *outputs[0]
+        ),
         num_steps_ref[0],
         flags_ref,
         (
@@ -1068,8 +908,13 @@ def _jagged_fwd_kernel(  # noqa: C901
             ),
             (q_start_ref, q_rows_ref, ((q_hbm_ref, q_buffers, q_semaphores),)),
         ),
-        (q_start_ref, out_rows_ref),
-        ((out_hbm_ref, out_buffers, out_semaphores),),
+        (
+            (
+                q_start_ref,
+                out_rows_ref,
+                ((out_hbm_ref, out_buffers, out_semaphores),),
+            ),
+        ),
         stages=_INPUT_STAGES,
     )
 
@@ -1328,7 +1173,7 @@ def _native_jagged_hstu_attention(
         kv_start, kv_rows, q_start, q_rows, out_rows = windows
         flags = _pipeline_flags(
             ((kv_start, kv_rows), (q_start, q_rows)),
-            (q_start, out_rows),
+            ((q_start, out_rows),),
             steps[1],
             _INPUT_STAGES,
         )
@@ -3383,7 +3228,9 @@ def _jagged_bwd_fused_flat_kernel(  # noqa: C901
     # and dQ tiles are written once the next key block computes (see
     # ``_window_pipeline``).
     _window_pipeline(
-        lambda step, inputs, outputs: _key_step(step, *inputs[0], *inputs[1], *outputs),
+        lambda step, inputs, outputs: _key_step(
+            step, *inputs[0], *inputs[1], *outputs[0]
+        ),
         num_steps_ref[0],
         flags_ref,
         (
@@ -3404,11 +3251,16 @@ def _jagged_bwd_fused_flat_kernel(  # noqa: C901
                 ),
             ),
         ),
-        (kv_start_ref, out_rows_ref),
         (
-            (dk_hbm_ref, dk_buffers, dk_semaphores),
-            (dv_hbm_ref, dv_buffers, dv_semaphores),
-            (dq_hbm_ref, dq_buffers, dq_semaphores),
+            (
+                kv_start_ref,
+                out_rows_ref,
+                (
+                    (dk_hbm_ref, dk_buffers, dk_semaphores),
+                    (dv_hbm_ref, dv_buffers, dv_semaphores),
+                    (dq_hbm_ref, dq_buffers, dq_semaphores),
+                ),
+            ),
         ),
         stages=_BWD_INPUT_STAGES,
     )
@@ -4188,7 +4040,7 @@ def _native_jagged_hstu_attention_backward(
                 kv_start, kv_rows, q_start, q_rows, out_rows = windows
                 flags = _pipeline_flags(
                     ((kv_start, kv_rows), (q_start, q_rows)),
-                    (kv_start, out_rows),
+                    ((kv_start, out_rows),),
                     blocks[1],
                     _BWD_INPUT_STAGES,
                 )
