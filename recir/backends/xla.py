@@ -24,7 +24,10 @@ from recir.passes.fsdp_collectives import (
     merge_backward_gathers as _merge_backward_gathers,
     serialize_backward_gathers as _serialize_backward_gathers,
 )
-from recir.passes.packed_concat import fuse_packed_concat as _fuse_packed_concat
+from recir.passes.packed_concat import (
+    fuse_packed_concat as _fuse_packed_concat,
+    fuse_packed_pair_add as _fuse_packed_pair_add,
+)
 from torch import fx, nn
 
 if TYPE_CHECKING:
@@ -80,19 +83,26 @@ class XLAGSPMDBackend(_XLABackendBase):
         split_concat_row_sums: bool = False,
         fuse_embedding_sums: bool = False,
         fuse_packed_concat: bool = False,
+        fuse_packed_pair: bool = False,
         optimize_passes: Optional[Sequence[GraphPatch]] = None,
         **kwargs: Any,
     ) -> None:
-        if split_concat_row_sums or fuse_embedding_sums or fuse_packed_concat:
+        if (
+            split_concat_row_sums
+            or fuse_embedding_sums
+            or fuse_packed_concat
+            or fuse_packed_pair
+        ):
             if optimize_passes is not None:
                 raise ValueError(
-                    "split_concat_row_sums, fuse_embedding_sums and fuse_packed_concat "
-                    "require default optimize_passes"
+                    "split_concat_row_sums, fuse_embedding_sums, fuse_packed_concat "
+                    "and fuse_packed_pair require default optimize_passes"
                 )
             optimize_passes = (
                 *((_split_concat_row_sums,) if split_concat_row_sums else ()),
                 *((_fuse_embedding_sums,) if fuse_embedding_sums else ()),
                 *((_fuse_packed_concat,) if fuse_packed_concat else ()),
+                *((_fuse_packed_pair_add,) if fuse_packed_pair else ()),
             )
         super().__init__(dump_hlo=dump_hlo, optimize_passes=optimize_passes, **kwargs)
         self._fsdp_axis_size: Optional[int] = None

@@ -183,3 +183,128 @@ def fuse_packed_concat(gm: fx.GraphModule) -> fx.GraphModule:
     gm.meta["packed_concat_fusion_count"] = fused
     logger.info("[PACKED_CONCAT] fused=%d", fused)
     return gm
+
+
+_ADD: Any = torch.ops.aten.add.Tensor
+
+
+def _projection(node: Any) -> tuple[list[Any], Any, Any, Any, Any] | None:
+    """(value blocks, weights, bias, offsets, max_len) of a packed projection
+    whose only reader is the add being fused."""
+    ops = torch.ops.recir
+    if not isinstance(node, fx.Node) or len(node.users) != 1:
+        return None
+    if node.target == ops.packed_jagged_bmm_add.default:
+        blocks = [node.args[0]]
+    elif node.target == ops.packed_jagged_bmm_add_cat.default and isinstance(
+        node.args[0], (list, tuple)
+    ):
+        blocks = list(node.args[0])
+    else:
+        return None
+    weights, bias, offsets, max_len = node.args[1:]
+    return blocks, weights, bias, offsets, max_len
+
+
+def _projection_backward(node: fx.Node) -> tuple[list[Any], Any, Any] | None:
+    """(value blocks, weights, bias) of a packed projection's backward whose
+    outputs are only read by index."""
+    ops = torch.ops.recir
+    if node.target == ops.packed_jagged_bmm_add_backward.default:
+        blocks = [node.args[1]]
+    elif node.target == ops.packed_jagged_bmm_add_cat_backward.default and isinstance(
+        node.args[1], (list, tuple)
+    ):
+        blocks = list(node.args[1])
+    else:
+        return None
+    if any(u.target != _GETITEM or u.args[0] is not node for u in node.users):
+        return None
+    return blocks, node.args[2], node.args[3]
+
+
+def _fuse_backward_pairs(graph: fx.Graph) -> int:
+    """Rewrite each two packed projection backwards of one gradient over the same
+    sequences as one ``packed_jagged_bmm_add_pair_backward``."""
+    open_pairs: dict[tuple[Any, ...], fx.Node] = {}
+    pairs = []
+    for node in list(graph.nodes):
+        if _projection_backward(node) is None:
+            continue
+        key = (node.args[0], node.args[4], node.args[5])
+        if key in open_pairs:
+            pairs.append((open_pairs.pop(key), node))
+        else:
+            open_pairs[key] = node
+    fused = 0
+    for first, second in pairs:
+        # Afresh per pair: earlier rewrites add nodes, which can feed this one.
+        order = {node: i for i, node in enumerate(graph.nodes)}
+        inputs = first.all_input_nodes + second.all_input_nodes
+        if max(order[n] for n in inputs) >= order[first]:
+            continue
+        side_a, side_b = (_projection_backward(n) for n in (first, second))
+        assert side_a is not None and side_b is not None
+        (blocks_a, w_a, b_a), (blocks_b, w_b, b_b) = side_a, side_b
+        with graph.inserting_before(first):
+            new = graph.call_function(
+                torch.ops.recir.packed_jagged_bmm_add_pair_backward.default,
+                (first.args[0], blocks_a, w_a, b_a, blocks_b, w_b, b_b)
+                + tuple(first.args[4:6]),
+            )
+        new.meta = first.meta.copy()
+        new.meta["val"] = [*_value(first), *_value(second)]
+        base = 0
+        for old, (blocks, _, _) in zip((first, second), (side_a, side_b)):
+            for getter in list(old.users):
+                index = getter.args[1]
+                assert isinstance(index, int)
+                _replace(graph, getter, _GETITEM, (new, base + index))
+            graph.erase_node(old)
+            base += len(blocks) + 2
+        fused += 1
+    return fused
+
+
+def fuse_packed_pair_add(gm: fx.GraphModule) -> fx.GraphModule:
+    """Rewrite ``add(projection_a, projection_b)`` of two packed projections over
+    the same sequences as ``packed_jagged_bmm_add_pair``: one grouped matmul over
+    both, which rounds each product as the separate ones do and writes only the
+    sum. Two projection backwards of one gradient likewise become one
+    ``packed_jagged_bmm_add_pair_backward``, whose grouped matmuls read the
+    gradient once for both."""
+    graph = gm.graph
+    fused = 0
+    for add in list(graph.nodes):
+        if (
+            add.target != _ADD
+            or len(add.args) != 2
+            or add.kwargs
+            or add.args[0] is add.args[1]
+        ):
+            continue
+        a, b = (_projection(x) for x in add.args)
+        if a is None or b is None or a[3] is not b[3] or a[4] != b[4]:
+            continue
+        # The kernel takes one matmul input dtype for both sides.
+        operands = a[0] + b[0] + [a[1], b[1]]
+        dtypes = {_value(v).dtype for v in operands} | {_value(add).dtype}
+        if len(dtypes) != 1:
+            continue
+        sources = list(add.args)
+        _replace(
+            graph,
+            add,
+            torch.ops.recir.packed_jagged_bmm_add_pair.default,
+            (a[0], a[1], a[2], b[0], b[1], b[2], a[3], a[4]),
+        )
+        for source in sources:
+            graph.erase_node(source)
+        fused += 1
+    backward = _fuse_backward_pairs(graph)
+    graph.lint()
+    gm.recompile()
+    gm.meta["packed_pair_fusion_count"] = fused
+    gm.meta["packed_pair_backward_fusion_count"] = backward
+    logger.info("[PACKED_PAIR] fused=%d backward=%d", fused, backward)
+    return gm

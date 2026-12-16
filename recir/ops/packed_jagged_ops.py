@@ -40,6 +40,12 @@ _LIB.define(
     "packed_jagged_bmm_add_cat_backward(Tensor grad, Tensor[] values, Tensor weights, Tensor bias, Tensor offsets, int max_len) -> Tensor[]"
 )
 _LIB.define(
+    "packed_jagged_bmm_add_pair(Tensor[] values_a, Tensor weights_a, Tensor bias_a, Tensor[] values_b, Tensor weights_b, Tensor bias_b, Tensor offsets, int max_len) -> Tensor"
+)
+_LIB.define(
+    "packed_jagged_bmm_add_pair_backward(Tensor grad, Tensor[] values_a, Tensor weights_a, Tensor bias_a, Tensor[] values_b, Tensor weights_b, Tensor bias_b, Tensor offsets, int max_len) -> Tensor[]"
+)
+_LIB.define(
     "packed_position_add(Tensor values, Tensor position, Tensor time, Tensor position_indices, Tensor time_indices, Tensor offsets, int max_len) -> Tensor"
 )
 _LIB.define(
@@ -122,6 +128,78 @@ _LIB.impl(
     _bmm_add_cat_backward,
     "CompositeExplicitAutograd",
 )
+
+
+def _bmm_add_pair(
+    values_a: list[torch.Tensor],
+    weights_a: torch.Tensor,
+    bias_a: torch.Tensor,
+    values_b: list[torch.Tensor],
+    weights_b: torch.Tensor,
+    bias_b: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> torch.Tensor:
+    return _bmm_add_cat(values_a, weights_a, bias_a, offsets, max_len) + _bmm_add_cat(
+        values_b, weights_b, bias_b, offsets, max_len
+    )
+
+
+_LIB.impl("packed_jagged_bmm_add_pair", _bmm_add_pair, "CompositeExplicitAutograd")
+
+
+@torch.library.register_fake("recir::packed_jagged_bmm_add_pair")
+def _bmm_add_pair_fake(
+    values_a: list[torch.Tensor],
+    weights_a: torch.Tensor,
+    bias_a: torch.Tensor,
+    values_b: list[torch.Tensor],
+    weights_b: torch.Tensor,
+    bias_b: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> torch.Tensor:
+    return values_a[0].new_empty((values_a[0].shape[0], weights_a.shape[2]))
+
+
+def _bmm_add_pair_backward(
+    grad: torch.Tensor,
+    values_a: list[torch.Tensor],
+    weights_a: torch.Tensor,
+    bias_a: torch.Tensor,
+    values_b: list[torch.Tensor],
+    weights_b: torch.Tensor,
+    bias_b: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> list[torch.Tensor]:
+    return _bmm_add_cat_backward(
+        grad, values_a, weights_a, bias_a, offsets, max_len
+    ) + _bmm_add_cat_backward(grad, values_b, weights_b, bias_b, offsets, max_len)
+
+
+_LIB.impl(
+    "packed_jagged_bmm_add_pair_backward",
+    _bmm_add_pair_backward,
+    "CompositeExplicitAutograd",
+)
+
+
+@torch.library.register_fake("recir::packed_jagged_bmm_add_pair_backward")
+def _bmm_add_pair_backward_fake(
+    grad: torch.Tensor,
+    values_a: list[torch.Tensor],
+    weights_a: torch.Tensor,
+    bias_a: torch.Tensor,
+    values_b: list[torch.Tensor],
+    weights_b: torch.Tensor,
+    bias_b: torch.Tensor,
+    offsets: torch.Tensor,
+    max_len: int,
+) -> list[torch.Tensor]:
+    return _bmm_add_cat_backward_fake(
+        grad, values_a, weights_a, bias_a, offsets, max_len
+    ) + _bmm_add_cat_backward_fake(grad, values_b, weights_b, bias_b, offsets, max_len)
 
 
 @torch.library.register_fake("recir::packed_jagged_bmm_add_cat")

@@ -50,6 +50,8 @@ from recir.torchax.ops.packed_jagged_ops import (
     _packed_bmm_add_backward,
     _packed_bmm_add_cat,
     _packed_bmm_add_cat_backward,
+    _packed_bmm_add_pair,
+    _packed_bmm_add_pair_backward,
     _packed_bmm_backward,
     _packed_native_pair_dma_read,
     _packed_native_pair_prefix_dma_read,
@@ -1072,6 +1074,43 @@ class PackedJaggedTest(unittest.TestCase):
         np.testing.assert_array_equal(jnp.concatenate(dxs, axis=1), want_dx)
         np.testing.assert_array_equal(dw, want_dw)
         np.testing.assert_array_equal(db, want_db)
+
+    def test_pair_matches_the_sum_of_its_projections(self) -> None:
+        rng = np.random.default_rng(29)
+        offsets = jnp.asarray(np.array([0, 0, 3, 3, 132, 141, 141], np.int32))
+
+        def bf16(*shape: int) -> jax.Array:
+            return jnp.asarray(rng.normal(size=shape), jnp.bfloat16)
+
+        xa, xb = (bf16(173, 256), bf16(173, 128)), (bf16(173, 128),)
+        wa, wb = bf16(6, 384, 512), bf16(6, 128, 512)
+        ba, bb = (jnp.asarray(rng.normal(size=(6, 512)), jnp.float32) for _ in "ab")
+        np.testing.assert_array_equal(
+            _packed_bmm_add_pair(xa, xb, wa, ba, wb, bb, offsets, 128, interpret=True),
+            _packed_bmm_add_cat(xa, wa, ba, offsets, 128, interpret=True)
+            + _packed_bmm_add_cat(xb, wb, bb, offsets, 128, interpret=True),
+        )
+
+    def test_pair_backward_matches_its_projections_backwards(self) -> None:
+        rng = np.random.default_rng(31)
+        offsets = jnp.asarray(np.array([0, 0, 3, 3, 132, 141, 141], np.int32))
+
+        def bf16(*shape: int) -> jax.Array:
+            return jnp.asarray(rng.normal(size=shape), jnp.bfloat16)
+
+        xa, xb = (bf16(173, 256), bf16(173, 128)), (bf16(173, 128),)
+        wa, wb = bf16(6, 384, 512), bf16(6, 128, 512)
+        ba, bb = (jnp.asarray(rng.normal(size=(6, 512)), jnp.float32) for _ in "ab")
+        grad = jnp.asarray(rng.normal(size=(173, 512)), jnp.float32)
+        got = _packed_bmm_add_pair_backward(
+            grad, xa, xb, wa, ba, wb, bb, offsets, 128, interpret=True
+        )
+        a = _packed_bmm_add_cat_backward(grad, xa, wa, ba, offsets, 128, interpret=True)
+        b = _packed_bmm_add_cat_backward(grad, xb, wb, bb, offsets, 128, interpret=True)
+        want = (*a[:2], *b[:1], *a[2:], *b[1:])
+        self.assertEqual(len(got), len(want))
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(g, w)
 
     def test_pallas_group_boundaries_and_padding(self) -> None:
         rng = np.random.default_rng(19)
