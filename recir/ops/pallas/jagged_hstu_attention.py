@@ -1814,7 +1814,8 @@ def _jagged_bwd_dq_kernel(  # noqa: C901
             key_positions = kv_start + jnp.arange(block_k, dtype=jnp.int32)
             key_ids = jnp.minimum(key_positions, max_id)
             k_tile = (
-                jnp.swapaxes(k_stage_ref[pl.ds(prefix, block_k), :, :], 0, 1) * k_scale
+                _head_major_rows(k_stage_ref, prefix, block_k, kv_start, length)
+                * k_scale
             ).astype(k_stage_ref.dtype)
             v_tile = jnp.swapaxes(
                 v_stage_ref[pl.ds(prefix, block_k), :, :],
@@ -1893,7 +1894,9 @@ def _jagged_bwd_dq_kernel(  # noqa: C901
                 aligned_start + _kv_block(kv_block) * block_k,
                 _ALIGNMENT_ROWS,
             )
-            return pl.ds(kv_aligned_start, kv_stage_rows), 0, 0
+            # A window past the buffer makes emit_pipeline read a row beyond it.
+            size = jnp.minimum(kv_stage_rows, k_hbm_ref.shape[0] - kv_aligned_start)
+            return pl.ds(kv_aligned_start, size), 0, 0
 
         query_group_end = jnp.minimum(query_group_start + query_group_rows, length)
         causal_upper = _cdiv(query_group_end, block_k)
@@ -2076,15 +2079,9 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
         def _accumulate(q_stage_ref, do_stage_ref) -> None:
             query_block = _query_block(pl.program_id(0))
             query_start = query_block * block_q
-            q_tile = jnp.swapaxes(
-                q_stage_ref[pl.ds(prefix, block_q), :, :],
-                0,
-                1,
-            )
-            do_tile = jnp.swapaxes(
-                do_stage_ref[pl.ds(prefix, block_q), :, :],
-                0,
-                1,
+            q_tile = _head_major_rows(q_stage_ref, prefix, block_q, query_start, length)
+            do_tile = _head_major_rows(
+                do_stage_ref, prefix, block_q, query_start, length
             )
 
             def _update(first: int, rows: int, keys: int) -> None:
@@ -2167,7 +2164,8 @@ def _jagged_bwd_dkv_kernel(  # noqa: C901
                 aligned_start + query_start,
                 _ALIGNMENT_ROWS,
             )
-            return pl.ds(query_aligned_start, q_stage_rows), 0, 0
+            size = jnp.minimum(q_stage_rows, q_hbm_ref.shape[0] - query_aligned_start)
+            return pl.ds(query_aligned_start, size), 0, 0
 
         query_input_specs = (
             pl.BlockSpec(
@@ -3559,6 +3557,14 @@ def _sequence_rows(stage_ref, prefix, length) -> Any:
     row = jax.lax.broadcasted_iota(jnp.int32, (stage_ref.shape[0], 1), 0)
     inside = (row >= prefix) & (row < prefix + length)
     return jnp.where(inside, stage_ref[...], jnp.zeros((), stage_ref.dtype))
+
+
+def _head_major_rows(stage_ref, prefix, rows, position, length) -> Any:
+    """``stage_ref[prefix : prefix + rows]`` as ``[heads, rows, dim]``, rows at
+    sequence positions ``>= length`` zeroed: they can be stale, and NaN * 0 survives."""
+    positions = position + jnp.arange(rows, dtype=jnp.int32)
+    tile = jnp.swapaxes(stage_ref[pl.ds(prefix, rows), :, :], 0, 1)
+    return jnp.where(positions[None, :, None] < length, tile, jnp.zeros((), tile.dtype))
 
 
 def _split_heads(stage, num_heads: int) -> Any:

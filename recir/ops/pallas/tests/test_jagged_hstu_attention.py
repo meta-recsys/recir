@@ -18,6 +18,8 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from recir.ops.pallas.jagged_hstu_attention import (
     _ALIGNMENT_ROWS,
     _in_32bit_index_mode,
@@ -786,6 +788,63 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
                 # Aliasing the input is what makes the call load-bearing: the
                 # output is not a fresh zeroed buffer.
                 self.assertEqual(call.params["input_output_aliases"], ((1, 0),))
+
+    def test_native_backward_reads_only_its_buffers(self) -> None:
+        """The last sequence ends at the buffer's last row: full stage windows would
+        read past it, and stage rows past a clamped window are never written."""
+        lengths = [300, 11, 200, 133]
+        q, k, v, offsets = self._inputs(lengths, heads=1, dqk=128, dv=128)
+        q, k, v = (x.astype(jnp.bfloat16) for x in (q, k, v))
+        grad_out = jax.random.normal(jax.random.key(7), v.shape, jnp.bfloat16)
+        targets = jnp.asarray([10, 10, 10, 10], dtype=jnp.int32)
+        alpha, inv_n = 1.0 / math.sqrt(128), 1.0 / 300
+        pallas_call = pl.pallas_call
+
+        def interpreted(*args: Any, **kwargs: Any) -> Any:
+            kwargs.pop("compiler_params", None)
+            kwargs["interpret"] = pltpu.InterpretParams(
+                out_of_bounds_reads="raise", uninitialized_memory="nan"
+            )
+            return pallas_call(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"RECIR_HSTU_FUSED_BWD": "0"}),
+            _mock_tpu_generation(),
+            mock.patch.object(pl, "pallas_call", interpreted),
+            mock.patch.object(pltpu, "with_memory_space_constraint", lambda x, *_: x),
+        ):
+            actual = jax.jit(
+                lambda do_, q_, k_, v_: pallas_jagged_hstu_attention_backward(
+                    do_,
+                    q_,
+                    k_,
+                    v_,
+                    offsets,
+                    targets,
+                    jnp.asarray(inv_n, dtype=jnp.float32),
+                    max_seq_len=300,
+                    alpha=alpha,
+                    interpret=False,
+                    block_q=128,
+                    block_k=128,
+                )
+            )(grad_out, q, k, v)
+
+        def reference(q_: Any, k_: Any, v_: Any) -> Any:
+            dense = jagged_hstu_attention_reference(
+                q_, k_, v_, offsets, targets, 300, alpha, inv_n
+            )
+            return _pack_dense_output(dense, lengths)
+
+        f32 = [x.astype(jnp.float32) for x in (q, k, v)]
+        _, pullback = jax.vjp(reference, *f32)
+        expected = pullback(grad_out.astype(jnp.float32))
+        for name, actual_grad, expected_grad in zip("qkv", actual, expected):
+            with self.subTest(grad=f"d{name}"):
+                actual_grad = np.asarray(actual_grad, np.float32)
+                self.assertTrue(np.isfinite(actual_grad).all())
+                error = np.linalg.norm(actual_grad - expected_grad)
+                self.assertLess(error / np.linalg.norm(expected_grad), 1e-2)
 
     def _trace_fused_backward(
         self, *, max_seq_len: int, block: int, dv: int = 128
