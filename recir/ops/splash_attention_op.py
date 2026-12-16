@@ -4,23 +4,16 @@
 # This source code is licensed under the BSD-3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The ``recir::splash_attention`` custom op -- the graph handle for Splash.
+"""Define the Torch graph op for Splash attention without importing JAX.
 
-The FX pass ``recir/passes/flux2/splash_attention_swap.py`` replaces the DiT's stock
-SDPA node with ``recir::splash_attention``; this module defines that op's schema,
-its ``Meta`` (shape-prop) kernel, and its CPU/eager fallback. The TPU lowering to
-the Splash Pallas kernel is registered separately in
-``recir/torchax/ops/jsplash_attention.py`` -- the same two-file split ring-shift
-uses (``recir/ops/seq_embedding_op.py`` + ``recir/torchax/ops/jseq_embedding.py``),
-because the op schema must load in a plain-torch process with no JAX.
+The FX swap uses this op for unmasked, noncausal SDPA. The CPU fallback runs
+Torch SDPA; the fake kernel mirrors SDPA's output shape, dtype and device.
+The TorchAX lowering in jsplash_attention.py runs the Pallas kernel.
 
-Inference only: forward, no autograd. The CPU fallback is stock SDPA -- the exact
-op being replaced -- so the op is correct off-TPU and doubles as the parity
-reference. ``CompositeExplicitAutograd`` keeps it opaque to ``make_fx`` (one node,
-which is what the swap pass matches on).
-
-The legacy ``sharded`` argument is accepted for graph compatibility. It does
-not select the TPU lowering; that lowering uses the active trace context.
+``shard_mode`` selects the layout only if the lowering needs a GSPMD shard_map.
+``head`` splits heads, ``batch`` splits examples, and ``none`` leaves the choice
+at the GSPMD batch default. A plain jit or an already-manual ``torch_dist``
+axis runs the local kernel directly. CPU and Meta ignore the layout hint.
 """
 
 import torch
@@ -28,12 +21,24 @@ import torch.nn.functional as F
 
 _LIB = torch.library.Library("recir", "FRAGMENT")
 
-_SCHEMA = "splash_attention(Tensor q, Tensor k, Tensor v, bool sharded=False) -> Tensor"
+SHARD_MODE_NONE: str = "none"
+SHARD_MODE_BATCH: str = "batch"
+SHARD_MODE_HEAD: str = "head"
+SHARD_MODES: frozenset[str] = frozenset(
+    {SHARD_MODE_NONE, SHARD_MODE_BATCH, SHARD_MODE_HEAD}
+)
+
+_SCHEMA: str = (
+    'splash_attention(Tensor q, Tensor k, Tensor v, str shard_mode="none") -> Tensor'
+)
 _LIB.define(_SCHEMA)
 
 
 def _run_sdpa_fallback(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sharded: bool = False
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    shard_mode: str = SHARD_MODE_NONE,
 ) -> torch.Tensor:
     # Match the non-causal, unmasked SDPA that the FX pass replaces.
     return F.scaled_dot_product_attention(q, k, v)
@@ -44,7 +49,10 @@ _LIB.impl("splash_attention", _run_sdpa_fallback, "CompositeExplicitAutograd")
 
 @torch.library.register_fake("recir::splash_attention")
 def _make_attention_output_placeholder(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sharded: bool = False
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    shard_mode: str = SHARD_MODE_NONE,
 ) -> torch.Tensor:
     # SDPA broadcasts the leading axes. Q supplies the query length, and V
     # supplies the number of channels through which each query is projected.

@@ -21,7 +21,7 @@ _DIT_HEAD_DIM: int = 128
 
 
 def swap_sdpa_for_splash(
-    gm: torch.fx.GraphModule, *, sharded: bool = False
+    gm: torch.fx.GraphModule, *, shard_mode: str = "none"
 ) -> torch.fx.GraphModule:
     """Replace eligible CPU flash SDPA nodes in a graph and return that graph.
 
@@ -29,10 +29,17 @@ def swap_sdpa_for_splash(
     sequence, head dimension) can become one Splash node when its SDPA uses
     default options and only the attention output is consumed.
 
-    Keep the legacy ``sharded`` argument keyword-only: compilation.py supplies
-    flat state to passes that declare a second positional parameter.
+    Pass ``shard_mode`` by keyword: compilation.py supplies flat state to passes
+    that declare a second positional parameter. The mode supplies a GSPMD layout;
+    jsplash_attention.py independently decides whether to wrap the kernel.
     """
-    _register_splash_attention()
+    supported_shard_modes = _register_splash_attention_and_get_shard_modes()
+    if shard_mode not in supported_shard_modes:
+        raise ValueError(
+            f"unknown shard_mode {shard_mode!r}; expected one of "
+            f"{sorted(supported_shard_modes)}"
+        )
+
     graph = gm.graph
     swapped = 0
 
@@ -50,7 +57,7 @@ def swap_sdpa_for_splash(
         q, k, v = node.args[:3]
         with graph.inserting_after(node):
             splash = graph.call_function(
-                torch.ops.recir.splash_attention.default, args=(q, k, v, sharded)
+                torch.ops.recir.splash_attention.default, args=(q, k, v, shard_mode)
             )
         splash.meta = outputs[0].meta.copy()
         for output in outputs:
@@ -66,15 +73,15 @@ def swap_sdpa_for_splash(
     return gm
 
 
-def _register_splash_attention() -> None:
-    """Load the Torch schema before the TorchAX lowering on first pass use.
+def _register_splash_attention_and_get_shard_modes() -> frozenset[str]:
+    """Load the Torch schema and lowering, then read the schema's mode choices.
 
-    For example, the first graph that runs this pass needs the Torch schema
-    to insert a Splash node and the TorchAX lowering to dispatch that node.
-    Python caches both imports for later graphs.
+    For example, a graph can request ``head`` only after the pass reads the
+    accepted modes from splash_attention_op.py. Python caches both imports.
     """
-    import_module("recir.ops.splash_attention_op")
+    schema_module = import_module("recir.ops.splash_attention_op")
     import_module("recir.torchax.ops.jsplash_attention")
+    return schema_module.SHARD_MODES
 
 
 def _has_supported_splash_inputs(node: torch.fx.Node) -> bool:
