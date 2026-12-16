@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 from torch import fx
+from torch._subclasses.fake_tensor import maybe_get_fake_mode
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -73,9 +74,7 @@ def split_concat_row_sums(gm: fx.GraphModule) -> fx.GraphModule:
         blocks, keepdim = match
         concat = node.args[0]
         assert isinstance(concat, fx.Node)
-        mode = (
-            getattr(concat.meta["val"], "fake_mode", None) or contextlib.nullcontext()
-        )
+        mode = maybe_get_fake_mode(concat.meta["val"]) or contextlib.nullcontext()
         with graph.inserting_before(node):
             sums = []
             for block in blocks:

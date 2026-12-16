@@ -26,6 +26,17 @@ import torch
 import torch.fx as fx
 from torch._subclasses.fake_tensor import FakeTensor
 
+try:
+    from torch._subclasses.fake_tensor import get_fake_mode
+except ImportError:  # TODO: delete once recir requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 def _refake_to_device(val: FakeTensor, device: torch.device) -> FakeTensor:
     """Return a FakeTensor with the same shape/dtype/stride as ``val`` on ``device``.
@@ -40,7 +51,7 @@ def _refake_to_device(val: FakeTensor, device: torch.device) -> FakeTensor:
     passes that key off it (e.g. partitioner saved-tensor selection) keep
     the same behaviour after the refake.
     """
-    fake_mode = val.fake_mode
+    fake_mode = get_fake_mode(val)
     with fake_mode:
         result = torch.empty_strided(
             val.shape,
