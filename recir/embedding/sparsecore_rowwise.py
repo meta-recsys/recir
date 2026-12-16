@@ -960,6 +960,7 @@ class SparseCoreRowwiseTables:
         self._step_inputs: Any = None
         self._warned_host_grad: bool = False
         self._expected: Optional[set] = None
+        self._bf16_features: set = set()
         self._logged_grad_type: bool = False
         # The zero gradient of a lookup output the loss does not use, per shape.
         self._zero_grads: Dict[Tuple[int, int], jax.Array] = {}
@@ -1704,6 +1705,10 @@ class SparseCoreRowwiseTables:
             )
 
         fused_unstack = os.environ.get("RECIR_SPARSECORE_FUSED_UNSTACK", "0") == "1"
+        bf16_features = frozenset(self._bf16_features)
+
+        def out_dtype(f: str) -> Any:
+            return jnp.bfloat16 if f in bf16_features else jnp.float32
 
         def remap_local(
             ids: Dict[str, jax.Array], replies: Dict[str, jax.Array]
@@ -1730,9 +1735,10 @@ class SparseCoreRowwiseTables:
 
         def fwd_local(csr: Any, ev_w: Any) -> Dict[str, jax.Array]:
             if fused_unstack:
-                return _unique_activations(
+                unique = _unique_activations(
                     jte, csr, ev_w, lookup_specs, sub_of, sums, world, num_sc
                 )
+                return {f: a.astype(out_dtype(f)) for f, a in unique.items()}
             acts = jte.tpu_sparse_dense_matmul(
                 csr, ev_w, feature_specs=lookup_specs, **kw
             )
@@ -1741,7 +1747,7 @@ class SparseCoreRowwiseTables:
                 total = acts[subs[0]]
                 for s in subs[1:]:
                     total = total + acts[s]
-                out[f] = total
+                out[f] = total.astype(out_dtype(f))
             return out
 
         def expand_local(
@@ -2280,6 +2286,15 @@ class SparseCoreRowwiseTables:
             send_rows={s: self._global(v) for s, v in send_rows.items()},
             fill=fill,
         )
+
+    def bf16_outputs(self, features: Sequence[str]) -> None:
+        """The features whose lookup outputs are bf16: the model only uses them
+        cast to bf16, so the lookup casts its f32 sums before expanding them to
+        positions."""
+        if set(features) != getattr(self, "_bf16_features", set()):
+            self._bf16_features = set(features)
+            self._programs.clear()
+            logger.info(f"[sparsecore] bf16 lookup outputs: {sorted(features)}")
 
     def expect_gradients(self, indices: Sequence[int]) -> None:
         """The lookup outputs (``lookup`` order) the step delivers gradients for; an
