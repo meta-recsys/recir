@@ -19,19 +19,32 @@ _FOR_CPU = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default
 class SplashAttentionSwapTest(unittest.TestCase):
     def test_swaps_dit_attention(self) -> None:
         gm = swap_sdpa_for_splash(_trace_attention(_make_query()))
-        self.assertIn(_get_splash_target(), _list_call_targets(gm))
+        splash_target = _get_splash_target()
+        splash = next(node for node in gm.graph.nodes if node.target is splash_target)
+        self.assertEqual(
+            splash.args[3], splash_target._schema.arguments[-1].default_value
+        )
         self.assertNotIn(_FOR_CPU, _list_call_targets(gm))
 
-    def test_sharded_flag_is_keyword_only(self) -> None:
+    def test_shard_mode_is_keyword_only_and_reaches_splash(self) -> None:
         signature = inspect.signature(swap_sdpa_for_splash)
         self.assertIs(
-            signature.parameters["sharded"].kind, inspect.Parameter.KEYWORD_ONLY
+            signature.parameters["shard_mode"].kind, inspect.Parameter.KEYWORD_ONLY
         )
-        gm = swap_sdpa_for_splash(_trace_attention(_make_query()), sharded=True)
-        splash = next(
-            node for node in gm.graph.nodes if node.target is _get_splash_target()
-        )
-        self.assertIs(splash.args[3], True)
+        for shard_mode in ("none", "batch", "head"):
+            with self.subTest(shard_mode=shard_mode):
+                gm = swap_sdpa_for_splash(
+                    _trace_attention(_make_query()), shard_mode=shard_mode
+                )
+                splash_target = _get_splash_target()
+                splash = next(
+                    node for node in gm.graph.nodes if node.target is splash_target
+                )
+                self.assertEqual(splash.args[3], shard_mode)
+
+    def test_rejects_unknown_shard_mode(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown shard_mode"):
+            swap_sdpa_for_splash(_trace_attention(_make_query()), shard_mode="nonsense")
 
     def test_skips_single_head_attention(self) -> None:
         gm = _trace_two_attention_calls(_make_query(), _make_query(num_heads=1))

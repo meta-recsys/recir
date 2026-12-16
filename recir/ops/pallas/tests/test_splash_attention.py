@@ -81,6 +81,40 @@ class SplashAttentionParityTest(unittest.TestCase):
         max_diff = float(jnp.max(jnp.abs(out.astype(jnp.float32) - ref)))
         self.assertLess(max_diff, 2e-2, f"max abs diff {max_diff}")
 
+    def test_head_slice_matches_unsharded_slice(self) -> None:
+        # The property head-parallel TP relies on: running the kernel on a SLICE of
+        # the heads reproduces the matching slice of the whole-head run. Inside the
+        # TP shard_map the kernel gets exactly this -- the local heads and nothing
+        # else -- and sizes both its grid and its mask from them.
+        batch, heads, seq, head_dim = 1, 4, 512, 128
+        shards = 2
+        per_shard = heads // shards
+        key_q, key_k, key_v = jax.random.split(jax.random.PRNGKey(2), 3)
+        q = jax.random.normal(key_q, (batch, heads, seq, head_dim), jnp.float32)
+        k = jax.random.normal(key_k, (batch, heads, seq, head_dim), jnp.float32)
+        v = jax.random.normal(key_v, (batch, heads, seq, head_dim), jnp.float32)
+
+        whole = splash_attention(q, k, v, block_q=128, block_kv=128, interpret=True)
+
+        pieces = []
+        for shard in range(shards):
+            lo, hi = shard * per_shard, (shard + 1) * per_shard
+            pieces.append(
+                splash_attention(
+                    q[:, lo:hi],
+                    k[:, lo:hi],
+                    v[:, lo:hi],
+                    block_q=128,
+                    block_kv=128,
+                    interpret=True,
+                )
+            )
+        stitched = jnp.concatenate(pieces, axis=1)
+
+        self.assertEqual(stitched.shape, whole.shape)
+        max_diff = float(jnp.max(jnp.abs(stitched - whole)))
+        self.assertLess(max_diff, 1e-5, f"max abs diff {max_diff}")
+
     def test_rejects_unknown_mask(self) -> None:
         q = jnp.zeros((1, 4, 512, 128), jnp.float32)
         with self.assertRaises(ValueError):

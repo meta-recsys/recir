@@ -43,7 +43,9 @@ class SplashAttentionLoweringTest(unittest.TestCase):
             patch.object(jax, "shard_map", wraps=jax.shard_map) as shard_map,
         ):
             output = jax.jit(
-                lambda x: jsplash_attention._lower_splash_attention(x, x, x, True)
+                lambda x: jsplash_attention._lower_splash_attention(
+                    x, x, x, shard_mode="head"
+                )
             )(q)
         shard_map.assert_not_called()
         self.assertTrue(bool(jnp.all(output == 2)))
@@ -203,7 +205,9 @@ class SplashAttentionLoweringTest(unittest.TestCase):
         # The outer map gives each device one example and all four heads.
         q = jnp.zeros((num_ranks, 4, 1, 1))
         run_on_local_batch = jax.shard_map(
-            lambda x: jsplash_attention._lower_splash_attention(x, x, x, True),
+            lambda x: jsplash_attention._lower_splash_attention(
+                x, x, x, shard_mode="head"
+            ),
             mesh=mesh,
             in_specs=batch_spec,
             out_specs=batch_spec,
@@ -225,6 +229,78 @@ class SplashAttentionLoweringTest(unittest.TestCase):
             output = run_on_local_batch(q)
         shard_map.assert_not_called()
         self.assertTrue(bool(jnp.all(output == 1)))
+
+    def test_gspmd_head_mode_keeps_batch_and_shards_heads(self) -> None:
+        def encode_local_head_count(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> jax.Array:
+            # Q/K/V and output: [batch, heads, sequence, head dimension].
+            return q + q.shape[1]
+
+        mesh = Mesh(jax.devices(), axis_names=("torch_dist",))
+        head_sharding = NamedSharding(mesh, PartitionSpec(None, "torch_dist"))
+        # Both shards get two examples, two heads, one token and one value per head.
+        q = jax.device_put(jnp.zeros((2, 4, 1, 1)), head_sharding)
+        with (
+            gspmd_mesh_context(
+                mesh=mesh,
+                batch_axis_resource="torch_dist",
+                fsdp_axis_size=2,
+                hybrid_fsdp=False,
+            ),
+            patch.object(
+                jsplash_attention, "_run_splash_kernel", encode_local_head_count
+            ),
+        ):
+            output = jax.jit(
+                lambda x: jsplash_attention._lower_splash_attention(
+                    x, x, x, shard_mode="head"
+                )
+            )(q)
+        self.assertTrue(bool(jnp.all(output == 2)))
+        self.assertEqual(
+            [shard.data.shape for shard in output.addressable_shards],
+            [(2, 2, 1, 1), (2, 2, 1, 1)],
+        )
+
+    def test_shards_broadcast_heads_without_splitting_the_batch(self) -> None:
+        """Broadcast singleton heads, e.g. [2,1,1,1], before splitting four heads."""
+        mesh = Mesh(jax.devices("cpu")[:2], axis_names=("torch_dist",))
+        # [batch=2, heads=4 (or 1), sequence=1, head dimension=1]. Distinct
+        # values per row/head expose a transpose or reordering in the result.
+        full = jnp.arange(8, dtype=jnp.float32).reshape((2, 4, 1, 1))
+        singleton = jnp.array([10.0, 20.0]).reshape((2, 1, 1, 1))
+        with (
+            gspmd_mesh_context(
+                mesh=mesh,
+                batch_axis_resource="torch_dist",
+                fsdp_axis_size=2,
+                hybrid_fsdp=False,
+            ),
+            patch.object(
+                jsplash_attention, "_run_splash_kernel", self._encode_broadcast_shard
+            ),
+        ):
+            lower = jax.jit(
+                lambda q, k, v: jsplash_attention._lower_splash_attention(
+                    q=q, k=k, v=v, shard_mode="head"
+                )
+            )
+            for label, q, k, v in (
+                ("kv", full, singleton, singleton),
+                ("q", singleton, full, full),
+            ):
+                with self.subTest(operand=label):
+                    output = lower(q=q, k=k, v=v)
+                    self.assertEqual(output.shape, (2, 4, 1, 1))
+                    self.assertEqual(
+                        [shard.data.shape for shard in output.addressable_shards],
+                        [(2, 2, 1, 1), (2, 2, 1, 1)],
+                    )
+                    self.assertTrue(bool(jnp.array_equal(output, q + k + v + 2)))
+            # Singleton K/V normalize to three heads, which still cannot be split.
+            with self.assertRaisesRegex(ValueError, "divisible"):
+                lower(q=full[:, :3], k=singleton, v=singleton)
 
     def _check_gspmd_batch_shards(self, *, num_ranks: int) -> None:
         """Check that GSPMD wraps Splash and uses only the selected CPU devices."""
