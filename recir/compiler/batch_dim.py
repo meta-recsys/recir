@@ -540,7 +540,8 @@ def _reduce_passthrough(node: fx.Node, input_batch_dim: int) -> Optional[int]:
     if len(node.args) < 2:
         return None
     dims_arg = node.args[1]
-    if not isinstance(dims_arg, (list, tuple)):
+    # For sum and mean, an empty dim list reduces all axes, even with keepdim.
+    if not isinstance(dims_arg, (list, tuple)) or not dims_arg:
         return None
     # Locate the input tensor (first positional arg) and use its ndim to
     # normalise negative reduce dims.
