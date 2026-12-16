@@ -469,6 +469,11 @@ class GSPMDParallel(ParallelMode):
         fsdp_axis_size: Number of devices in each FSDP group. The default uses
             every device. A smaller value creates multi-host or host-local FSDP
             groups and replicates their state across the remaining data axis.
+        shard_batch: Shard the batch across the GSPMD mesh (default). Set False
+            to replicate the batch at graph inputs and boundaries while in-graph
+            sharding constraints partition compute. This does not change the
+            batch-input role used by graph surgery or donation. Replicated
+            batches are supported only with one process.
     """
 
     def __init__(
@@ -486,6 +491,7 @@ class GSPMDParallel(ParallelMode):
         ] = None,
         fsdp_sharded_optimizer_state_keys: Optional[Sequence[str]] = None,
         fsdp_axis_size: Optional[int] = None,
+        shard_batch: bool = True,
     ) -> None:
         self.parallel_style = parallel_style
         self.input_batch_dim = input_batch_dim
@@ -543,6 +549,7 @@ class GSPMDParallel(ParallelMode):
         self._optimizer_state_only_sharded_keys: frozenset[tuple[str, str]] = (
             frozenset()
         )
+        self.shard_batch = shard_batch
         self._process_mesh: Optional[DeviceMesh] = None
 
     @property
@@ -576,6 +583,25 @@ class GSPMDParallel(ParallelMode):
         import jax  # @manual
 
         return jax.process_count()
+
+    def resolve_trace_batch_ratio(self) -> int:
+        """Resolve the multiplier from each process's batch size to the traced size.
+
+        Returns:
+            int: Number of processes for sharded batches, or one for replication.
+
+        Raises:
+            ValueError: If replicated batches are requested across processes.
+        """
+        num_processes = self.num_processes
+        if self.shard_batch:
+            return num_processes
+        if num_processes > 1:
+            raise ValueError(
+                "GSPMDParallel(shard_batch=False) requires a single process; "
+                f"got num_processes={num_processes}"
+            )
+        return 1
 
     @property
     def fsdp_axis_size(self) -> int:
