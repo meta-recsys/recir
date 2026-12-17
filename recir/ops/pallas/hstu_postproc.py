@@ -40,6 +40,12 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _ROWS = 2048
+# Row sub-blocks per tile of the projection kernels. At 404k rows x 512 on v7x
+# (one DLRMv3 core) the forward is fastest in 4 (2: 0.846 ms, 4: 0.805; with
+# SiLU 0.983 -> 0.947) and the backward, whose weight-gradient matmuls then take
+# the whole tile, in 1 (2: 2.406 ms, 1: 2.146; with SiLU 2.515 -> 2.475).
+_PROJ_FWD_CHUNKS = 4
+_PROJ_BWD_CHUNKS = 1
 _LANES = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
@@ -698,7 +704,7 @@ def hstu_postproc_proj_fwd(
     keep_prob: float,
     row0: Any = 0,
     rows: int = _ROWS,
-    chunks: int = 2,
+    chunks: int = _PROJ_FWD_CHUNKS,
     silu: bool = True,
     interpret: bool = False,
 ) -> Any:
@@ -769,7 +775,7 @@ def hstu_postproc_proj_bwd(
     keep_prob: float,
     row0: Any = 0,
     rows: int = _ROWS,
-    chunks: int = 2,
+    chunks: int = _PROJ_BWD_CHUNKS,
     silu: bool = True,
     interpret: bool = False,
 ) -> tuple[Any, Any, Any, Any, Any]:
