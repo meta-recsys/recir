@@ -93,6 +93,7 @@ class CheckpointLayersTest(unittest.TestCase):
         for salt, layer in enumerate(uncheckpointed._stu_layers):
             assert isinstance(layer, STULayer)
             layer.forward = lambda *a, layer=layer, salt=salt, **kw: (
+                # pyrefly: ignore [bad-argument-type]
                 recompute._train_forward(layer, salt, _SEED, *a, **kw)
             )
 
