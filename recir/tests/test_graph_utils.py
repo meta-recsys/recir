@@ -43,4 +43,5 @@ class GraphUtilsTest(DTensorTestBase):
 
 if __name__ == "__main__":
     if False:
+        # pyrefly: ignore [unreachable]
         run_tests()
