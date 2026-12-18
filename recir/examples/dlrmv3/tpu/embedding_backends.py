@@ -12,7 +12,10 @@ sizes that the token-budget layout makes known up front.
 
   tpu       (default) tables are parameters inside the GSPMD program, row-wise
             sharded over all chips (ring-shift lookup) and trained by a second
-            optimizer compiled into the same graph.
+            optimizer compiled into the same graph. ``sparsecore_tables``
+            moves tables onto the TPUs' SparseCores instead: looked up and
+            trained (row-wise Adagrad) there, by a device-resident graph break
+            around the compiled step.
   cpu       torchrec DMP on host CPU over gloo with an eager graph-break lookup
             and FBGEMM-fused sparse optimizer; for debugging without TPUs.
 """
@@ -55,6 +58,7 @@ def build_embedding_backend(
     tables: Dict[str, EmbeddingConfig],
     *,
     on_device_init: bool = True,
+    sparsecore_tables: str = "",
 ) -> EmbeddingBackend:
     if name not in BACKENDS:
         raise ValueError(f"unknown embedding backend {name!r}; use one of {BACKENDS}")
@@ -68,6 +72,7 @@ def build_embedding_backend(
             for t in tables
         },
         on_device_init=on_device_init,
+        sparsecore_tables=sparsecore_tables,
     )
 
 
