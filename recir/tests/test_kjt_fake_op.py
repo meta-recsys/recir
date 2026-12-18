@@ -37,6 +37,7 @@ import torch
 from functorch import make_fx
 from recir.ops.fake.kjt import (
     _register_kjt_split_op,
+    kjt_slice_embedding_bag,
     patch_ebc_for_tracing,
     patch_ec_for_tracing,
 )
@@ -673,6 +674,133 @@ class PatchEbcForTracingTest(unittest.TestCase):
 
         with self.assertRaisesRegex(NotImplementedError, "inverse-index"):
             ebc(features)
+
+    def test_kjt_slice_embedding_bag_parity_cpu(self) -> None:
+        _register_kjt_split_op()
+        device = torch.device("cpu")
+        # 3 keys, stride=4; includes empty bags, duplicates, and an all-empty key.
+        lengths = torch.tensor(
+            [2, 0, 3, 1, 0, 2, 2, 0, 0, 0, 0, 0],
+            dtype=torch.int64,
+            device=device,
+        )
+        values = torch.tensor(
+            [3, 3, 7, 1, 15, 0, 5, 5, 2, 9],
+            dtype=torch.int64,
+            device=device,
+        )
+        global_offsets = torch.cat((lengths.new_zeros((1,)), lengths)).cumsum(0)
+        num_keys = 3
+        stride = 4
+        for dtype, dim, tol in (
+            (torch.float32, 192, 1e-5),
+            (torch.float16, 13, 2e-3),
+            (torch.bfloat16, 13, 2e-2),
+        ):
+            torch.manual_seed(42)
+            weights = torch.rand(values.shape[0], dtype=torch.float32, device=device)
+            for mode, mode_str in ((0, "sum"), (1, "mean")):
+                for weighted in (False, True):
+                    if weighted and mode != 0:
+                        continue
+                    for key_idx in range(num_keys):
+                        w_ref = torch.randn(
+                            20, dim, dtype=dtype, device=device, requires_grad=True
+                        )
+                        w_got = w_ref.detach().clone().requires_grad_(True)
+                        sw_ref = (
+                            weights.clone().requires_grad_(True) if weighted else None
+                        )
+                        sw_got = (
+                            weights.clone().requires_grad_(True) if weighted else None
+                        )
+                        s = int(global_offsets[key_idx * stride].item())
+                        e = int(global_offsets[(key_idx + 1) * stride].item())
+                        loc_off = (
+                            global_offsets[
+                                key_idx * stride : (key_idx + 1) * stride + 1
+                            ]
+                            - s
+                        )
+                        ref = torch.nn.functional.embedding_bag(
+                            values[s:e],
+                            w_ref.float(),
+                            loc_off,
+                            mode=mode_str,
+                            per_sample_weights=(
+                                sw_ref[s:e] if sw_ref is not None else None
+                            ),
+                            include_last_offset=True,
+                        ).to(dtype)
+                        got = torch.ops.recir_torchrec.kjt_slice_embedding_bag(
+                            w_got,
+                            values,
+                            lengths,
+                            key_idx,
+                            num_keys,
+                            mode,
+                            sw_got,
+                        )
+                        grad_out = torch.randn_like(ref)
+                        ref.backward(grad_out)
+                        got.backward(grad_out)
+                        torch.testing.assert_close(got, ref, atol=tol, rtol=tol)
+                        torch.testing.assert_close(
+                            w_got.grad, w_ref.grad, atol=tol, rtol=tol
+                        )
+                        if sw_got is not None and sw_ref is not None:
+                            torch.testing.assert_close(
+                                sw_got.grad, sw_ref.grad, atol=tol, rtol=tol
+                            )
+
+    def test_kjt_slice_embedding_bag_symbolic_trace_and_dynamic_reuse(self) -> None:
+        _register_kjt_split_op()
+
+        def fn(w: torch.Tensor, v: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+            return torch.ops.recir_torchrec.kjt_slice_embedding_bag(
+                w, v, lengths, 1, 2, 0, None
+            )
+
+        w = torch.randn(16, 8)
+        v1 = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        l1 = torch.tensor([1, 0, 1, 2, 0, 0], dtype=torch.int64)
+        gm = make_fx(fn, tracing_mode="symbolic")(w, v1, l1)
+
+        # Reuse the traced graph with a different batch size (stride=2 instead of 3).
+        v2 = torch.tensor([0, 5, 7], dtype=torch.int64)
+        l2 = torch.tensor([1, 0, 1, 1], dtype=torch.int64)
+        torch.testing.assert_close(gm(w, v2, l2), fn(w, v2, l2))
+
+    def test_kjt_slice_embedding_bag_zero_stride_and_func_grad(self) -> None:
+        _register_kjt_split_op()
+        w = torch.randn(10, 6, requires_grad=True)
+        empty_v = torch.empty(0, dtype=torch.int64)
+        empty_l = torch.empty(0, dtype=torch.int64)
+        empty_out = torch.ops.recir_torchrec.kjt_slice_embedding_bag(
+            w, empty_v, empty_l, 0, 2, 0, None
+        )
+        self.assertEqual(tuple(empty_out.shape), (0, 6))
+
+        def loss_fn(
+            weight: torch.Tensor, values: torch.Tensor, lengths: torch.Tensor
+        ) -> torch.Tensor:
+            return (
+                kjt_slice_embedding_bag(weight, values, lengths, 1, 2, 1, None)
+                .square()
+                .sum()
+            )
+
+        grad_fn = torch.func.grad(loss_fn)
+        v = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int64)
+        lengths = torch.tensor([2, 0, 1, 2], dtype=torch.int64)
+        fake_mode, fake_args = _dynamic_fake_args("slice_eb", (w.detach(), v, lengths))
+        with fake_mode:
+            gm = make_fx(grad_fn, tracing_mode="fake", _allow_non_fake_inputs=False)(
+                *fake_args
+            )
+        torch.testing.assert_close(
+            gm(w.detach(), v, lengths), grad_fn(w.detach(), v, lengths)
+        )
 
 
 if __name__ == "__main__":

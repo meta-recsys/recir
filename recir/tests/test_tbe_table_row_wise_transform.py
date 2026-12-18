@@ -12,19 +12,24 @@ Each rank keeps its row block of every table, runs the transform's inner
 rewrite, joint trace and routing, and executes one training step. Outputs and
 updated rows are checked against TorchRec's EBCs trained with row-wise Adagrad
 on the global batch. Each process group's members must issue the same
-collectives.
+collectives, and every floating-point collective must move FP32. A forward-only
+graph then looks the tables up through the training groups, on the step's
+batch sizes reversed across ranks.
 """
 
 import os
 import tempfile
 import unittest
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
+import recir.embedding.tbe.ops as tbe_ops
 import torch
 import torch.distributed as dist
+import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
 from recir.distributed.sharding_plan import (
@@ -184,6 +189,43 @@ def _batch(
     return *inputs, torch.randn(batch, width, generator=generator)
 
 
+def _floating_collective_dtypes(gm: fx.GraphModule) -> set[torch.dtype]:
+    """The dtypes of the floating-point tensors that ``gm``'s functional
+    collectives return."""
+    return {
+        node.meta["val"].dtype
+        for node in gm.graph.nodes
+        if getattr(node.target, "namespace", None) == "_c10d_functional"
+        and isinstance(node.meta.get("val"), torch.Tensor)
+        and node.meta["val"].is_floating_point()
+    }
+
+
+def _functional_forward(
+    model: nn.Module, fqns: tuple[str, ...]
+) -> Callable[..., torch.Tensor]:
+    """``model``'s forward taking its tables first, as a trace lifts them."""
+
+    def forward(*args: torch.Tensor) -> torch.Tensor:
+        return torch.func.functional_call(
+            model, dict(zip(fqns, args[: len(fqns)])), args[len(fqns) :]
+        )
+
+    return forward
+
+
+def _gathered_tables(
+    model: nn.Module, fqns: tuple[str, ...]
+) -> dict[str, torch.Tensor]:
+    """Each table whole, from every rank's row block of it, in FP32."""
+    tables = {}
+    for fqn in fqns:
+        blocks = [torch.empty(0)] * _WORLD_SIZE
+        dist.all_gather_object(blocks, model.get_parameter(fqn).detach().float())
+        tables[fqn] = torch.cat(blocks)
+    return tables
+
+
 def _shard(model: nn.Module, plan: EmbeddingShardingPlan, rank: int) -> dict[str, int]:
     """Keep ``rank``'s row block of every table; return each table's rows."""
     rows = {}
@@ -209,6 +251,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         tables: _Tables,
         weighted_tables: _Tables,
         two_nodes: bool,
+        dtype: torch.dtype,
     ) -> None:
         # A file store rather than `MASTER_PORT`: ports picked per test can
         # collide when tpx runs tests in parallel.
@@ -221,7 +264,9 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         )
         try:
             for step, sizes in enumerate(_BATCH_SIZES):
-                cls._check_step(rank, step, sizes, tables, weighted_tables, two_nodes)
+                cls._check_step(
+                    rank, step, sizes, tables, weighted_tables, two_nodes, dtype
+                )
         finally:
             dist.destroy_process_group()
 
@@ -234,23 +279,23 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         tables: _Tables,
         weighted_tables: _Tables,
         two_nodes: bool,
+        dtype: torch.dtype,
     ) -> None:
         test = unittest.TestCase()
         torch.manual_seed(0)
         reference = _Model(tables, weighted_tables)
-        model = _Model(tables, weighted_tables)
-        reference.load_state_dict(model.state_dict())
+        model = _Model(tables, weighted_tables).to(dtype)
+        # The reference pools the same rows in FP32, as DMP does.
+        reference.load_state_dict(
+            {name: value.float() for name, value in model.state_dict().items()}
+        )
         plan = _plan(model, tables | weighted_tables)
         num_rows = _shard(model, plan, rank)
         test.assertEqual(patch_ebc_for_tracing(model), 1 + bool(weighted_tables))
         fqns = tuple(name for name, _ in model.named_parameters())
         weights = tuple(parameter for _, parameter in model.named_parameters())
         *inputs, coefficients = _batch(rank, sizes, step, tables, weighted_tables)
-
-        def forward(*args: torch.Tensor) -> torch.Tensor:
-            return torch.func.functional_call(
-                model, dict(zip(fqns, args[: len(fqns)])), args[len(fqns) :]
-            )
+        forward = _functional_forward(model, fqns)
 
         def train_step(*args: torch.Tensor) -> torch.Tensor:
             output = gm(*args[:-1])
@@ -283,6 +328,9 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
             )(*weights, *inputs, coefficients)
         transform.finalize_compiled_graph(joint)
 
+        # Partial sums and their gradients travel in FP32 whatever the tables'
+        # dtype.
+        test.assertEqual(_floating_collective_dtypes(joint), {torch.float32})
         # Every rank, on a placeholder where it holds no rows, issues the same
         # collectives as the other members of each process group.
         issued = issued_collectives([joint]).by_ranks()
@@ -322,17 +370,96 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         message = f"rank {rank} batch sizes {sizes}"
         torch.testing.assert_close(output, expected[rank], msg=message)
         parameters = dict(model.named_parameters())
+        # Updated FP16 rows round to FP16.
+        tolerance = 2e-3 if dtype == torch.float16 else 1e-5
         for fqn, trained in reference.named_parameters():
             first_row, block_rows = row_block(
                 trained.shape[0], plan.row_ranks(fqn, _WORLD_SIZE), rank
             )
             torch.testing.assert_close(
-                parameters[fqn].detach(),
+                parameters[fqn].detach().float(),
                 trained.detach()[first_row : first_row + block_rows],
-                atol=1e-5,
-                rtol=1e-5,
+                atol=tolerance,
+                rtol=tolerance,
                 msg=f"{message}, {fqn}",
             )
+        cls._check_forward_only_graph(
+            rank,
+            tuple(reversed(sizes)),
+            model,
+            fqns,
+            transform,
+            tables,
+            weighted_tables,
+        )
+
+    @classmethod
+    def _check_forward_only_graph(
+        cls,
+        rank: int,
+        sizes: tuple[int, ...],
+        model: nn.Module,
+        fqns: tuple[str, ...],
+        training: TBESparseEmbeddingTransform,
+        tables: _Tables,
+        weighted_tables: _Tables,
+    ) -> None:
+        """A forward-only graph looks the tables up through the training groups:
+        it reads the updated rows, pools them in FP32 and keeps no autograd
+        contexts."""
+        test = unittest.TestCase()
+        # The tables, which now view the training groups' storage.
+        weights = tuple(model.get_parameter(fqn) for fqn in fqns)
+        *inputs, _coefficients = _batch(
+            rank, sizes, len(_BATCH_SIZES), tables, weighted_tables
+        )
+        gm = make_fx(
+            _functional_forward(model, fqns),
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )(*weights, *inputs)
+        transform = TBESparseEmbeddingTransform(
+            set(fqns),
+            training.mesh,
+            model,
+            embedding_plan=training.embedding_plan,
+            num_embeddings_map=training.num_embeddings_map,
+            stochastic_rounding=False,
+        )
+        transform.prepare_after_shard(model, ())
+        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
+            OrderedDict({"": (model, (), {})})
+        )
+        transform.select_forward_root_fqns(called)
+
+        def eval_step(*args: torch.Tensor) -> torch.Tensor:
+            with torch.no_grad():
+                return gm(*args)
+
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            transform.transform_graph(gm, called)
+            joint = make_fx(
+                eval_step, tracing_mode="fake", _allow_non_fake_inputs=True
+            )(*weights, *inputs)
+        transform.finalize_compiled_graph(joint)
+
+        test.assertEqual(_floating_collective_dtypes(joint), {torch.float32})
+        # The rows training left, which `trained` pools in FP32.
+        trained = _Model(tables, weighted_tables)
+        trained.load_state_dict(_gathered_tables(model, fqns))
+        contexts = len(tbe_ops._TBE_CONTEXTS)
+        output = joint(*weights, *inputs)
+        test.assertEqual(len(tbe_ops._TBE_CONTEXTS), contexts)
+        torch.testing.assert_close(
+            output,
+            trained(*inputs).detach(),
+            atol=1e-6,
+            rtol=1e-6,
+            msg=f"forward-only, rank {rank} batch sizes {sizes}",
+        )
 
     @classmethod
     def _run_subworld_rejection(
@@ -386,6 +513,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                 tables=_TWO_NODE_TABLES,
                 weighted_tables={},
                 two_nodes=True,
+                dtype=torch.float32,
             )
 
     @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
@@ -398,6 +526,20 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                 tables=_TWO_NODE_TABLES,
                 weighted_tables=_WEIGHTED_TWO_NODE_TABLES,
                 two_nodes=True,
+                dtype=torch.float32,
+            )
+
+    @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
+    def test_fp16_step_matches_torchrec_on_the_global_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            self._run_multi_process_test(
+                callable=self._run,
+                world_size=_WORLD_SIZE,
+                store_path=os.path.join(directory, "store"),
+                tables=_TWO_NODE_TABLES,
+                weighted_tables=_WEIGHTED_TWO_NODE_TABLES,
+                two_nodes=True,
+                dtype=torch.float16,
             )
 
     @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
@@ -412,4 +554,5 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                 tables=_ROW_WISE_TABLES,
                 weighted_tables={},
                 two_nodes=False,
+                dtype=torch.float32,
             )

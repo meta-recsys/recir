@@ -43,10 +43,11 @@ EBC contract:
 import logging
 import types
 from collections.abc import Callable
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torchrec.modules.embedding_modules import (
     EmbeddingBagCollection,
     EmbeddingCollection,
@@ -168,6 +169,314 @@ def _register_kjt_split_op() -> None:
     split_bags.register_autograd(
         _split_backward,
         setup_context=_setup_split_context,
+    )
+
+    slice_eb = torch.library.custom_op(
+        "recir_torchrec::kjt_slice_embedding_bag", mutates_args=()
+    )(_kjt_slice_embedding_bag_impl)
+    slice_eb.register_fake(_kjt_slice_embedding_bag_fake)
+    slice_eb_bwd = torch.library.custom_op(
+        "recir_torchrec::kjt_slice_embedding_bag_backward",
+        mutates_args=(),
+        schema=(
+            "(Tensor grad_out, Tensor weight, Tensor values, "
+            "Tensor lengths, int key_index, int num_keys, int mode, "
+            "Tensor? per_sample_weights, bool needs_sample_weight_grad) "
+            "-> (Tensor, Tensor?)"
+        ),
+    )(_kjt_slice_embedding_bag_backward_impl)
+    slice_eb_bwd.register_fake(_kjt_slice_embedding_bag_backward_fake)
+    slice_eb.register_autograd(
+        _kjt_slice_embedding_bag_autograd_bwd,
+        setup_context=_setup_kjt_slice_eb_context,
+    )
+
+
+def _validate_kjt_slice_eb_args(
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    values: torch.Tensor,
+    per_sample_weights: Optional[torch.Tensor],
+) -> None:
+    if mode not in (0, 1):
+        raise ValueError(
+            f"kjt_slice_embedding_bag supports sum(0) or mean(1), got {mode}"
+        )
+    if num_keys <= 0 or not (0 <= key_index < num_keys):
+        raise ValueError(f"Invalid key_index={key_index} for num_keys={num_keys}")
+    if lengths.dim() != 1:
+        raise ValueError(
+            f"kjt_slice_embedding_bag requires 1-D lengths, got {lengths.dim()}-D"
+        )
+    if per_sample_weights is not None and mode != 0:
+        raise ValueError(
+            "kjt_slice_embedding_bag supports per_sample_weights with sum(0) mode only"
+        )
+    if per_sample_weights is not None and per_sample_weights.shape != values.shape:
+        raise ValueError(
+            "kjt_slice_embedding_bag per_sample_weights must match values shape"
+        )
+
+
+def _slice_key(
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    per_sample_weights: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int, int]:
+    """Slice one feature's values, local offsets, and optional weights from a
+    flat KJT for the non-TBE fallback path (TBE consumes flat KJTs directly)."""
+    stride = lengths.shape[0] // num_keys
+    global_offsets = torch.cat((lengths.new_zeros((1,)), lengths)).cumsum(dim=0)
+    base_bag = key_index * stride
+    # Citrine C6: fallback non-TBE slice; sharded GPU training lowers to FBGEMM TBE.
+    bounds = global_offsets.index_select(
+        0,
+        torch.tensor(
+            [base_bag, base_bag + stride], dtype=torch.int64, device=lengths.device
+        ),
+    )
+    start, end = (int(v) for v in bounds.to("cpu").tolist())
+    local_offsets = global_offsets[base_bag : base_bag + stride + 1] - start
+    local_weights = (
+        per_sample_weights[start:end].float()
+        if per_sample_weights is not None
+        else None
+    )
+    return values[start:end], local_offsets, local_weights, start, end
+
+
+def _kjt_slice_embedding_bag_impl(
+    weight: torch.Tensor,
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    per_sample_weights: Optional[torch.Tensor],
+) -> torch.Tensor:
+    _validate_kjt_slice_eb_args(
+        lengths, key_index, num_keys, mode, values, per_sample_weights
+    )
+    if lengths.shape[0] % num_keys != 0:
+        raise ValueError(
+            "kjt_slice_embedding_bag lengths must be divisible by num_keys"
+        )
+    stride = lengths.shape[0] // num_keys
+    dim = weight.shape[1]
+    if stride == 0 or dim == 0:
+        return weight.new_empty((stride, dim))
+
+    local_values, local_offsets, local_weights, _, _ = _slice_key(
+        values, lengths, key_index, num_keys, per_sample_weights
+    )
+    return F.embedding_bag(
+        local_values,
+        weight.float(),
+        local_offsets,
+        mode="sum" if mode == 0 else "mean",
+        per_sample_weights=local_weights,
+        include_last_offset=True,
+    ).to(weight.dtype)
+
+
+def _kjt_slice_embedding_bag_fake(
+    weight: torch.Tensor,
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    per_sample_weights: Optional[torch.Tensor],
+) -> torch.Tensor:
+    _validate_kjt_slice_eb_args(
+        lengths, key_index, num_keys, mode, values, per_sample_weights
+    )
+    torch._check(
+        lengths.shape[0] % num_keys == 0,
+        lambda: "kjt_slice_embedding_bag lengths must be divisible by num_keys",
+    )
+    return weight.new_empty((lengths.shape[0] // num_keys, weight.shape[1]))
+
+
+def _kjt_slice_embedding_bag_backward_impl(
+    grad_out: torch.Tensor,
+    weight: torch.Tensor,
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    per_sample_weights: Optional[torch.Tensor],
+    needs_sample_weight_grad: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    stride = lengths.shape[0] // num_keys
+    dim = weight.shape[1]
+    need_sw = bool(needs_sample_weight_grad and per_sample_weights is not None)
+    grad_sw = (
+        torch.zeros_like(per_sample_weights)
+        if need_sw and per_sample_weights is not None
+        else None
+    )
+    if stride == 0 or dim == 0:
+        return torch.zeros_like(weight), grad_sw
+
+    local_values, local_offsets, local_weights, start, end = _slice_key(
+        values, lengths, key_index, num_keys, per_sample_weights
+    )
+    w_fp32 = weight.float()
+    g_fp32 = grad_out.float()
+    _, offset2bag, bag_size, max_indices = torch.ops.aten._embedding_bag.default(
+        w_fp32, local_values, local_offsets, False, mode, False, local_weights, True
+    )
+    grad_w = torch.ops.aten._embedding_bag_backward(
+        g_fp32,
+        local_values,
+        local_offsets,
+        offset2bag,
+        bag_size,
+        max_indices,
+        weight.shape[0],
+        False,
+        mode,
+        False,
+        local_weights,
+    )
+    if grad_sw is not None:
+        grad_sw[start:end] = torch.ops.aten._embedding_bag_per_sample_weights_backward(
+            g_fp32, w_fp32, local_values, local_offsets, offset2bag, mode
+        ).to(grad_sw.dtype)
+    return grad_w.to(weight.dtype), grad_sw
+
+
+def _kjt_slice_embedding_bag_backward_fake(
+    grad_out: torch.Tensor,
+    weight: torch.Tensor,
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    per_sample_weights: Optional[torch.Tensor],
+    needs_sample_weight_grad: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    del grad_out, values, lengths, key_index, num_keys, mode
+    grad_sw = (
+        torch.empty_like(per_sample_weights)
+        if needs_sample_weight_grad and per_sample_weights is not None
+        else None
+    )
+    return torch.empty_like(weight), grad_sw
+
+
+def _setup_kjt_slice_eb_context(
+    ctx: Any,
+    inputs: Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+        int,
+        int,
+        Optional[torch.Tensor],
+    ],
+    output: torch.Tensor,
+) -> None:
+    del output
+    weight, values, lengths, key_index, num_keys, mode, per_sample_weights = inputs
+    ctx.save_for_backward(weight, values, lengths, per_sample_weights)
+    ctx.key_index = key_index
+    ctx.num_keys = num_keys
+    ctx.mode = mode
+
+
+def _kjt_slice_embedding_bag_autograd_bwd(
+    ctx: Any,
+    grad_out: torch.Tensor,
+) -> Tuple[
+    Optional[torch.Tensor],
+    None,
+    None,
+    None,
+    None,
+    None,
+    Optional[torch.Tensor],
+]:
+    weight, values, lengths, per_sample_weights = ctx.saved_tensors
+    needs_w = ctx.needs_input_grad[0]
+    needs_sw = bool(
+        len(ctx.needs_input_grad) > 6
+        and ctx.needs_input_grad[6]
+        and per_sample_weights is not None
+    )
+    if not needs_w and not needs_sw:
+        return None, None, None, None, None, None, None
+    with torch.no_grad():
+        grad_w, grad_sw = torch.ops.recir_torchrec.kjt_slice_embedding_bag_backward(
+            grad_out,
+            weight,
+            values,
+            lengths,
+            ctx.key_index,
+            ctx.num_keys,
+            ctx.mode,
+            per_sample_weights,
+            needs_sw,
+        )
+    return (
+        grad_w if needs_w else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        grad_sw if needs_sw else None,
+    )
+
+
+class _KJTSliceEmbeddingBagFunction(torch.autograd.Function):
+    """Autograd wrapper with ``setup_context`` so ``torch.func.grad`` can
+    differentiate through ``kjt_slice_embedding_bag``."""
+
+    @staticmethod
+    def forward(
+        weight: torch.Tensor,
+        values: torch.Tensor,
+        lengths: torch.Tensor,
+        key_index: int,
+        num_keys: int,
+        mode: int,
+        per_sample_weights: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        return torch.ops.recir_torchrec.kjt_slice_embedding_bag(
+            weight, values, lengths, key_index, num_keys, mode, per_sample_weights
+        )
+
+    setup_context = staticmethod(_setup_kjt_slice_eb_context)
+    backward = staticmethod(_kjt_slice_embedding_bag_autograd_bwd)
+
+
+def kjt_slice_embedding_bag(
+    weight: torch.Tensor,
+    values: torch.Tensor,
+    lengths: torch.Tensor,
+    key_index: int,
+    num_keys: int,
+    mode: int,
+    per_sample_weights: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Traceable pooled embedding lookup of feature ``key_index`` directly from
+    a flat KJT's ``(values, lengths, per_sample_weights)``."""
+    _register_kjt_split_op()
+    if torch._C._functorch.peek_interpreter_stack() is not None:
+        return _KJTSliceEmbeddingBagFunction.apply(
+            weight, values, lengths, key_index, num_keys, mode, per_sample_weights
+        )
+    return torch.ops.recir_torchrec.kjt_slice_embedding_bag(
+        weight, values, lengths, key_index, num_keys, mode, per_sample_weights
     )
 
 

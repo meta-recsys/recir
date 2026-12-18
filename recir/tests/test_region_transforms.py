@@ -7,8 +7,11 @@
 
 from __future__ import annotations
 
+import gc
 import unittest
+import weakref
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Any, cast
 
@@ -16,6 +19,10 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from functorch import make_fx
+from recir.compiler.tracing import (
+    _discover_for_region_transforms,
+    _enter_region_transform_contexts,
+)
 from recir.region_transforms import (
     _apply_region_transforms,
     _discover_called_modules,
@@ -699,6 +706,177 @@ class TestApplyRegionTransforms(unittest.TestCase):
                 model.forward.__func__,  # pyre-fixme[16]
                 original_forward_fn,
             )
+
+    def test_trace_keeps_no_parameter_that_a_transform_replaces(self) -> None:
+        """As the TBE transform replaces each table with a view of its group's
+        storage: holding the old tables would double setup memory."""
+        model = SimpleMLP()
+        fake_mode = _make_fake_mode()
+        x = torch.randn(4, 50)
+        called = _discover_called_modules(
+            model, fake_mode, lambda m, inp: m(inp), model, x
+        )
+        freed: list[bool] = []
+
+        class ReplacingTransform(RegionTransform):
+            def transform_graph(
+                self,
+                gm: fx.GraphModule,
+                called_modules: OrderedDict[
+                    str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]
+                ],
+            ) -> None:
+                replaced = weakref.ref(model.net1.weight)
+                model.net1.weight = nn.Parameter(model.net1.weight.detach().clone())
+                gc.collect()
+                freed.append(replaced() is None)
+
+        with ExitStack() as stack:
+            for _fqn, root_mod, fake_args, fake_kwargs in _find_forward_roots(called):
+                stack.enter_context(
+                    _apply_region_transforms(
+                        root_mod,
+                        fake_args,
+                        called,
+                        [ReplacingTransform()],
+                        fake_mode,
+                        fake_kwargs=fake_kwargs,
+                    )
+                )
+
+        self.assertEqual(freed, [True])
+
+
+class _NoOpTransform(RegionTransform):
+    """Leaves the region graph as traced, so its root replays it."""
+
+    def transform_graph(
+        self,
+        gm: fx.GraphModule,
+        called_modules: OrderedDict[
+            str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]
+        ],
+    ) -> None:
+        pass
+
+
+class _Scale(nn.Module):
+    def scaled(self, x: torch.Tensor) -> torch.Tensor:
+        return x * (2.0 if self.training else 3.0)
+
+
+class _ModeDependent(nn.Module):
+    """Dropout, and a training-dependent branch that the model reaches through a
+    method other than forward, so no forward hook sees its call."""
+
+    def __init__(self, dropout: float) -> None:
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+        self.dropout = nn.Dropout(dropout)
+        self.scale = _Scale()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.scale.scaled(self.dropout(self.linear(x)))
+
+
+def _eval_step(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    was_training = model.training
+    model.eval()
+    try:
+        return model(x)
+    finally:
+        model.train(was_training)
+
+
+def _train_step(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    return model(x)
+
+
+class TestRegionTraceModes(unittest.TestCase):
+    def _replayed(
+        self,
+        model: nn.Module,
+        step: Callable[[nn.Module, torch.Tensor], torch.Tensor],
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """``step(model, x)`` with ``model``'s forward roots replaced by their
+        region graphs, traced before the step as recir traces them."""
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+        discovery = _discover_for_region_transforms(
+            transforms, step, (model, x), {}, fake_mode=fake_mode
+        )
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(stack, transforms, discovery, fake_mode)
+            return step(model, x)
+
+    def test_eval_step_traces_its_roots_in_eval_mode(self) -> None:
+        torch.manual_seed(0)
+        model = _ModeDependent(dropout=0.5)
+        x = torch.randn(3, 4)
+        expected = _eval_step(model, x)
+
+        # The region trace runs before the step, with the model in training
+        # mode; in it, dropout is a no-op and the branch takes its eval path.
+        actual = self._replayed(model, _eval_step, x)
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual, 3.0 * model.linear(x))
+        self.assertTrue(all(module.training for module in model.modules()))
+
+    def test_train_graph_discovered_after_an_eval_graph_keeps_training_paths(
+        self,
+    ) -> None:
+        model = _ModeDependent(dropout=0.0)
+        # A module the caller leaves in eval mode stays in it.
+        model.linear.eval()
+        x = torch.randn(3, 4)
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+
+        def eval_step(module: nn.Module, inp: torch.Tensor) -> torch.Tensor:
+            module.eval()
+            return module(inp)
+
+        # Compiling several graphs together discovers every graph before
+        # tracing any.
+        _discover_for_region_transforms(
+            transforms, eval_step, (model, x), {}, fake_mode=fake_mode
+        )
+        train_discovery = _discover_for_region_transforms(
+            transforms, _train_step, (model, x), {}, fake_mode=fake_mode
+        )
+        self.assertEqual(
+            [module.training for module in model.modules()], [True, False, True, True]
+        )
+        assert train_discovery is not None
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(
+                stack, transforms, train_discovery, fake_mode
+            )
+            actual = model(x)
+
+        torch.testing.assert_close(actual, 2.0 * model.linear(x))
+
+    def test_replaced_child_submodule_receives_discovered_eval_mode(self) -> None:
+        """Simulates `localize_mpzch_table` replacing a child submodule between
+        discovery and region tracing."""
+        model = _ModeDependent(dropout=0.0)
+        x = torch.randn(3, 4)
+        fake_mode = _make_fake_mode()
+        transforms: list[RegionTransform] = [_NoOpTransform()]
+        discovery = _discover_for_region_transforms(
+            transforms, _eval_step, (model, x), {}, fake_mode=fake_mode
+        )
+        # Replace child submodule after discovery (new object, same FQN).
+        model.scale = _Scale()
+        assert model.scale.training
+        with ExitStack() as stack:
+            _enter_region_transform_contexts(stack, transforms, discovery, fake_mode)
+            actual = model(x)
+
+        torch.testing.assert_close(actual, 3.0 * model.linear(x))
+        self.assertTrue(model.scale.training)
 
 
 # ---------------------------------------------------------------------------
