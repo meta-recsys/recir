@@ -6,17 +6,21 @@
 
 # pyre-strict
 
+import gc
 import operator
 import unittest
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import recir.embedding.tbe.ops as tbe_ops
 import torch
 import torch.fx as fx
 import torch.nn as nn
+import torch.nn.functional as F
 from functorch import make_fx
 from recir.distributed.sharding_plan import (
     EmbeddingCacheParams,
@@ -24,6 +28,7 @@ from recir.distributed.sharding_plan import (
     EmbeddingShardingType,
 )
 from recir.embedding.tbe.local import LocalTBEGroup
+from recir.embedding.tbe.ops import dedup_sparse_features
 from recir.lowering.partial_lower import _InductorModule, partial_lower
 from recir.ops.fake.kjt import patch_ebc_for_tracing
 from recir.ops.fake.managed_collision import patch_mc_ebc_for_tracing
@@ -33,10 +38,12 @@ from recir.pipeline_strategies import (
     sdd_pipeline_config,
     semi_sync_pipeline_config,
 )
-from recir.region_transforms.tbe_sparse_embedding import (
+from recir.region_transforms.tbe.graph_rewrites import (
+    _fused_unpooled_output_dtype,
     _LookupSite,
-    TBESparseEmbeddingTransform,
 )
+from recir.region_transforms.tbe_sparse_embedding import TBESparseEmbeddingTransform
+from recir.utils.graph import node_argument, pure_dtype_cast_target
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed import ProcessGroup
@@ -46,8 +53,15 @@ from torch.fx.experimental.symbolic_shapes import (
     ShapeEnv,
     StatelessSymbolicContext,
 )
-from torchrec.modules.embedding_configs import EmbeddingBagConfig, PoolingType
-from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.modules.embedding_configs import (
+    EmbeddingBagConfig,
+    EmbeddingConfig,
+    PoolingType,
+)
+from torchrec.modules.embedding_modules import (
+    EmbeddingBagCollection,
+    EmbeddingCollection,
+)
 from torchrec.modules.hash_mc_evictions import (
     HashZchEvictionConfig,
     HashZchEvictionPolicyName,
@@ -72,6 +86,23 @@ class _OneTableBagModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.table = nn.Embedding(8, 4)
+
+
+class _BagConsumersModel(nn.Module):
+    """One bare pooled lookup, which an FP16 op reads directly and a
+    conversion to FP32 reads too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.table = nn.Embedding(8, 4)
+
+    def forward(
+        self, ids: torch.Tensor, offsets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pooled = torch.nn.functional.embedding_bag(
+            ids, self.table.weight, offsets, mode="sum", include_last_offset=True
+        )
+        return pooled * 2, pooled.float()
 
 
 class _SharedTableBagModel(nn.Module):
@@ -194,6 +225,40 @@ def _embedding_graph(model: _TwoTableModel) -> fx.GraphModule:
     return fx.GraphModule(model, graph)
 
 
+def _packed_ec_graph(model: _TwoTableModel, dtype: torch.dtype) -> fx.GraphModule:
+    """Lookups of both tables as a packed EC traces them: of the unique IDs of a
+    `recir::dedup_sparse_features`, with the rows cast to ``dtype``."""
+    rows = (model.table_0.num_embeddings, model.table_1.num_embeddings)
+
+    def forward(
+        weight_0: torch.Tensor,
+        weight_1: torch.Tensor,
+        indices_0: torch.Tensor,
+        indices_1: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        # Every dedup comes before the group's first lookup.
+        unique = [
+            dedup_sparse_features(
+                torch.scalar_tensor(ids.shape[0], dtype=torch.int64).reshape(1),
+                ids,
+                torch.tensor([0, table_rows]),
+                torch.tensor([0, 1]),
+            )[1]
+            for ids, table_rows in zip((indices_0, indices_1), rows)
+        ]
+        return tuple(
+            torch.ops.aten.embedding.default(weight, ids).to(dtype)
+            for weight, ids in zip((weight_0, weight_1), unique)
+        )
+
+    return make_fx(forward, tracing_mode="symbolic")(
+        model.table_0.weight,
+        model.table_1.weight,
+        torch.tensor([1, 3], dtype=torch.int64),
+        torch.tensor([0, 2, 5], dtype=torch.int64),
+    )
+
+
 def _keyword_embedding_bag_graph(model: _OneTableBagModel) -> fx.GraphModule:
     graph = fx.Graph()
     weight = graph.placeholder("weight")
@@ -254,11 +319,17 @@ def _two_bag_graph(model: _TwoTableModel, shared_offsets: bool) -> fx.GraphModul
 
 
 def _apply_tbe_transform(
-    model: nn.Module, gm: fx.GraphModule, fqns: set[str], **kwargs: Any
+    model: nn.Module,
+    gm: fx.GraphModule,
+    fqns: set[str],
+    *,
+    world_size: int = 1,
+    **kwargs: Any,
 ) -> TBESparseEmbeddingTransform:
-    """Apply the TBE transform to ``gm``, a trace of ``model``, on one rank."""
+    """Apply the TBE transform to ``gm``, a trace of ``model``, on rank 0 of
+    ``world_size``."""
     transform = TBESparseEmbeddingTransform(
-        fqns, _mock_mesh(1), model, stochastic_rounding=False, **kwargs
+        fqns, _mock_mesh(world_size), model, stochastic_rounding=False, **kwargs
     )
     transform.prepare_after_shard(model, ())
     called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
@@ -281,10 +352,9 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         for op_name in (
             "bucketize_sparse_features",
             "dedup_sparse_features",
-            "permute_sparse_data_1d",
             "permute_2d_sparse_data",
             "permute_sparse_data_2d",
-            "pooled_source_to_feature_permute",
+            "pooled_sources_to_features",
             "tbe_forward",
             "tbe_backward_update",
         ):
@@ -305,19 +375,6 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             torch.tensor([[2, 0], [1, 2]], dtype=torch.int64),
         )
         torch.testing.assert_close(actual_values, torch.tensor([20, 21, 10, 11, 12]))
-
-    def test_permute_sparse_data_1d_preserves_variable_segments(self) -> None:
-        lengths = torch.tensor([1, 2, 0], dtype=torch.int64)
-        values = torch.tensor([10, 20, 21], dtype=torch.int64)
-
-        actual_lengths, actual_values = torch.ops.recir.permute_sparse_data_1d(
-            torch.tensor([1, 0, 2], dtype=torch.int32),
-            lengths,
-            values,
-        )
-
-        torch.testing.assert_close(actual_lengths, torch.tensor([2, 1, 0]))
-        torch.testing.assert_close(actual_values, torch.tensor([20, 21, 10]))
 
     def test_permute_2d_sparse_data_derives_stride_from_lengths(self) -> None:
         lengths = torch.tensor([1, 0, 2, 1, 0, 2], dtype=torch.int64)
@@ -379,32 +436,101 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
                 0,
             )
 
-    def test_pooled_permutation_handles_uneven_rank_batches(
+    def test_pooled_sources_to_features_handles_uniform_uneven_and_empty_batches(
         self,
     ) -> None:
-        source_major_lengths = torch.empty(6, dtype=torch.int64)
-
-        actual = torch.ops.recir.pooled_source_to_feature_permute(
-            source_major_lengths,
-            torch.tensor([2, 1], dtype=torch.int64),
+        # 4 ranks on 2 nodes of 2: (local_rank, node) source order is [0, 2, 1, 3].
+        # Uniform batch B=1, 2 features -> 2D static row permute path.
+        lengths = torch.tensor([1, 0, 2, 1, 0, 1, 1, 2], dtype=torch.int64)
+        values = torch.tensor([10, 20, 21, 30, 40, 50, 60, 61], dtype=torch.int64)
+        weights = values.float() * 0.5
+        bags_uniform = torch.tensor([1, 1, 1, 1], dtype=torch.int64)
+        out_len, out_val, out_w = torch.ops.recir.pooled_sources_to_features(
+            lengths,
+            values,
+            bags_uniform,
+            bags_uniform,
             2,
             2,
+            weights,
         )
-
+        # Feature 0 from sources [0, 2, 1, 3], then Feature 1 from [0, 2, 1, 3].
         torch.testing.assert_close(
-            actual,
-            torch.tensor([0, 1, 4, 2, 3, 5], dtype=torch.int64),
+            out_len, torch.tensor([1, 0, 2, 1, 0, 1, 1, 2], dtype=torch.int64)
         )
+        torch.testing.assert_close(
+            out_val,
+            torch.tensor([10, 20, 21, 50, 40, 30, 60, 61], dtype=torch.int64),
+        )
+        assert out_w is not None
+        torch.testing.assert_close(out_w, out_val.float() * 0.5)
 
-    def test_pooled_permutation_handles_non_owner_empty_input(self) -> None:
-        actual = torch.ops.recir.pooled_source_to_feature_permute(
+        # Uneven batch [2, 1], 2 features, 1 node -> per-bag 1D permute path.
+        uneven_len = torch.tensor([1, 0, 2, 1, 1, 0], dtype=torch.int64)
+        uneven_val = torch.tensor([10, 20, 21, 30, 40], dtype=torch.int64)
+        bags_uneven = torch.tensor([2, 1], dtype=torch.int64)
+        u_len, u_val, u_w = torch.ops.recir.pooled_sources_to_features(
+            uneven_len,
+            uneven_val,
+            bags_uneven,
+            bags_uneven,
+            2,
+            2,
+        )
+        torch.testing.assert_close(
+            u_len, torch.tensor([1, 0, 1, 2, 1, 0], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            u_val, torch.tensor([10, 40, 20, 21, 30], dtype=torch.int64)
+        )
+        self.assertIsNone(u_w)
+
+        # Empty non-owner ranks return empty tensors without error.
+        bags_empty = torch.zeros(4, dtype=torch.int64)
+        e_len, e_val, e_w = torch.ops.recir.pooled_sources_to_features(
             torch.empty(0, dtype=torch.int64),
-            torch.zeros(2, dtype=torch.int64),
+            torch.empty(0, dtype=torch.int64),
+            bags_empty,
+            bags_empty,
             2,
             2,
+            torch.empty(0, dtype=torch.float32),
         )
+        self.assertEqual((e_len.numel(), e_val.numel()), (0, 0))
+        assert e_w is not None
+        self.assertEqual(e_w.numel(), 0)
 
-        self.assertEqual(actual.shape, torch.Size((0,)))
+    def test_pooled_permutation_rejects_invalid_local_size(self) -> None:
+        zeros = torch.zeros(4, dtype=torch.int64)
+        for bad_local_size in (0, -1, 3):
+            with self.assertRaisesRegex(ValueError, "local_size"):
+                torch.ops.recir.pooled_sources_to_features(
+                    torch.empty(0, dtype=torch.int64),
+                    torch.empty(0, dtype=torch.int64),
+                    zeros,
+                    zeros,
+                    2,
+                    bad_local_size,
+                )
+
+    def test_pooled_sources_to_features_uniform_2d_multi_bag_stride(self) -> None:
+        # 2 sources (1 node of 2), 2 features, B=2 bags/source (stride=2 > 1).
+        # Source 0: f0=[1, 0], f1=[0, 2]; Source 1: f0=[2, 1], f1=[1, 0].
+        lengths = torch.tensor([1, 0, 0, 2, 2, 1, 1, 0], dtype=torch.int64)
+        values = torch.tensor([10, 20, 21, 30, 31, 40, 50], dtype=torch.int64)
+        bags = torch.tensor([2, 2], dtype=torch.int64)
+        out_len, out_val, out_w = torch.ops.recir.pooled_sources_to_features(
+            lengths, values, bags, bags, 2, 2
+        )
+        # Feature 0: s0=[1, 0], s1=[2, 1]; Feature 1: s0=[0, 2], s1=[1, 0].
+        torch.testing.assert_close(
+            out_len, torch.tensor([1, 0, 2, 1, 0, 2, 1, 0], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            out_val,
+            torch.tensor([10, 30, 31, 40, 20, 21, 50], dtype=torch.int64),
+        )
+        self.assertIsNone(out_w)
 
     def _transform(
         self,
@@ -1097,6 +1223,21 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         _apply_tbe_transform(model, gm, set(fqns))
         return gm, weights
 
+    def test_fp16_lookup_read_directly_is_cast_back_to_fp16(self) -> None:
+        model = _BagConsumersModel().to(torch.float16)
+        reference = deepcopy(model).float()
+        inputs = (torch.tensor([1, 2, 3]), torch.tensor([0, 2, 3]))
+
+        gm, weights = self._transform_bag_model(model, inputs)
+
+        doubled, converted = gm(*weights, *inputs)
+        expected_doubled, expected_converted = reference(*inputs)
+        self.assertEqual(doubled.dtype, torch.float16)
+        torch.testing.assert_close(
+            doubled.float(), expected_doubled, atol=2e-3, rtol=2e-3
+        )
+        torch.testing.assert_close(converted, expected_converted, atol=1e-5, rtol=1e-5)
+
     def test_table_of_two_features_of_one_kjt_trains_as_one_table(self) -> None:
         torch.manual_seed(0)
         model = _SharedTableBagModel(two_features=True)
@@ -1129,6 +1270,68 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             atol=1e-5,
             rtol=1e-5,
         )
+        # Single pooled group covers the EBC output directly: no output slice/cat.
+        self.assertEqual(
+            [
+                node
+                for node in gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.cat.default
+                )
+                if len(node.args) >= 2 and node.args[1] in (1, -1)
+            ],
+            [],
+        )
+        self.assertEqual(
+            gm.graph.find_nodes(op="call_function", target=torch.ops.aten.slice.Tensor),
+            [],
+        )
+
+    def test_pooled_cat_collapse_preserves_dense_3d_and_strided_cats(self) -> None:
+        class _ModelWithDenseCats(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ebc = EmbeddingBagCollection(
+                    tables=[
+                        EmbeddingBagConfig(
+                            name="t0",
+                            embedding_dim=4,
+                            num_embeddings=8,
+                            feature_names=["f0", "f1"],
+                            pooling=PoolingType.SUM,
+                        )
+                    ],
+                    device=torch.device("cpu"),
+                )
+
+            def forward(
+                self,
+                values: torch.Tensor,
+                lengths: torch.Tensor,
+                x3d: torch.Tensor,
+                x2d: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                pooled = self.ebc(
+                    KeyedJaggedTensor(keys=["f0", "f1"], values=values, lengths=lengths)
+                ).values()
+                # 3D dim=-1 cat on dim-1 slices, and strided dim-1 slices.
+                cat_3d = torch.cat((x3d[:, 0:2], x3d[:, 2:4]), dim=-1)
+                cat_strided = torch.cat((x2d[:, 0:4:2], x2d[:, 4:8:2]), dim=1)
+                return pooled, cat_3d, cat_strided
+
+        torch.manual_seed(0)
+        model = _ModelWithDenseCats()
+        inputs = (
+            torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1], dtype=torch.int64),
+            torch.randn(2, 4, 3),
+            torch.randn(2, 8),
+        )
+        expected = model(*inputs)
+        gm, weights = self._transform_bag_model(model, inputs)
+        actual = gm(*weights, *inputs)
+        for act, exp in zip(actual, expected, strict=True):
+            self.assertEqual(act.shape, exp.shape)
+            torch.testing.assert_close(act, exp)
 
     def test_ebc_called_on_two_kjts_is_refused(self) -> None:
         # Each call's group would train its own copy of the table.
@@ -1146,6 +1349,42 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         for shared_offsets in (True, False):
             with self.subTest(shared_offsets=shared_offsets):
                 self._check_bare_pooled_lookups(shared_offsets)
+
+    def test_transform_drops_each_shard_once_its_group_holds_the_rows(self) -> None:
+        """Replacing a table shard with a view of TBE storage must release the
+        original shard immediately so setup memory does not double."""
+        ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="table",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["feature"],
+                    pooling=PoolingType.SUM,
+                )
+            ],
+            device=torch.device("cpu"),
+        )
+        patch_ebc_for_tracing(ebc)
+        ((fqn, shard),) = ebc.named_parameters()
+        dropped = weakref.ref(shard)
+
+        def forward(*inputs: torch.Tensor) -> torch.Tensor:
+            features = KeyedJaggedTensor(
+                keys=["feature"], values=inputs[1], lengths=inputs[2]
+            )
+            return torch.func.functional_call(
+                ebc, {fqn: inputs[0]}, (features,)
+            ).values()
+
+        gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            shard, torch.tensor([1, 2]), torch.tensor([1, 1])
+        )
+        del shard
+        _apply_tbe_transform(ebc, gm, {fqn}, num_embeddings_map={fqn: 8})
+        gc.collect()
+
+        self.assertIsNone(dropped())
 
     def _check_bare_pooled_lookups(self, shared_offsets: bool) -> None:
         model = _TwoTableModel()
@@ -1271,7 +1510,8 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
         offsets = forward_nodes[0].args[6]
         if not isinstance(offsets, fx.Node):
             raise AssertionError(f"Expected FX offsets node, got {type(offsets)}.")
-        self.assertEqual(offsets.meta["val"].shape, (17,))
+        # 2 features * 2 ranks * received_segments(4, 2) + 1 = 9
+        self.assertEqual(offsets.meta["val"].shape, (9,))
         self.assertEqual(
             sum("recir.tbe_backward_update" in target for target in targets),
             1,
@@ -1395,7 +1635,7 @@ class TBESparseEmbeddingTransformTest(unittest.TestCase):
             if not isinstance(lengths, fx.Node):
                 raise AssertionError(f"Expected FX lengths node, got {type(lengths)}.")
             self.assertEqual(len(lengths.meta["val"].shape), 2)
-            self.assertEqual(lengths.meta["val"].shape[1], 4)
+            self.assertEqual(lengths.meta["val"].shape[1], 2)
         self.assertFalse(any("aten.argsort" in target for target in targets))
         self.assertFalse(
             any("embedding_dense_backward" in target for target in targets)
@@ -1576,6 +1816,14 @@ def _transform_mc_ebc_model(
         num_embeddings_map=dict.fromkeys(fqns, 16),
         stochastic_rounding=False,
     )
+    return transform, *_prepare_and_transform(model, transform)
+
+
+def _prepare_and_transform(
+    model: _MCEBCModel, transform: TBESparseEmbeddingTransform
+) -> tuple[fx.GraphModule, tuple[torch.Tensor, ...]]:
+    """Prepare ``transform`` for ``model``, then trace ``model`` and transform
+    the trace. Returns the trace and the inputs it was traced on."""
     transform.prepare_after_shard(model, ())
     gm, inputs = _trace_mc_ebc_model(model)
     called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
@@ -1586,7 +1834,39 @@ def _transform_mc_ebc_model(
         "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
     ):
         transform.transform_graph(gm, called)
-    return transform, gm, inputs
+    return gm, inputs
+
+
+def _bound_mc_ebc_eval_step(
+    model: _MCEBCModel, world_size: int
+) -> tuple[fx.GraphModule, fx.GraphModule]:
+    """Transform a training trace of ``model`` on rank 0 of ``world_size``,
+    then an eval trace of it as a graph without optimizers, which binds the
+    training groups. Returns the training trace and the eval step through
+    the eval trace, routed by its transform."""
+    fqns = {fqn for fqn, _ in model.named_parameters() if fqn.endswith(".weight")}
+    _, train_gm, _ = _transform_mc_ebc_model(model, world_size)
+    model.eval()
+    transform = TBESparseEmbeddingTransform(
+        fqns,
+        _mock_mesh(world_size),
+        num_embeddings_map=dict.fromkeys(fqns, 16),
+        stochastic_rounding=False,
+    )
+    gm, inputs = _prepare_and_transform(model, transform)
+
+    def eval_step(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        with torch.no_grad():
+            return gm(*args)
+
+    with patch(
+        "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled", return_value=False
+    ):
+        joint = make_fx(eval_step, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            *inputs
+        )
+    transform.finalize_compiled_graph(joint)
+    return train_gm, joint
 
 
 def _routed_mc_ebc_step(model: _MCEBCModel, world_size: int) -> fx.GraphModule:
@@ -1682,6 +1962,543 @@ def _refused_mpzch_setups() -> list[tuple[str, type[Exception], Callable[[], obj
         ),
         ("needs input_hash_size=0", NotImplementedError, with_input_hash_size),
     ]
+
+
+class OutputDtypeFusionTest(unittest.TestCase):
+    def test_packed_ec_rows_and_gradients_travel_in_the_casts_dtype(self) -> None:
+        # FBGEMM writes BF16 rows only on CUDA, where the DMP parity test checks
+        # their values. On rank 0 of 2, each rank holds 8 and 6 rows of each
+        # table.
+        model = _TwoTableModel().half()
+        gm = _packed_ec_graph(model, torch.bfloat16)
+        transform = _apply_tbe_transform(
+            model,
+            gm,
+            {"table_0.weight", "table_1.weight"},
+            world_size=2,
+            num_embeddings_map={"table_0.weight": 16, "table_1.weight": 12},
+        )
+
+        def train_step(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            rows_0, rows_1 = gm(*args)
+            (rows_0.float().sum() + rows_1.float().sum()).backward()
+            return rows_0.detach(), rows_1.detach()
+
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            joint = make_fx(
+                train_step, tracing_mode="symbolic", _allow_non_fake_inputs=True
+            )(
+                model.table_0.weight,
+                model.table_1.weight,
+                torch.tensor([1, 3], dtype=torch.int64),
+                torch.tensor([0, 2, 5], dtype=torch.int64),
+            )
+        transform.finalize_compiled_graph(joint)
+
+        outputs = cast(tuple[fx.Node, ...], joint.graph.output_node().args[0])
+        self.assertEqual(
+            [output.meta["val"].dtype for output in outputs], [torch.bfloat16] * 2
+        )
+        self.assertEqual(
+            [
+                node
+                for node in joint.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten._to_copy.default
+                )
+                if node.kwargs.get("dtype") == torch.float16
+            ],
+            [],
+        )
+        exchanged = [
+            value.dtype
+            for exchange in joint.graph.find_nodes(
+                op="call_function",
+                target=torch.ops._c10d_functional.all_to_all_single.default,
+            )
+            if isinstance(value := exchange.args[0].meta.get("val"), torch.Tensor)
+            and value.is_floating_point()
+        ]
+        self.assertEqual(exchanged, [torch.bfloat16] * 2)
+        # Packed EC IDs are already deduplicated per table, so routing must not
+        # run a second dedup / index_select / index_add even with
+        # `use_index_dedup=True`.
+        self.assertEqual(
+            len(
+                joint.graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.recir.dedup_sparse_features.default,
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            joint.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_select.default
+            ),
+            [],
+        )
+        self.assertEqual(
+            joint.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.index_add.default
+            ),
+            [],
+        )
+
+    def test_unpooled_narrowing_cast_fuses_without_dedup_op(self) -> None:
+        # Generic cast fusion applies to any unpooled lookup (no packed-EC op
+        # required) when all consumers cast to the same non-widening dtype.
+        model = _TwoTableModel()
+
+        def forward(
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            idx0: torch.Tensor,
+            idx1: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            emb0 = torch.ops.aten.embedding.default(w0, idx0)
+            emb1 = torch.ops.aten.embedding.default(w1, idx1)
+            return (
+                emb0.to(torch.bfloat16),
+                emb0.to(torch.bfloat16),
+                emb1.to(torch.bfloat16),
+            )
+
+        gm = make_fx(forward, tracing_mode="symbolic")(
+            model.table_0.weight,
+            model.table_1.weight,
+            torch.tensor([1, 3], dtype=torch.int64),
+            torch.tensor([0, 2, 5], dtype=torch.int64),
+        )
+        _apply_tbe_transform(
+            model,
+            gm,
+            {"table_0.weight", "table_1.weight"},
+            world_size=2,
+            num_embeddings_map={"table_0.weight": 16, "table_1.weight": 12},
+        )
+        tbe_groups = list(
+            cast(
+                nn.ModuleDict, model.get_submodule("_recir_tbe_sparse_groups")
+            ).values()
+        )
+        self.assertEqual(len(tbe_groups), 1)
+        self.assertEqual(
+            cast(LocalTBEGroup, tbe_groups[0]).output_dtype, torch.bfloat16
+        )
+        self.assertEqual(
+            [
+                node
+                for node in gm.graph.nodes
+                if pure_dtype_cast_target(node) == torch.bfloat16
+            ],
+            [],
+        )
+
+    def test_native_ec_fp16_lookup_keeps_fp16_rows(self) -> None:
+        # Widening FP16 -> FP32 is not fused into unpooled TBE so AllToAll
+        # traffic stays FP16 instead of doubling.
+        ec = EmbeddingCollection(
+            tables=[
+                EmbeddingConfig(
+                    name="t0", embedding_dim=4, num_embeddings=8, feature_names=["f0"]
+                )
+            ],
+            device=torch.device("cpu"),
+        ).half()
+        names = [name for name, _ in ec.named_parameters()]
+
+        def forward(*args: torch.Tensor) -> torch.Tensor:
+            values, lengths = args[len(names) :]
+            features = KeyedJaggedTensor(
+                keys=["f0"], values=values, lengths=lengths, length_per_key=[3]
+            )
+            weights = dict(zip(names, args[: len(names)]))
+            return torch.func.functional_call(ec, weights, (features,))["f0"].values()
+
+        gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            *ec.parameters(), torch.tensor([1, 2, 3]), torch.tensor([2, 1])
+        )
+        transform = _apply_tbe_transform(
+            ec,
+            gm,
+            set(names),
+            world_size=2,
+            num_embeddings_map={names[0]: 16},
+        )
+
+        def train_step(*args: torch.Tensor) -> torch.Tensor:
+            out = gm(*args)
+            out.sum().backward()
+            return out.detach()
+
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            joint = make_fx(
+                train_step, tracing_mode="symbolic", _allow_non_fake_inputs=True
+            )(
+                *(ec.get_parameter(name) for name in names),
+                torch.tensor([1, 2, 3]),
+                torch.tensor([2, 1]),
+            )
+        transform.finalize_compiled_graph(joint)
+
+        output = cast(fx.Node, joint.graph.output_node().args[0])
+        self.assertEqual(output.meta["val"].dtype, torch.float32)
+        exchanged = [
+            value.dtype
+            for exchange in joint.graph.find_nodes(
+                op="call_function",
+                target=torch.ops._c10d_functional.all_to_all_single.default,
+            )
+            if isinstance(value := exchange.args[0].meta.get("val"), torch.Tensor)
+            and value.is_floating_point()
+        ]
+        self.assertEqual(exchanged, [torch.float16] * 2)
+
+    def test_fused_unpooled_output_dtype_edge_cases(self) -> None:
+        graph = fx.Graph()
+        idx = graph.placeholder("idx")
+
+        # Equal-width FP16 -> BF16 fuses.
+        out_bf16 = graph.placeholder("out_bf16")
+        out_bf16.meta["val"] = torch.empty((2, 4), dtype=torch.float16)
+        graph.call_function(
+            torch.ops.prims.convert_element_type.default,
+            args=(out_bf16, torch.bfloat16),
+        )
+        self.assertEqual(
+            _fused_unpooled_output_dtype(
+                _LookupSite(output=out_bf16, indices=idx, fqn="t0")
+            ),
+            torch.bfloat16,
+        )
+
+        # Unsupported FP64 does not fuse.
+        out_fp64 = graph.placeholder("out_fp64")
+        out_fp64.meta["val"] = torch.empty((2, 4), dtype=torch.float32)
+        graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(out_fp64,),
+            kwargs={"dtype": torch.float64},
+        )
+        self.assertIsNone(
+            _fused_unpooled_output_dtype(
+                _LookupSite(output=out_fp64, indices=idx, fqn="t0")
+            )
+        )
+
+        # Widening FP16 -> FP32 does not auto-fuse.
+        out_widen = graph.placeholder("out_widen")
+        out_widen.meta["val"] = torch.empty((2, 4), dtype=torch.float16)
+        graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(out_widen,),
+            kwargs={"dtype": torch.float32},
+        )
+        self.assertIsNone(
+            _fused_unpooled_output_dtype(
+                _LookupSite(output=out_widen, indices=idx, fqn="t0")
+            )
+        )
+
+        # Multiple casts where one is mutated in place are not fused.
+        out_multi = graph.placeholder("out_multi")
+        out_multi.meta["val"] = torch.empty((2, 4), dtype=torch.float32)
+        c0 = graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(out_multi,),
+            kwargs={"dtype": torch.bfloat16},
+        )
+        graph.call_function(torch.ops.aten.add_.Tensor, args=(c0, 1))
+        graph.call_function(
+            torch.ops.aten._to_copy.default,
+            args=(out_multi,),
+            kwargs={"dtype": torch.bfloat16},
+        )
+        self.assertIsNone(
+            _fused_unpooled_output_dtype(
+                _LookupSite(output=out_multi, indices=idx, fqn="t0")
+            )
+        )
+
+    def test_mutated_original_lookup_preserves_cast_ordering(self) -> None:
+        # When `original` itself is mutated in place before a `.float()` user,
+        # cast folding must not bypass the mutation onto the unmutated TBE
+        # output.
+        class _MutatedBagModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.table = nn.Embedding(8, 4)
+
+            def forward(self, ids: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+                pooled = torch.nn.functional.embedding_bag(
+                    ids,
+                    self.table.weight,
+                    offsets,
+                    mode="sum",
+                    include_last_offset=True,
+                )
+                pooled.mul_(2.0)
+                return pooled.float()
+
+        model = _MutatedBagModel().to(torch.float16)
+        reference = deepcopy(model).float()
+        inputs = (torch.tensor([1, 2, 3]), torch.tensor([0, 2, 3]))
+        gm = make_fx(
+            lambda w, i, o: torch.func.functional_call(
+                model, {"table.weight": w}, (i, o)
+            ),
+            tracing_mode="symbolic",
+        )(model.table.weight, *inputs)
+        _apply_tbe_transform(model, gm, {"table.weight"})
+        actual = gm(model.table.weight, *inputs)
+        expected = reference(*inputs)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+
+
+def _bag_inputs(
+    model: _TwoTableModel, tables: Sequence[str], offsets_count: int = 1
+) -> tuple[torch.Tensor, ...]:
+    """Inputs of a `_bag_graph`: two bags per lookup, of IDs in every table."""
+    return (
+        model.table_0.weight,
+        model.table_1.weight,
+        *(torch.tensor([1, 3, 5, 0]) for _ in tables),
+        *(torch.tensor([0, 1, 4]) for _ in range(offsets_count)),
+    )
+
+
+def _bag_graph(
+    model: _TwoTableModel,
+    tables: Sequence[str],
+    *,
+    shared_offsets: bool = True,
+    forward_only: bool = False,
+) -> fx.GraphModule:
+    """SUM ``F.embedding_bag`` lookups of ``tables`` in order, taking both
+    tables, then each lookup's IDs, then one offsets input or, without
+    ``shared_offsets``, one per lookup. ``forward_only`` traces without grad,
+    which takes `_embedding_bag_forward_only`."""
+    offsets_count = 1 if shared_offsets else len(tables)
+
+    def forward(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        weights = {"table_0": args[0], "table_1": args[1]}
+        ids = args[2 : 2 + len(tables)]
+        offsets = args[2 + len(tables) :]
+        return tuple(
+            F.embedding_bag(
+                table_ids,
+                weights[table],
+                offsets[index % offsets_count],
+                mode="sum",
+                include_last_offset=True,
+            )
+            for index, (table, table_ids) in enumerate(zip(tables, ids))
+        )
+
+    with torch.set_grad_enabled(not forward_only):
+        return make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            *_bag_inputs(model, tables, offsets_count)
+        )
+
+
+def _bind(model: nn.Module, gm: fx.GraphModule) -> TBESparseEmbeddingTransform:
+    """The TBE transform of a graph without optimizers, prepared after the
+    training graph's: it looks ``gm``'s tables up through the training groups."""
+    return _apply_tbe_transform(model, gm, {"table_0.weight", "table_1.weight"})
+
+
+class ForwardOnlyBindingTest(unittest.TestCase):
+    def _trained_model(
+        self,
+    ) -> tuple[_TwoTableModel, fx.GraphModule, TBESparseEmbeddingTransform]:
+        """A model whose two tables share one pooled training group."""
+        model = _TwoTableModel()
+        gm = _bag_graph(model, ("table_0", "table_1"))
+        transform = _apply_tbe_transform(
+            model, gm, {"table_0.weight", "table_1.weight"}
+        )
+        return model, gm, transform
+
+    def test_forward_only_graph_looks_up_through_the_training_group(self) -> None:
+        model, train_gm, _training = self._trained_model()
+        # Lookups in another order than training's, traced without grad.
+        tables = ("table_1", "table_0")
+        gm = _bag_graph(model, tables, forward_only=True)
+        transform = _bind(model, gm)
+
+        def eval_step(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            with torch.no_grad():
+                return gm(*args)
+
+        inputs = _bag_inputs(model, tables)
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            joint = make_fx(
+                eval_step, tracing_mode="fake", _allow_non_fake_inputs=True
+            )(*inputs)
+        transform.finalize_compiled_graph(joint)
+
+        before = tuple(out.clone() for out in joint(*inputs))
+        # Train one step on the training graph; bound eval must observe the
+        # updated TBE weights rather than an initial copy, and retain no
+        # autograd contexts.
+        train_outputs = train_gm(*_bag_inputs(model, ("table_0", "table_1")))
+        torch.stack(train_outputs).sum().backward()
+
+        contexts = len(tbe_ops._TBE_CONTEXTS)
+        after = joint(*inputs)
+        self.assertEqual(len(tbe_ops._TBE_CONTEXTS), contexts)
+        weights = {
+            "table_0": model.table_0.weight.detach(),
+            "table_1": model.table_1.weight.detach(),
+        }
+        for table, prev, output in zip(tables, before, after):
+            self.assertFalse(torch.allclose(output, prev), table)
+            torch.testing.assert_close(
+                output,
+                F.embedding_bag(
+                    inputs[2],
+                    weights[table],
+                    inputs[4],
+                    mode="sum",
+                    include_last_offset=True,
+                ),
+            )
+
+    def test_lookups_of_part_of_a_group_are_refused(self) -> None:
+        model, _train_gm, _training = self._trained_model()
+        gm = _bag_graph(model, ("table_0",), forward_only=True)
+
+        with self.assertRaisesRegex(RuntimeError, "all or none"):
+            _bind(model, gm)
+
+    def test_more_lookups_than_training_are_refused(self) -> None:
+        model, _train_gm, _training = self._trained_model()
+        gm = _bag_graph(model, ("table_0", "table_1", "table_0"), forward_only=True)
+
+        with self.assertRaisesRegex(RuntimeError, "more often"):
+            _bind(model, gm)
+
+    def test_lookups_with_differing_bag_counts_are_refused(self) -> None:
+        model, _train_gm, _training = self._trained_model()
+        gm = _bag_graph(
+            model, ("table_0", "table_1"), shared_offsets=False, forward_only=True
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "differing bag counts"):
+            _bind(model, gm)
+
+    def test_rows_in_another_dtype_than_the_group_writes_are_refused(self) -> None:
+        model = _TwoTableModel().half()
+        _apply_tbe_transform(
+            model,
+            _packed_ec_graph(model, torch.bfloat16),
+            {"table_0.weight", "table_1.weight"},
+        )
+        # The tables' FP16 rows, not the BF16 rows the training group writes.
+        gm = make_fx(
+            lambda w0, w1, i0, i1: (F.embedding(i0, w0), F.embedding(i1, w1)),
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )(
+            model.table_0.weight,
+            model.table_1.weight,
+            torch.tensor([1, 3]),
+            torch.tensor([0, 2, 5]),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "output dtype"):
+            _bind(model, gm)
+
+    def test_tbe_backward_in_a_graph_without_optimizers_is_refused(self) -> None:
+        model, _train_gm, _training = self._trained_model()
+        tables = ("table_0", "table_1")
+        gm = _bag_graph(model, tables)
+        transform = _bind(model, gm)
+
+        def train_step(*args: torch.Tensor) -> None:
+            torch.stack(gm(*args)).sum().backward()
+
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            joint = make_fx(
+                train_step, tracing_mode="fake", _allow_non_fake_inputs=True
+            )(*_bag_inputs(model, tables))
+        with self.assertRaisesRegex(NotImplementedError, "TBE backward"):
+            transform.finalize_compiled_graph(joint)
+
+    def test_finalize_sets_keep_context_per_handle_when_one_group_is_detached(
+        self,
+    ) -> None:
+        class _TwoDimModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.table_0 = nn.Embedding(8, 4)
+                self.table_1 = nn.Embedding(8, 8)
+
+        model = _TwoDimModel()
+
+        def forward(
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            idx: torch.Tensor,
+            off: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out0 = F.embedding_bag(idx, w0, off, mode="sum", include_last_offset=True)
+            out1 = F.embedding_bag(idx, w1, off, mode="sum", include_last_offset=True)
+            return out0, out1
+
+        idx = torch.tensor([0, 1], dtype=torch.int64)
+        off = torch.tensor([0, 2], dtype=torch.int64)
+        gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            model.table_0.weight, model.table_1.weight, idx, off
+        )
+        transform = _apply_tbe_transform(
+            model, gm, {"table_0.weight", "table_1.weight"}, world_size=1
+        )
+        self.assertEqual(len(transform._compiled_groups), 2)
+
+        def mixed_step(
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            i: torch.Tensor,
+            o: torch.Tensor,
+        ) -> torch.Tensor:
+            out0, out1 = gm(w0, w1, i, o)
+            # Only out0 participates in backward; out1 is detached.
+            out0.sum().backward()
+            return out0.detach().sum() + out1.detach().sum()
+
+        with patch(
+            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+            return_value=False,
+        ):
+            joint = make_fx(
+                mixed_step, tracing_mode="fake", _allow_non_fake_inputs=True
+            )(model.table_0.weight, model.table_1.weight, idx, off)
+        transform.finalize_compiled_graph(joint)
+
+        forwards = joint.graph.find_nodes(
+            op="call_function", target=torch.ops.recir.tbe_forward.default
+        )
+        self.assertEqual(len(forwards), 2)
+        keep_by_handle = {
+            node_argument(fwd, "handle"): node_argument(fwd, "keep_context")
+            for fwd in forwards
+        }
+        h0, h1 = (g.handle for g in transform._compiled_groups)
+        self.assertTrue(keep_by_handle[h0])
+        self.assertFalse(keep_by_handle[h1])
 
 
 class MPZCHTransformTest(unittest.TestCase):
@@ -1821,3 +2638,86 @@ class MPZCHTransformTest(unittest.TestCase):
                 op="call_function", target=torch.ops.recir.tbe_backward_update.default
             )
         )
+
+    def test_lowering_leaves_read_only_remaps_eager(self) -> None:
+        gm, _ = _trace_mc_ebc_model(
+            _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,)).eval()
+        )
+        _, joint = _bound_mc_ebc_eval_step(
+            _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,)), world_size=2
+        )
+
+        for graph, target in (
+            (gm, torch.ops.recir.mpzch_lookup.default),
+            (joint, torch.ops.recir.mpzch_lookup_group.default),
+        ):
+            lowered = partial_lower(
+                graph,
+                node_predicate=lambda node: node.op == "call_function",
+                subgraph_predicate=lambda _nodes: True,
+            )
+            self.assertTrue(
+                lowered.graph.find_nodes(op="call_function", target=target),
+                target,
+            )
+            lowered_targets = {
+                node.target
+                for module in lowered.modules()
+                if isinstance(module, _InductorModule)
+                for node in module.gm.graph.nodes
+            }
+            self.assertNotIn(target, lowered_targets)
+
+    def test_bound_graph_refuses_remaps_unlike_training(self) -> None:
+        def plain_in_training() -> _MCEBCModel:
+            # Training looks `t1` up without a remap; eval remaps it.
+            mc_ebc = _mpzch_ebc("t", (4, 4))
+            modules = mc_ebc._managed_collision_collection._managed_collision_modules
+            t1 = modules.pop("t1")
+            model = _MCEBCModel([mc_ebc], calls=(0,))
+            _transform_mc_ebc_model(model)
+            modules["t1"] = t1
+            return model.eval()
+
+        def plain_in_eval() -> _MCEBCModel:
+            # Training remaps both tables; eval looks them up without remaps.
+            model = _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,))
+            _transform_mc_ebc_model(model)
+            mc_ebc = cast(ManagedCollisionEmbeddingBagCollection, model.mc_ebcs[0])
+            mc_ebc._managed_collision_collection._managed_collision_modules.clear()
+            return model.eval()
+
+        for error, trained in (
+            ("through MPZCH remaps, unlike the training graph", plain_in_training),
+            ("without MPZCH remaps, unlike the training graph", plain_in_eval),
+        ):
+            with self.subTest(error=error):
+                model = trained()
+                fqns = {
+                    fqn
+                    for fqn, _ in model.named_parameters()
+                    if fqn.startswith("mc_ebcs.") and fqn.endswith(".weight")
+                }
+                transform = TBESparseEmbeddingTransform(
+                    fqns,
+                    _mock_mesh(1),
+                    num_embeddings_map=dict.fromkeys(fqns, 16),
+                    stochastic_rounding=False,
+                )
+
+                with self.assertRaisesRegex(RuntimeError, error):
+                    _prepare_and_transform(model, transform)
+
+    def test_bound_graph_refuses_training_mode_remaps(self) -> None:
+        model = _MCEBCModel([_mpzch_ebc("t", (4, 4))], calls=(0,))
+        fqns = {fqn for fqn, _ in model.named_parameters() if fqn.endswith(".weight")}
+        _transform_mc_ebc_model(model)
+        transform = TBESparseEmbeddingTransform(
+            fqns,
+            _mock_mesh(1),
+            num_embeddings_map=dict.fromkeys(fqns, 16),
+            stochastic_rounding=False,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "in training mode"):
+            _prepare_and_transform(model, transform)

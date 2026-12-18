@@ -8,6 +8,7 @@
 """Public rank-local TBE API."""
 
 from recir.embedding.tbe.implementation import (
+    balanced_segment_lengths,
     DEFAULT_CACHE_ALGORITHM,
     DEFAULT_CACHE_LOAD_FACTOR,
     keep_table_parameter_in_sync,
@@ -18,6 +19,7 @@ from recir.embedding.tbe.implementation import (
 
 
 __all__ = [
+    "balanced_segment_lengths",
     "DEFAULT_CACHE_ALGORITHM",
     "DEFAULT_CACHE_LOAD_FACTOR",
     "keep_table_parameter_in_sync",

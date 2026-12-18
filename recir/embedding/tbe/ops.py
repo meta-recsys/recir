@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import weakref
+from functools import lru_cache
 from typing import Any
 
 import fbgemm_gpu.sparse_ops  # noqa: F401 - registers sparse op implementations
@@ -168,35 +169,6 @@ def _fake_permute_sparse_data_2d(
     return lengths.new_empty(lengths.shape), values.new_empty(values.shape)
 
 
-@torch.library.custom_op("recir::permute_sparse_data_1d", mutates_args=())
-def permute_sparse_data_1d(
-    permutation: torch.Tensor,
-    lengths: torch.Tensor,
-    values: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Permute arbitrary variable-length segments with FBGEMM."""
-    permuted_lengths, permuted_values, _permuted_weights = (
-        torch.ops.fbgemm.permute_1D_sparse_data(
-            permutation,
-            lengths,
-            values,
-            None,
-            values.numel(),
-        )
-    )
-    return permuted_lengths, permuted_values
-
-
-@permute_sparse_data_1d.register_fake
-def _fake_permute_sparse_data_1d(
-    permutation: torch.Tensor,
-    lengths: torch.Tensor,
-    values: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del permutation
-    return lengths.new_empty(lengths.shape), values.new_empty(values.shape)
-
-
 def _permute_2d_sparse_data_stride(
     lengths: torch.Tensor,
     feature_count: int,
@@ -267,28 +239,82 @@ def get_permute_2d_sparse_data_op() -> torch._ops.OpOverload:
     return torch.ops.recir.permute_2d_sparse_data.default
 
 
-@torch.library.custom_op("recir::pooled_source_to_feature_permute", mutates_args=())
-def pooled_source_to_feature_permute(
+def _build_static_source_to_feature_perm(
+    world_size: int,
+    feature_count: int,
+    local_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    source_order = (
+        torch.arange(world_size, dtype=torch.int32, device=device)
+        .reshape(world_size // local_size, local_size)
+        .t()
+        .reshape(-1)
+    )
+    return (
+        (
+            source_order[None, :] * feature_count
+            + torch.arange(feature_count, dtype=torch.int32, device=device)[:, None]
+        )
+        .reshape(-1)
+        .contiguous()
+    )
+
+
+@lru_cache(maxsize=None)
+def _cached_static_source_to_feature_perm(
+    world_size: int,
+    feature_count: int,
+    local_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return _build_static_source_to_feature_perm(
+        world_size, feature_count, local_size, device
+    )
+
+
+def _static_source_to_feature_perm(
+    world_size: int,
+    feature_count: int,
+    local_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Cached 2D row permutation from source-major ``[world_size, feature_count]``
+    to feature-major ``[feature_count, world_size]`` with sources in
+    ``(local_rank, node)`` order.
+
+    Skips global caching on CUDA during graph capture or on non-default streams
+    so cached tensors are never tied to a capture pool or an unsynchronized
+    stream."""
+    if device.type == "cuda" and (
+        torch.cuda.is_current_stream_capturing()
+        or torch.cuda.current_stream(device) != torch.cuda.default_stream(device)
+    ):
+        return _build_static_source_to_feature_perm(
+            world_size, feature_count, local_size, device
+        )
+    return _cached_static_source_to_feature_perm(
+        world_size, feature_count, local_size, device
+    )
+
+
+def _per_bag_source_to_feature_permute(
     source_major_lengths: torch.Tensor,
     batch_sizes: torch.Tensor,
     feature_count: int,
     local_size: int,
 ) -> torch.Tensor:
-    """Build the segment permutation from source-major to feature-major bags.
-
-    For each source rank, ``source_major_lengths`` contains
-    ``batch_sizes[source] * feature_count`` consecutive bag lengths. Each
-    feature's bags follow (source local rank, source node) order, nodes being
-    ``local_size`` consecutive ranks; with one node, that is source rank order.
-    """
-    if source_major_lengths.dim() != 1 or batch_sizes.dim() != 1:
-        raise ValueError("Pooled lengths and batch sizes must be one-dimensional.")
-    if feature_count <= 0:
-        raise ValueError("Pooled feature count must be positive.")
+    """Per-bag permutation from source-major to feature-major bags when source
+    batch sizes differ."""
     world_size = batch_sizes.shape[0]
+    if local_size <= 0 or world_size % local_size != 0:
+        raise ValueError(
+            f"local_size {local_size} must be positive and divide world_size "
+            f"{world_size}."
+        )
     source_spans = batch_sizes * feature_count
     source_ids = torch.repeat_interleave(
-        torch.arange(batch_sizes.shape[0], device=batch_sizes.device),
+        torch.arange(world_size, device=batch_sizes.device),
         source_spans,
         output_size=source_major_lengths.shape[0],
     )
@@ -304,7 +330,6 @@ def pooled_source_to_feature_permute(
         rounding_mode="floor",
     )
     bag_ids = torch.remainder(source_positions, source_batch_sizes)
-    # Citrine C3: build the static source order directly on its device.
     source_order = (
         torch.arange(world_size, device=batch_sizes.device)
         .reshape(world_size // local_size, local_size)
@@ -325,17 +350,106 @@ def pooled_source_to_feature_permute(
     )
 
 
-@pooled_source_to_feature_permute.register_fake
-def _fake_pooled_source_to_feature_permute(
-    source_major_lengths: torch.Tensor,
-    batch_sizes: torch.Tensor,
+@torch.library.custom_op(
+    "recir::pooled_sources_to_features",
+    mutates_args=(),
+    schema=(
+        "(Tensor received_lengths, Tensor received_indices, Tensor received_bags, "
+        "Tensor received_bags_cpu, int feature_count, int local_size, "
+        "Tensor? received_weights=None) -> (Tensor, Tensor, Tensor?)"
+    ),
+)
+def pooled_sources_to_features(
+    received_lengths: torch.Tensor,
+    received_indices: torch.Tensor,
+    received_bags: torch.Tensor,
+    received_bags_cpu: torch.Tensor,
     feature_count: int,
     local_size: int,
-) -> torch.Tensor:
-    del batch_sizes, feature_count, local_size
-    return source_major_lengths.new_empty(
-        source_major_lengths.shape,
-        dtype=torch.int64,
+    received_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Regroup source-major received pooled bags into feature-major order with
+    sources in ``(local_rank, node)`` order.
+
+    Reads ``received_bags_cpu`` (already on the host from the routing metadata
+    copy) to select the cheapest kernel without adding a host sync: empty
+    outputs on zero bags, a cached static 2D row permute when all sources share
+    a batch size, or a per-bag 1D permute using device-resident
+    ``received_bags`` (avoiding H2D transfer) for uneven batches. Permutes
+    optional ``received_weights`` in the same FBGEMM kernel."""
+    if received_lengths.dim() != 1 or received_bags.dim() != 1:
+        raise ValueError("Pooled lengths and batch sizes must be one-dimensional.")
+    if received_bags_cpu.device.type != "cpu":
+        raise ValueError(
+            "received_bags_cpu must be on CPU to avoid an implicit host sync, "
+            f"got {received_bags_cpu.device}."
+        )
+    if feature_count <= 0:
+        raise ValueError("Pooled feature count must be positive.")
+    bags = [int(count) for count in received_bags_cpu.tolist()]
+    world_size = len(bags)
+    if world_size != received_bags.shape[0]:
+        raise ValueError(
+            f"received_bags_cpu length {world_size} does not match "
+            f"received_bags length {received_bags.shape[0]}."
+        )
+    if local_size <= 0 or world_size % local_size != 0:
+        raise ValueError(
+            f"local_size {local_size} must be positive and divide world_size "
+            f"{world_size}."
+        )
+    if any(b < 0 for b in bags):
+        raise ValueError(f"Bag counts must be non-negative, got {bags}.")
+    if not any(bags):
+        return (
+            received_lengths.new_empty(0),
+            received_indices.new_empty(0),
+            None if received_weights is None else received_weights.new_empty(0),
+        )
+    if len(set(bags)) == 1:
+        perm = _static_source_to_feature_perm(
+            world_size, feature_count, local_size, received_lengths.device
+        )
+        return torch.ops.fbgemm.permute_2D_sparse_data_input1D(
+            perm,
+            received_lengths.contiguous(),
+            received_indices,
+            bags[0],
+            received_weights,
+            received_indices.numel(),
+        )
+    perm = _per_bag_source_to_feature_permute(
+        received_lengths,
+        received_bags,
+        feature_count,
+        local_size,
+    ).to(torch.int32)
+    return torch.ops.fbgemm.permute_1D_sparse_data(
+        perm,
+        received_lengths,
+        received_indices,
+        received_weights,
+        received_indices.numel(),
+    )
+
+
+@pooled_sources_to_features.register_fake
+def _fake_pooled_sources_to_features(
+    received_lengths: torch.Tensor,
+    received_indices: torch.Tensor,
+    received_bags: torch.Tensor,
+    received_bags_cpu: torch.Tensor,
+    feature_count: int,
+    local_size: int,
+    received_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    del received_bags, received_bags_cpu, feature_count, local_size
+    return (
+        received_lengths.new_empty(received_lengths.shape),
+        received_indices.new_empty(received_indices.shape),
+        None
+        if received_weights is None
+        else received_weights.new_empty(received_weights.shape),
     )
 
 
@@ -364,7 +478,12 @@ def tbe_forward(
     offsets: torch.Tensor,
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
+    keep_context: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Look up ``indices`` in the group's TBE. With ``keep_context``, keep the
+    lookup's autograd graph until ``tbe_backward_update`` takes the returned
+    context; a graph without TBE backward passes False, and the lookup records
+    no autograd."""
     del state_token, autograd_placeholder
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
@@ -395,17 +514,19 @@ def tbe_forward(
     with (
         _disable_current_modes(),
         torch.inference_mode(False),
-        torch.enable_grad(),
+        torch.set_grad_enabled(keep_context),
         torch._C._ForceDispatchKeyGuard(include, exclude),
     ):
         # AOT runtime inputs are detached; native TBE needs a local autograd leaf.
         state["placeholder_autograd_tensor"] = torch.empty(
-            0, dtype=torch.float32, device=indices.device, requires_grad=True
+            0, dtype=torch.float32, device=indices.device, requires_grad=keep_context
         )
         with stateless._reparametrize_module(group.tbe, state):
             group.tbe.iter_cpu = iter_cpu
             group.tbe.learning_rate_tensor = learning_rate
             output = group._forward_impl(indices, offsets, per_sample_weights)
+    if not keep_context:
+        return output, torch.full((), -1, dtype=torch.int64, device="cpu")
     context_id = next(_NEXT_CONTEXT)
     _TBE_CONTEXTS[context_id] = (handle, output)
     context = torch.tensor(context_id, dtype=torch.int64, device="cpu")
@@ -423,8 +544,10 @@ def _fake_tbe_forward(
     offsets: torch.Tensor,
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
+    keep_context: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del state_token, autograd_placeholder, tbe_state, learning_rate, per_sample_weights
+    del keep_context
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
         raise RuntimeError("TBE pooling metadata does not match the registered group.")
@@ -454,7 +577,7 @@ def tbe_backward_update(
     context_handle, forward_output = _TBE_CONTEXTS.pop(context_id)
     if context_handle != handle:
         raise RuntimeError("TBE backward context belongs to a different group.")
-    torch.autograd.backward(forward_output, grad_output)
+    torch.autograd.backward(forward_output, grad_output.contiguous())
     _get_tbe_group(handle).mark_cache_dirty()
     state_token.add_(1)
     return grad_output.new_empty((0,))
@@ -495,11 +618,37 @@ def mpzch_prepare_lookup(
     group = _get_tbe_group(handle)
     state = dict(zip(group._recir_tbe_state_names, tbe_state, strict=True))
     with stateless._reparametrize_module(group.tbe, state):
-        rows = group._prepare_mpzch_lookup_impl(
+        rows = group._remap_mpzch_impl(
             raw_indices, feature_id_counts, identities, metadata
         )
     state_token.add_(1)
     return rows
+
+
+@torch.library.custom_op("recir::mpzch_lookup_group", mutates_args=())
+def mpzch_lookup_group(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+) -> torch.Tensor:
+    """Remap the raw IDs of a group of MPZCH tables, one feature per table, to
+    local rows, read-only: as TorchRec's eval mode does, it inserts no IDs and
+    resets no rows."""
+    return _get_tbe_group(handle)._remap_mpzch_impl(
+        raw_indices, feature_id_counts, identities
+    )
+
+
+@mpzch_lookup_group.register_fake
+def _fake_mpzch_lookup_group(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+) -> torch.Tensor:
+    del handle, feature_id_counts, identities
+    return raw_indices.new_empty(raw_indices.shape, dtype=torch.int64)
 
 
 @mpzch_prepare_lookup.register_fake
