@@ -10,8 +10,9 @@ torch runs on the host CPU and JAX owns the TPUs. The whole train step is
 traced once and lowered to a single GSPMD program over all chips; the batch is
 sharded on dim 0 and dense parameters are replicated. Embedding tables are
 parameters inside the same program, row-wise sharded over all chips
-(``recir.embedding`` tpu backend). ``--embedding_backend cpu`` instead
-keeps them in torchrec on the host, for debugging without TPUs.
+(``recir.embedding`` tpu backend), or with ``--sparsecore_tables`` on the
+TPUs' SparseCores. ``--embedding_backend cpu`` instead keeps them in torchrec
+on the host, for debugging without TPUs.
 
 Single host::
 
@@ -24,11 +25,27 @@ JOB_COMPLETION_INDEX; ``--batch_size`` is per chip.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import logging
 import os
+import queue
 import sys
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
 # torch_tpu (if installed) would claim PrivateUse1 before torchax registers it.
 if __name__ == "__main__" and os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0":
@@ -48,6 +65,7 @@ from recir.embedding.backend import EmbeddingBackend
 from recir.embedding.tpu import SHARDED_TABLE_PREFIX, TPUEmbeddingBackend
 from recir.examples.dlrmv3.common.config import DLRMv3TrainConfig, parse_config
 from recir.examples.dlrmv3.common.data import (
+    make_collate,
     make_dataset,
     make_train_eval_loaders,
     TokenBudgetBatch,
@@ -78,9 +96,11 @@ from recir.training.compile import (
 from recir.training.compiled_module import RecirGSPMDCompiledModuleBase
 from recir.training.optim import WarmupController
 from recir.training.setup import setup_dense_optimizer_and_warmup
+from recir.training.tpu_checkpoint import logical_replay_rank
 from torch.utils.data import DataLoader
 
 logger: logging.Logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
@@ -102,6 +122,7 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         fused_opt: Any,
         sparse_lr_buffer: Optional[torch.Tensor],
         train_step_fn: Optional[Callable[..., Any]] = None,
+        attention: Callable[[], ContextManager[None]] = contextlib.nullcontext,
     ) -> None:
         super().__init__()
         self._model = model
@@ -115,6 +136,7 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         self._fused_opt = fused_opt
         self._sparse_lr_buffer = sparse_lr_buffer
         self._train_step_fn = train_step_fn
+        self._attention = attention
         self._eval_runner: Any = None
 
     @property
@@ -126,17 +148,18 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         return self._get_or_build_compiled_step(self._trace_batch)
 
     def _build_compiled_step(self, first_batch: Any) -> Any:
-        train_runner, self._eval_runner = compile_gspmd_step(
-            self._model,
-            self._dense_opt,
-            self._trace_batch,
-            self._dispatchers,
-            self._spec,
-            train_step_fn=self._train_step_fn,
-            flatten_batch=flatten_batch,
-            sparse_opt=self._emb_opt,
-            eval_step_fn=eval_step,
-        )
+        with self._attention():
+            train_runner, self._eval_runner = compile_gspmd_step(
+                self._model,
+                self._dense_opt,
+                self._trace_batch,
+                self._dispatchers,
+                self._spec,
+                train_step_fn=self._train_step_fn,
+                flatten_batch=flatten_batch,
+                sparse_opt=self._emb_opt,
+                eval_step_fn=eval_step,
+            )
         return train_runner
 
     def evaluate(self, batch: TokenBudgetBatch) -> Dict[str, torch.Tensor]:
@@ -169,15 +192,84 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         self._fused_opt.zero_grad()
 
 
+def _attention_scope(backend: str) -> Callable[[], ContextManager[None]]:
+    if backend == "baseline":
+        return contextlib.nullcontext
+    # Registers the kernels' torchax lowerings, so it runs before any torchax
+    # environment exists.
+    from recir.fb.examples.dlrmv3.attention import attention_backend
+
+    return functools.partial(attention_backend, backend, jax.device_count())
+
+
 def _parse(
     argv: Optional[Sequence[str]],
 ) -> Tuple[DLRMv3TrainConfig, argparse.Namespace]:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--embedding_backend", choices=BACKENDS, default="tpu")
+    # tpu backend: tables on SparseCore instead of ring shift; "all" or a
+    # comma-separated list of table names.
+    parser.add_argument("--sparsecore_tables", default="")
+    # HSTU attention: the dense PyTorch formulation, or RankFM's packed-input
+    # Pallas / Helion kernels (internal builds only).
+    parser.add_argument(
+        "--attention_backend",
+        choices=("baseline", "pallas_jagged", "helion"),
+        default="baseline",
+    )
     parser.add_argument("--profile_dir", default="")
     parser.add_argument("--profile_start_step", type=int, default=0)
     parser.add_argument("--profile_end_step", type=int, default=0)
+    # Training batches built ahead on a background thread; 0 builds each one
+    # between steps.
+    parser.add_argument("--prefetch_batches", type=int, default=2)
+    # Steps in the window_* metrics (e.g. per-task window NE).
+    parser.add_argument("--ne_window_steps", type=int, default=100)
     return parse_config(argv, parser)
+
+
+_DONE = object()
+
+
+def _put(items: queue.Queue[Any], stop: threading.Event, item: Any) -> bool:
+    while not stop.is_set():
+        try:
+            items.put(item, timeout=1.0)
+            return True
+        except queue.Full:
+            pass
+    return False
+
+
+def _produce(
+    batches: Iterable[Any], items: queue.Queue[Any], stop: threading.Event
+) -> None:
+    last: Any = _DONE
+    try:
+        for batch in batches:
+            if not _put(items, stop, batch):
+                return
+    except BaseException as e:  # noqa: B036 -- re-raised by the consumer
+        last = e
+    _put(items, stop, last)
+
+
+def _prefetch(batches: Iterable[T], depth: int) -> Iterator[T]:
+    """Yield ``batches`` in order, built up to ``depth`` ahead on a background
+    thread while the main thread waits for the device (which releases the GIL).
+    Exceptions from ``batches`` are re-raised here."""
+    items: queue.Queue[Any] = queue.Queue(maxsize=depth)
+    stop = threading.Event()
+    threading.Thread(
+        target=_produce, args=(batches, items, stop), name="batch-prefetch", daemon=True
+    ).start()
+    try:
+        while (item := items.get()) is not _DONE:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
 
 
 class TPUTrainer:
@@ -186,6 +278,9 @@ class TPUTrainer:
     ) -> None:
         self.cfg = cfg
         self.args = args
+        self.attention: Callable[[], ContextManager[None]] = _attention_scope(
+            args.attention_backend
+        )
         self.hstu = cfg.hstu_config()
         self.tables = cfg.embedding_tables()
         self.layout = cfg.layout(self.hstu)
@@ -197,7 +292,9 @@ class TPUTrainer:
         self.world = world
         self.task_names = [t.task_name for t in self.hstu.multitask_configs]
         self.backend: EmbeddingBackend = build_embedding_backend(
-            args.embedding_backend, self.tables
+            args.embedding_backend,
+            self.tables,
+            sparsecore_tables=args.sparsecore_tables,
         )
         set_dev_mode(True)
         self.module = DlrmV3TrainModule(
@@ -205,6 +302,7 @@ class TPUTrainer:
             self.tables,
             self.layout,
             kernel=HammerKernel.PYTORCH,
+            bf16_training=cfg.bf16_training,
         )
 
     def build(self, trace_batch: TokenBudgetBatch) -> DLRMv3TPUModule:
@@ -263,6 +361,7 @@ class TPUTrainer:
             self.world,
             sparse_rt.fused_optimizer,
             sparse_lr_buffer,
+            attention=self.attention,
         )
 
 
@@ -317,8 +416,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
         cfg.dataset, cfg.data_root, trainer.hstu, trainer.tables, trainer.layout
     )
     geom = trainer.geom
-    collate = TokenBudgetCollate(
-        trainer.layout, trainer.hstu, geom.real_rows, geom.local_chips
+    # int32: the SparseCore lookup copies the step's KJT values from the TPUs
+    # back to the host, and int64 arrays take a slow path there at twice the bytes.
+    dataset, collate = make_collate(
+        dataset,
+        trainer.layout,
+        trainer.hstu,
+        geom.real_rows,
+        geom.local_chips,
+        int32=True,
+    )
+    # JAX numbers the processes differently from torchrun's ranks, and the
+    # pairing changes between launches: a shard picked by gloo rank would land
+    # on different chips each run, changing the order of every cross-chip sum.
+    data_rank = logical_replay_rank(
+        rank, world, [device.platform for device in jax.devices()]
+    )
+    logger.info(
+        "data shard: gloo_rank=%d jax_process_index=%d data_rank=%d",
+        rank,
+        jax.process_index(),
+        data_rank,
     )
     train_dl, eval_dl = make_train_eval_loaders(
         dataset,
@@ -327,7 +445,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
         cfg.train_split,
         cfg.num_workers,
         world,
-        rank,
+        data_rank,
         cfg.seed,
         pin_memory=False,
     )
@@ -336,14 +454,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
     t0 = time.perf_counter()
     train.compiled_step  # noqa: B018 -- compile the train and eval steps now
     logger.info("train step compiled in %.1fs", time.perf_counter() - t0)
-    metrics = make_metrics(
-        trainer.hstu,
+    # Predictions per host per step (dummy rows and padded candidates included,
+    # at weight 0); the window metrics hold the last --ne_window_steps steps.
+    step_predictions = (
         trainer.layout.rows(geom.real_rows)
         * geom.local_chips
-        * trainer.layout.num_candidates,
+        * trainer.layout.num_candidates
+    )
+    metrics = make_metrics(
+        trainer.hstu,
+        step_predictions,
         torch.device("cpu"),
         rank,
         cfg.tb_dir if rank == 0 else "",
+        window_size=step_predictions * args.ne_window_steps,
     )
     step = _load(train, cfg.resume_from) if cfg.resume_from else 0
 
@@ -358,7 +482,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
     done = False
     for epoch in range(cfg.num_epochs):
         train_dl.sampler.set_epoch(epoch)  # pyre-ignore[16]
-        for batch in train_dl:
+        batches = (
+            _prefetch(train_dl, args.prefetch_batches)
+            if args.prefetch_batches > 0
+            else train_dl
+        )
+        for batch in batches:
             if args.profile_dir and step == args.profile_start_step:
                 jax.profiler.start_trace(args.profile_dir)
                 profiling = True

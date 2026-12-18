@@ -25,6 +25,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence, Tuple
 
+import numpy as np
 import torch
 from generative_recommenders.dlrm_v3.utils import get_dataset
 from generative_recommenders.modules.dlrm_hstu import DlrmHSTUConfig
@@ -129,10 +130,12 @@ class TokenBudgetCollate:
         hstu_config: DlrmHSTUConfig,
         real_rows: int,
         num_blocks: int = 1,
+        int32: bool = False,
     ) -> None:
         self.layout = layout
         self.real_rows = real_rows
         self.num_blocks = num_blocks
+        self.int32 = int32
         self.dummy_rows: int = layout.dummy_rows(real_rows)
         self.cand_time_key: str = hstu_config.candidates_querytime_feature_name
 
@@ -189,7 +192,7 @@ class TokenBudgetCollate:
             torch.cat([weights, weights.new_zeros(d, C)]),
         )
 
-    def __call__(self, samples: Sequence[Sample]) -> TokenBudgetBatch:
+    def __call__(self, samples: Sequence[Any]) -> TokenBudgetBatch:
         b = self.real_rows
         if len(samples) != b * self.num_blocks:
             raise ValueError(
@@ -198,7 +201,112 @@ class TokenBudgetCollate:
         blocks = [
             self._block(samples[i * b : (i + 1) * b]) for i in range(self.num_blocks)
         ]
-        return TokenBudgetBatch(*(torch.cat(parts) for parts in zip(*blocks)))
+        batch = TokenBudgetBatch(*(torch.cat(parts) for parts in zip(*blocks)))
+        return _as_int32(batch) if self.int32 else batch
+
+
+_INT32_MAX: int = torch.iinfo(torch.int32).max
+
+
+def _as_int32(batch: TokenBudgetBatch) -> TokenBudgetBatch:
+    """``batch`` with int32 ids and lengths; raises if a value does not fit."""
+    out = []
+    for t in batch.flat():
+        if t.dtype == torch.int64:
+            if t.numel() and (t.max() > _INT32_MAX or t.min() < -_INT32_MAX):
+                raise ValueError("batch values do not fit in int32")
+            t = t.to(torch.int32)
+        out.append(t)
+    return TokenBudgetBatch(*out)
+
+
+def _dummy_lengths(slack: int, rows: int, uih_len: int) -> List[int]:
+    lengths = []
+    for _ in range(rows):
+        lengths.append(min(slack, uih_len))
+        slack -= lengths[-1]
+    assert slack == 0
+    return lengths
+
+
+class YambdaTokenBudgetCollate(TokenBudgetCollate):
+    """``TokenBudgetCollate`` for Yambda, built with whole-array numpy reads.
+
+    Its samples are dataset indices (``YambdaIndexDataset``), so no per-row
+    ``KeyedJaggedTensor`` is built and split again; the batch is the one
+    ``TokenBudgetCollate`` builds from ``YambdaDataset.get_sample`` rows.
+    """
+
+    def __init__(
+        self,
+        dataset: yambda.YambdaDataset,
+        layout: FeatureLayout,
+        hstu_config: DlrmHSTUConfig,
+        real_rows: int,
+        num_blocks: int = 1,
+        int32: bool = False,
+    ) -> None:
+        super().__init__(layout, hstu_config, real_rows, num_blocks, int32)
+        if layout.contextual_keys != (yambda.USER,) or layout.contextual_lens != (1,):
+            raise ValueError(f"unexpected Yambda contextual features: {layout}")
+        self.dataset = dataset
+
+    def _block(self, samples: Sequence[Any]) -> Tuple[torch.Tensor, ...]:
+        L = self.layout
+        rows = len(samples) + self.dummy_rows
+        tokens = L.tokens(self.real_rows)
+        user, h, p, q = self.dataset.windows(np.asarray(samples, dtype=np.int64))
+        lengths = np.array(
+            fit_to_budget(np.minimum(p - h, L.uih_len).tolist(), tokens),
+            dtype=np.int64,
+        )
+        lengths = np.concatenate(
+            [
+                lengths,
+                np.array(
+                    _dummy_lengths(
+                        int(tokens - lengths.sum()), self.dummy_rows, L.uih_len
+                    ),
+                    dtype=np.int64,
+                ),
+            ]
+        )
+        real = lengths[: len(samples)]
+        starts = np.cumsum(real) - real
+        # The most recent ``real[i]`` listens before ``p[i]``.
+        pos = np.repeat(p - real - starts, real) + np.arange(int(real.sum()))
+        history = self.dataset.history_columns(pos)
+        seq = np.zeros((tokens, len(L.seq_keys)), dtype=np.int64)
+        for i, key in enumerate(L.seq_keys):
+            seq[: len(pos), i] = history[key]
+        cands, valid = self.dataset.candidate_columns(p, q, L.num_candidates)
+        cand = np.zeros((rows, len(L.cand_keys) * L.num_candidates), dtype=np.int64)
+        cand[: len(samples)] = np.concatenate([cands[k] for k in L.cand_keys], axis=1)
+        ctx = np.zeros((rows, 1), dtype=np.int64)
+        ctx[: len(samples), 0] = user
+        weight = np.zeros((rows, L.num_candidates), dtype=np.float32)
+        weight[: len(samples)] = valid
+        return tuple(torch.from_numpy(a) for a in (seq, lengths, ctx, cand, weight))
+
+
+class YambdaIndexDataset(TorchDataset):
+    """A ``GRDataset`` over Yambda whose samples are their own indices, for
+    ``YambdaTokenBudgetCollate``."""
+
+    def __init__(self, dataset: GRDataset) -> None:
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def train_size(self, train_split: float) -> int:
+        return self.dataset.train_size(train_split)
+
+    def __getitem__(self, index: int) -> int:
+        return index
+
+    def __getitems__(self, indices: List[int]) -> List[int]:
+        return list(indices)
 
 
 def make_dataset(
@@ -224,8 +332,27 @@ def make_dataset(
     return GRDataset(cls(hstu_config=hstu_config, is_inference=False, **kwargs))
 
 
-def make_train_eval_loaders(
+def make_collate(
     dataset: GRDataset,
+    layout: FeatureLayout,
+    hstu_config: DlrmHSTUConfig,
+    real_rows: int,
+    num_blocks: int = 1,
+    int32: bool = False,
+) -> Tuple[GRDataset | YambdaIndexDataset, TokenBudgetCollate]:
+    """The dataset to load from and its collate: Yambda batches are built from
+    sample indices with whole-array reads, others from per-sample KJTs."""
+    if isinstance(dataset.dataset, yambda.YambdaDataset):
+        return YambdaIndexDataset(dataset), YambdaTokenBudgetCollate(
+            dataset.dataset, layout, hstu_config, real_rows, num_blocks, int32
+        )
+    return dataset, TokenBudgetCollate(
+        layout, hstu_config, real_rows, num_blocks, int32
+    )
+
+
+def make_train_eval_loaders(
+    dataset: GRDataset | YambdaIndexDataset,
     collate: TokenBudgetCollate,
     batch_size: int,
     train_split: float,
