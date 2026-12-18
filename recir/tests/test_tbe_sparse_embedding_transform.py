@@ -33,10 +33,8 @@ from recir.pipeline_strategies import (
     sdd_pipeline_config,
     semi_sync_pipeline_config,
 )
-from recir.region_transforms.tbe_sparse_embedding import (
-    _LookupSite,
-    TBESparseEmbeddingTransform,
-)
+from recir.region_transforms.tbe.graph_rewrites import _LookupSite
+from recir.region_transforms.tbe_sparse_embedding import TBESparseEmbeddingTransform
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed import ProcessGroup
