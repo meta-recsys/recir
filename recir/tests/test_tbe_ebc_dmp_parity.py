@@ -131,7 +131,12 @@ def _batch(
 
 
 class _EbcDmpParityTest(DTensorTestBase):
-    def _run_training(self, weighted: bool, data_type: DataType) -> None:
+    def _run_training(
+        self,
+        weighted: bool,
+        data_type: DataType,
+        use_experimental_tbe: bool = False,
+    ) -> None:
         torch.manual_seed(0)
         device = torch.device(f"cuda:{self.rank}")
         recir_model = _Model(device, weighted, data_type)
@@ -174,7 +179,9 @@ class _EbcDmpParityTest(DTensorTestBase):
                 ),
                 dense_style="replicate",
                 use_legacy_compile=True,
-                tbe_sparse_config=TBESparseConfig(),
+                tbe_sparse_config=TBESparseConfig(
+                    use_experimental_tbe=use_experimental_tbe
+                ),
             ),
             flatten_batch=flatten_batch,
         )
@@ -187,6 +194,7 @@ class _EbcDmpParityTest(DTensorTestBase):
                 "learning_rate": _LEARNING_RATE,
                 "eps": _EPS,
                 "stochastic_rounding": False,
+                "use_experimental_tbe": use_experimental_tbe,
             }
         )
         fused = EmbeddingComputeKernel.FUSED.value
@@ -265,6 +273,16 @@ class EbcDmpParityOneGpuTest(_EbcDmpParityTest):
     def test_weighted_training_matches_dmp(self) -> None:
         self._run_training(weighted=True, data_type=DataType.FP32)
 
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_fp16_training_matches_dmp(self) -> None:
+        self._run_training(weighted=False, data_type=DataType.FP16)
+
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_fp16_weighted_training_matches_dmp(self) -> None:
+        self._run_training(weighted=True, data_type=DataType.FP16)
+
 
 class EbcDmpParityTwoGpuTest(_EbcDmpParityTest):
     @property
@@ -275,3 +293,20 @@ class EbcDmpParityTwoGpuTest(_EbcDmpParityTest):
     @with_comms
     def test_weighted_training_matches_dmp(self) -> None:
         self._run_training(weighted=True, data_type=DataType.FP32)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_training_matches_dmp(self) -> None:
+        self._run_training(weighted=False, data_type=DataType.FP16)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_weighted_training_matches_dmp(self) -> None:
+        self._run_training(weighted=True, data_type=DataType.FP16)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_tbe_v2_forward_matches_dmp(self) -> None:
+        self._run_training(
+            weighted=False, data_type=DataType.FP16, use_experimental_tbe=True
+        )

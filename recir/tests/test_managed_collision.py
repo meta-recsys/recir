@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 import torch
 from recir.ops.fake.managed_collision import (
+    localize_mpzch_table,
+    mpzch_lookup,
     mpzch_remap,
     patch_mc_ebc_for_tracing,
     remap_rows,
@@ -78,7 +80,7 @@ def _rank_ids(count_per_bucket: int, device: torch.device) -> torch.Tensor:
 
 def _remap_rows(
     module: HashZchManagedCollisionModule, values: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``remap_rows`` on the module's own state."""
     return remap_rows(
         module,
@@ -131,6 +133,33 @@ class MPZCHRemapTest(unittest.TestCase):
             torch.equal(module._hash_zch_identities, reference._hash_zch_identities)
         )
         self.assertFalse(module.training)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
+    def test_lookup_reads_like_eval_mode_and_changes_nothing(self) -> None:
+        # FBGEMM's CPU kernel takes no TTL scores, which TorchRec's eval remap
+        # computes too, so this runs on CUDA.
+        device = torch.device("cuda")
+        module = _rank_module(device, opt_in=False)
+        stored = _rank_ids(1, device)
+        with _clock(_HOUR):
+            stored_rows = mpzch_remap(module, _TABLE, stored)
+        reference = copy.deepcopy(module).eval()
+        identities = module._hash_zch_identities.clone()
+        metadata = cast(torch.Tensor, module._hash_zch_metadata).clone()
+        # New IDs in the stored IDs' buckets, looked up an hour later, through a
+        # module in training mode.
+        values = torch.cat((stored, _rank_ids(2, device)[: _BUCKETS // 2]))
+        with _clock(_HOUR + 1):
+            rows = mpzch_lookup(module, _TABLE, values)
+            expected_rows, _ = _module_remap(reference, values)
+
+        torch.testing.assert_close(rows, expected_rows)
+        torch.testing.assert_close(rows[: stored.numel()], stored_rows)
+        self.assertTrue(torch.equal(module._hash_zch_identities, identities))
+        self.assertTrue(
+            torch.equal(cast(torch.Tensor, module._hash_zch_metadata), metadata)
+        )
+        self.assertTrue(module.training)
 
     def test_negative_ids_are_refused(self) -> None:
         module = _rank_module(torch.device("cpu"), opt_in=False)
@@ -232,12 +261,18 @@ def _unsupported_setups() -> list[
             setter("_hash_zch_runtime_meta", torch.zeros(16, 1, dtype=torch.int64)),
         ),
         ("per-feature lookups", setter("_enable_per_feature_lookups", True)),
+        (
+            "multiple features per table",
+            lambda mc_ebc: mc_ebc._managed_collision_collection._table_to_features[
+                "table_1"
+            ].append("extra_feature"),
+        ),
     ]
 
 
 class PatchedMCEBCTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
-    def test_matches_torchrec_forward_in_training_and_raises_in_eval(self) -> None:
+    def test_matches_torchrec_forward_in_training_and_eval(self) -> None:
         device = torch.device("cuda")
         mc_ebc = _mc_ebc(device)
         reference = copy.deepcopy(mc_ebc)
@@ -247,22 +282,33 @@ class PatchedMCEBCTest(unittest.TestCase):
             values=torch.tensor(_VALUES, device=device),
             lengths=torch.tensor(_LENGTHS, device=device),
         )
-        with _clock(_HOUR):
-            pooled, remapped = mc_ebc(features)
-            expected, _ = reference(features)
+        # Eval looks up the IDs that training stored, and others, an hour later.
+        eval_features = KeyedJaggedTensor(
+            keys=_KEYS,
+            values=torch.tensor(_VALUES, device=device) + 4,
+            lengths=torch.tensor(_LENGTHS, device=device),
+        )
+        for training, hour, batch in (
+            (True, _HOUR, features),
+            (False, _HOUR + 1, features),
+            (False, _HOUR + 1, eval_features),
+        ):
+            mc_ebc.train(training)
+            reference.train(training)
+            with self.subTest(training=training, hour=hour), _clock(hour):
+                pooled, remapped = mc_ebc(batch)
+                expected, _ = reference(batch)
 
-        self.assertIsNone(remapped)
-        self.assertEqual(pooled.keys(), expected.keys())
-        torch.testing.assert_close(pooled.values(), expected.values())
-        torch.testing.assert_close(
-            dict(mc_ebc.named_buffers()), dict(reference.named_buffers())
-        )
-        torch.testing.assert_close(
-            dict(mc_ebc.named_parameters()), dict(reference.named_parameters())
-        )
-        mc_ebc.eval()
-        with self.assertRaisesRegex(NotImplementedError, "training mode only"):
-            mc_ebc(features)
+                self.assertIsNone(remapped)
+                self.assertEqual(pooled.keys(), expected.keys())
+                torch.testing.assert_close(pooled.values(), expected.values())
+                torch.testing.assert_close(
+                    dict(mc_ebc.named_buffers()), dict(reference.named_buffers())
+                )
+                torch.testing.assert_close(
+                    dict(mc_ebc.named_parameters()),
+                    dict(reference.named_parameters()),
+                )
 
     def test_unsupported_setups_are_refused(self) -> None:
         for error, change in _unsupported_setups():
@@ -271,3 +317,16 @@ class PatchedMCEBCTest(unittest.TestCase):
                 change(mc_ebc)
                 with self.assertRaisesRegex(NotImplementedError, error):
                     patch_mc_ebc_for_tracing(mc_ebc)
+
+    def test_localize_rejects_mismatched_output_size(self) -> None:
+        mc_ebc = _mc_ebc(torch.device("cpu"))
+        ebc = cast(EmbeddingBagCollection, mc_ebc._embedding_module)
+        ebc.embedding_bag_configs()[0].num_embeddings = 999
+        with self.assertRaisesRegex(ValueError, "collision output_size"):
+            localize_mpzch_table(
+                mc_ebc,
+                "_embedding_module.embedding_bags.table_0.weight",
+                range(0, 16),
+                torch.device("cpu"),
+                world_size=1,
+            )

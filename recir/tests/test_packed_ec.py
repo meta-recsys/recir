@@ -57,8 +57,7 @@ def _per_key(
 
 
 def _kjt(*per_key: torch.Tensor) -> KeyedJaggedTensor:
-    """The KJT of ``_per_key``'s tensors, carrying per-key sizes as XSM's HSTU
-    preparation op declares them."""
+    """The KJT of ``_per_key``'s tensors, carrying explicit per-key sizes."""
     *values, lengths = per_key
     return KeyedJaggedTensor(
         keys=_KEYS,
@@ -124,6 +123,18 @@ class PackedEcTraceTest(unittest.TestCase):
                 [rows.meta["val"].dtype for rows in outputs[::2]],
                 [torch.bfloat16] * len(_KEYS),
             )
+
+    def test_rejects_inverse_indices(self) -> None:
+        ec = _ec(torch.device("cpu"))
+        patch_ec_for_packed_tracing(ec, torch.float32)
+        features = KeyedJaggedTensor(
+            keys=_KEYS,
+            values=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            lengths=torch.ones(len(_KEYS), dtype=torch.int64),
+            inverse_indices=(["k"], torch.tensor([[0]], dtype=torch.int64)),
+        )
+        with self.assertRaisesRegex(NotImplementedError, "inverse_indices"):
+            ec(features)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

@@ -13,10 +13,15 @@ Kept dependency-free (torch only) so both ``recir.api`` and the lower
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import Generator
+from contextlib import AbstractContextManager, contextmanager
+from functools import partial
+from typing import Any, cast, Generator
 
 import torch
+import torch.utils._pytree as pytree
+from torch._dispatch.python import enable_python_dispatcher
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental import _config as symbolic_shapes_config
 
 
 @contextmanager
@@ -61,3 +66,44 @@ def _enable_compile() -> Generator[None, None, None]:
                 torch.compiler._is_compiling_flag = orig_compiling_flag
     finally:
         torch._utils.is_compiling.__code__ = orig_is_compiling_code  # pyre-ignore[16]
+
+
+@contextmanager
+def _symbolic_shape_tracing(fake_mode: FakeTensorMode) -> Generator[None, None, None]:
+    """Trace as ``make_fx(tracing_mode="symbolic")`` would, when ``fake_mode``
+    has a ShapeEnv (on the HybridParallel path, whose batch dims are symbolic):
+
+    - Composite ops take their Python decompositions; their C++ kernels guard
+      the sizes to integers (``F.pad``; dropout's ``numel() > 0``).
+    - Size checks that fall back to a default for sizes without trace-time
+      values (``guard_or_false``) fall back for batch dims too. Otherwise a
+      batch of one, broadcast against a bias, takes the bias's size of 1, a
+      constant in every later batch.
+
+    Static-shape traces keep the C++ kernels: off CUDA, C++ dropout records the
+    ``bernoulli_`` draw that ``DropoutPRNGTransform`` rewrites for TPU.
+    """
+    if fake_mode.shape_env is None:
+        yield
+        return
+    with enable_python_dispatcher(), _backed_size_oblivious():
+        yield
+
+
+def _backed_size_oblivious() -> AbstractContextManager[None]:
+    """Make fakes created in this scope give sizes of 0 and 1 size-like
+    symbols, which no guard replaces with 0 or 1. HybridParallel creates its
+    batch dims and traces them under this one flag."""
+    return cast(Any, symbolic_shapes_config).patch(backed_size_oblivious=True)
+
+
+def _static_fakes(fake_mode: FakeTensorMode, tree: Any) -> Any:
+    """``tree`` with each tensor replaced by a fake of static shape.
+
+    State shapes never change. Unlike make_fx's own conversion, static fakes
+    keep their dims concrete instead of symbols that duck sizing merges with
+    equal batch dims.
+    """
+    return pytree.tree_map_only(
+        torch.Tensor, partial(fake_mode.from_tensor, static_shapes=True), tree
+    )

@@ -48,6 +48,11 @@ def _packed_ec_forward(
     *,
     output_dtype: torch.dtype,
 ) -> dict[str, JaggedTensor]:
+    if features.inverse_indices_or_none() is not None:
+        raise NotImplementedError(
+            "Traceable packed EmbeddingCollection forward does not support "
+            "KJT inverse_indices."
+        )
     # Without per-key sizes, each feature's IDs, and so its reverse indices, get
     # sizes untied from the input's.
     if is_fake(features.values()) and features._length_per_key is None:
@@ -63,7 +68,11 @@ def _packed_ec_forward(
     # Every table is deduplicated before the first lookup: the TBE transform
     # groups the tables' lookups and needs all of a group's IDs before its first.
     for table_index, embedding in enumerate(self.embeddings.values()):
-        jts = [jt_dict[name] for name in self._feature_names[table_index]]
+        feature_names = self._feature_names[table_index]
+        if not feature_names:
+            tables.append((embedding, [], None, []))
+            continue
+        jts = [jt_dict[name] for name in feature_names]
         ids = torch.cat([jt.values() for jt in jts])
         rows = cast(nn.Embedding, embedding).num_embeddings
         # One feature spanning the table: hash sizes [0, rows], offsets [0, 1].
@@ -85,6 +94,8 @@ def _packed_ec_forward(
     for names, (embedding, jts, unique, reverse_per_feature) in zip(
         self._embedding_names_by_table, tables
     ):
+        if unique is None:
+            continue
         packed = embedding(unique).to(output_dtype)
         for name, jt, reverse in zip(names, jts, reverse_per_feature):
             out[name] = JaggedTensor.from_packed_values(
