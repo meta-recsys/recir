@@ -342,6 +342,20 @@ class PropagateBatchInputMetaTest(unittest.TestCase):
 
         self.assertFalse(out.meta.get("is_batch_input"))
 
+    def test_empty_reduction_dims_drop_batch_axis(self) -> None:
+        for op in (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim):
+            for keepdim in (False, True):
+                with self.subTest(op=op, keepdim=keepdim):
+                    graph = fx.Graph()
+                    x = _make_placeholder(graph, "x", torch.empty(2, 3))
+                    out = graph.call_function(op, args=(x, [], keepdim))
+                    graph.output(out)
+
+                    self._run_propagation_on(graph)
+
+                    self.assertFalse(out.meta.get("is_batch_input"))
+                    self.assertNotIn("batch_dim", out.meta)
+
     def test_mean_dim_non_batch_propagates(self) -> None:
         """mean.dim on a non-batch axis preserves batch_dim (RMSNorm pattern)."""
         graph = fx.Graph()
@@ -786,6 +800,21 @@ class PropagateFSDPShardedMetaTest(unittest.TestCase):
         propagate_fsdp_sharded_meta(fx.GraphModule(torch.nn.Module(), graph))
 
         self.assertFalse(reduced.meta.get("is_fsdp_sharded", False))
+
+    def test_empty_reduction_dims_drop_fsdp_axis(self) -> None:
+        for op in (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim):
+            for keepdim in (False, True):
+                with self.subTest(op=op, keepdim=keepdim):
+                    graph = fx.Graph()
+                    x = self._placeholder(graph, "x", (2, 3), fsdp=True)
+                    out = graph.call_function(op, args=(x, [], keepdim))
+                    graph.output(out)
+
+                    gm = fx.GraphModule(torch.nn.Module(), graph)
+                    propagate_fsdp_sharded_meta(gm)
+
+                    self.assertFalse(out.meta.get("is_fsdp_sharded"))
+                    self.assertNotIn("fsdp_shard_dim", out.meta)
 
     def test_transpose_moves_axis_when_shape_is_unchanged(self) -> None:
         graph = fx.Graph()
