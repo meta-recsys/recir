@@ -69,7 +69,6 @@ from recir.examples.dlrmv3.common.data import (
     make_dataset,
     make_train_eval_loaders,
     TokenBudgetBatch,
-    TokenBudgetCollate,
 )
 from recir.examples.dlrmv3.common.metrics import (
     log_metrics,
@@ -85,6 +84,7 @@ from recir.examples.dlrmv3.tpu.embedding_backends import (
     make_dispatchers,
     prepare_backend,
 )
+from recir.examples.dlrmv3.tpu.jagged import recir_jagged_ops
 from recir.region_transforms.dropout_prng import DropoutPRNGTransform
 from recir.training import tpu_runtime  # noqa: F401 -- also registers gr/fbgemm ops
 from recir.training.compile import (
@@ -182,6 +182,12 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         self._push_sparse_lr()
         return super()._run_step(compiled_step, batch)
 
+    def _syncs_state_every_step(self) -> bool:
+        # Only the CPU backend reads host state between steps (its sparse LR
+        # buffer). SparseCore tables take their LR from a host-side schedule, and
+        # checkpoints flush device state themselves.
+        return self._fused_opt is not None
+
     def _push_sparse_lr(self) -> None:
         """Send the current sparse LR into the CPU backend's fused optimizer."""
         if self._fused_opt is None or self._sparse_lr_buffer is None:
@@ -202,6 +208,23 @@ def _attention_scope(backend: str) -> Callable[[], ContextManager[None]]:
     return functools.partial(attention_backend, backend, jax.device_count())
 
 
+def _trace_scope(
+    attention_backend: str, jagged_ops: str
+) -> Callable[[], ContextManager[None]]:
+    """What the step is traced under: the attention backend's rebinding, plus
+    recir's packed jagged concat/split unless ``jagged_ops`` is ``gr``."""
+    attention = _attention_scope(attention_backend)
+    if jagged_ops == "gr":
+        return attention
+
+    @contextlib.contextmanager
+    def scope() -> Iterator[None]:
+        with attention(), recir_jagged_ops():
+            yield
+
+    return scope
+
+
 def _parse(
     argv: Optional[Sequence[str]],
 ) -> Tuple[DLRMv3TrainConfig, argparse.Namespace]:
@@ -217,6 +240,10 @@ def _parse(
         choices=("baseline", "pallas_jagged", "helion"),
         default="baseline",
     )
+    # GR's jagged concat/split: padded (gr) or recir's packed ops (recir).
+    # Default gr: with both packed ops the 8x8 14-layer loss goes NaN (under
+    # investigation, P2651657056).
+    parser.add_argument("--jagged_ops", choices=("recir", "gr"), default="gr")
     parser.add_argument("--profile_dir", default="")
     parser.add_argument("--profile_start_step", type=int, default=0)
     parser.add_argument("--profile_end_step", type=int, default=0)
@@ -278,8 +305,8 @@ class TPUTrainer:
     ) -> None:
         self.cfg = cfg
         self.args = args
-        self.attention: Callable[[], ContextManager[None]] = _attention_scope(
-            args.attention_backend
+        self.attention: Callable[[], ContextManager[None]] = _trace_scope(
+            args.attention_backend, args.jagged_ops
         )
         self.hstu = cfg.hstu_config()
         self.tables = cfg.embedding_tables()

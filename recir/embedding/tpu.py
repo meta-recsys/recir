@@ -951,12 +951,15 @@ class TPUSparseArchDispatcher:
                 and isinstance(n.args[1], str)
                 and n.args[1].startswith(bwd_prefix)
             )
-            if len(grad_indices) < len(sc_keys):
-                logger.warning(
-                    "[tpu] SparseCore features without a gradient (unused by the loss): %s",
-                    [k for i, k in enumerate(sc_keys) if i not in grad_indices],
-                )
-            sparsecore.expect_gradients(grad_indices)
+            # A forward-only graph (an eval step compiled with the train step)
+            # delivers no gradients and must not clear the train step's set.
+            if grad_indices:
+                if len(grad_indices) < len(sc_keys):
+                    logger.warning(
+                        "[tpu] SparseCore features without a gradient (unused by the loss): %s",
+                        [k for i, k in enumerate(sc_keys) if i not in grad_indices],
+                    )
+                sparsecore.expect_gradients(grad_indices)
             _bf16_gradients(gm, bwd_prefix)
             bf16 = _bf16_activations(gm, f"{_sparsecore_prefix(oid)}::output::")
             sparsecore.bf16_outputs([sc_keys[i] for i in bf16])

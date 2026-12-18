@@ -65,6 +65,7 @@ def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timestamp", type=int, default=0)
     parser.add_argument("--sample_offset", type=int, default=0)
     parser.add_argument("--target_chips", type=int, default=0)
+    parser.add_argument("--jagged_ops", choices=("recir", "gr"), default="recir")
     return parser.parse_args(argv)
 
 
@@ -92,6 +93,7 @@ def _trainer(
         embedding_backend="tpu",
         sparsecore_tables="",
         attention_backend="baseline",
+        jagged_ops=args.jagged_ops,
         profile_dir="",
         profile_start_step=0,
         profile_end_step=0,

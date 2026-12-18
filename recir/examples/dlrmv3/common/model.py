@@ -229,6 +229,22 @@ class DlrmV3TrainModule(nn.Module):
         )
         return uih, candidates
 
+    def merged_sparse_inputs(
+        self,
+        uih_seq: torch.Tensor,
+        uih_lengths: torch.Tensor,
+        ctx: torch.Tensor,
+        cand: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The merged KJT's (values, lengths) that ``DlrmHSTU.preprocess``
+        feeds the embedding collection: the UIH keys then the candidate keys,
+        each feature-major over the given rows."""
+        uih, candidates = self._kjts(uih_seq, uih_lengths, ctx, cand)
+        return (
+            torch.cat([uih.values(), candidates.values()]),
+            torch.cat([uih.lengths(), candidates.lengths()]),
+        )
+
     def sparse_io_shapes(
         self, real_rows: int, num_blocks: int = 1
     ) -> Tuple[List[str], Dict[str, JaggedTensor]]:

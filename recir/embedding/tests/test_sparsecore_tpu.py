@@ -196,8 +196,34 @@ def _trace(
     return gm, pytree.tree_leaves([params, buffers, {}])
 
 
+def _trace_forward(
+    wrapper: nn.Module, values: torch.Tensor, lengths: torch.Tensor
+) -> Tuple[Any, List[Any]]:
+    """A forward-only graph, like the eval step compiled with the train step."""
+    fake = FakeTensorMode()
+    params = dict(wrapper.named_parameters(remove_duplicate=False))
+    buffers = dict(wrapper.named_buffers(remove_duplicate=False))
+
+    def fn(params, buffers, states, values, lengths):
+        with (
+            stateless._reparametrize_module(wrapper, {**params, **buffers}),
+            torch.no_grad(),
+        ):
+            return wrapper(values, lengths), params, buffers, states
+
+    with fake, _enable_compile():
+        gm = make_fx(fn, tracing_mode="fake")(
+            params, buffers, {}, fake.from_tensor(values), fake.from_tensor(lengths)
+        )
+    return gm, pytree.tree_leaves([params, buffers, {}])
+
+
 def _run(
-    used: List[str], lower: bool, bf16: bool = False, overlap: bool = False
+    used: List[str],
+    lower: bool,
+    bf16: bool = False,
+    overlap: bool = False,
+    with_eval: bool = False,
 ) -> Dict[str, Any]:
     torch.manual_seed(0)
     tables = [
@@ -247,6 +273,9 @@ def _run(
     dispatcher.install_eager(wrapper)
     gm, flat_state = _trace(wrapper, opt, values, lengths)
     gm, _ = dispatcher.install_graph(gm, flat_state)
+    if with_eval:
+        eval_gm, eval_state = _trace_forward(wrapper, values, lengths)
+        dispatcher.install_graph(eval_gm, eval_state)
     if lower:
         mesh, axis, _ = _gspmd_mesh(jax.devices(), len(jax.devices()))
         sparsecore.jax_sharding = NamedSharding(mesh, P(axis, None))
@@ -322,6 +351,9 @@ class SparseCoreInGraphTest(unittest.TestCase):
 
     def test_eager_step_matches_torch(self) -> None:
         self._check(_run(["f0", "f1", "f2"], lower=False), [[0, 1]])
+
+    def test_forward_only_graph_keeps_the_expected_gradients(self) -> None:
+        self._check(_run(["f0", "f1", "f2"], lower=False, with_eval=True), [[0, 1]])
 
     def test_eager_unused_feature_counts_as_zero_gradient(self) -> None:
         self._check(_run(["f0", "f2"], lower=False), [[0]])
