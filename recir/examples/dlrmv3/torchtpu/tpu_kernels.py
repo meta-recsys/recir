@@ -15,7 +15,16 @@ that holds the fbgemm op. The public ops (``jagged_to_padded_dense``,
 wrappers around the ``*_forward`` ops below, whose backward calls the others.
 
 Every output size comes from an argument (``max_lengths``, ``total_L``,
-``num_dense_output_rows``), so nothing reads tensor data on the host.
+``num_dense_output_rows``), so nothing reads tensor data on the host. Every
+kernel moves rows with gathers: TPU scatters serialize on colliding writes.
+Per-row offsets come from ``_segment_broadcast``, not from ``searchsorted``
+or a lookup into a per-sequence table, which TorchTPU lowers to a gather of
+one element per row.
+
+``register()`` also routes GR's jagged concat and split to recir's
+``concat_2d_jagged`` and ``split_2d_jagged``, which gather only the real rows
+and are each other's backward. GR's PyTorch versions pad both sides to the
+longer one's max length and scatter back.
 
 ``register()`` also gives ATen ops that torch_tpu has no kernel for (the
 multitask loss's ``log_sigmoid``) their ``torch._decomp`` decomposition, and
@@ -27,6 +36,8 @@ its compiler cannot lower.
 import logging
 from collections.abc import Callable, Sequence
 
+import generative_recommenders.ops.pytorch.pt_jagged_tensors as gr_jagged
+import recir.ops.jagged_ops  # noqa: F401 (defines torch.ops.recir.*)
 import torch
 import torch.utils._pytree as pytree
 from torch._decomp import get_decompositions
@@ -73,6 +84,17 @@ def jagged_to_padded_dense_forward(
     return torch.where(mask, gathered, values.new_full((), padding_value))
 
 
+def _segment_broadcast(per_segment: Tensor, starts: Tensor, n: int) -> Tensor:
+    """``[n]`` int32: ``per_segment[s]`` at every position of segment ``s``, the
+    segments starting at the non-decreasing ``starts``; positions past the last
+    start take the last value. Each value's jump from its predecessor is added at
+    its start and the sum taken: one scatter of len(starts) elements and a cumsum."""
+    values = per_segment.int()
+    jumps = values - torch.cat([values.new_zeros(1), values[:-1]])
+    delta = values.new_zeros(n + 1).index_add(0, starts.clamp(max=n), jumps)
+    return delta[:n].cumsum(0, dtype=torch.int32)
+
+
 def dense_to_jagged_forward(
     dense: Tensor, offsets: Sequence[Tensor], total_L: int | None = None
 ) -> Tensor:
@@ -81,13 +103,18 @@ def dense_to_jagged_forward(
         total_L = int(off[-1].item())
     batch, max_len = dense.shape[:2]
     inner = dense.shape[2:]
-    positions, mask = _padded_positions(off, max_len)
-    # Padding slots all write one spare row, dropped below. Jagged positions
-    # past max_len are not written and stay 0, as in fbgemm.
-    target = torch.where(mask, positions, total_L).reshape(-1)
-    out = dense.new_zeros((total_L + 1, *inner))
-    out = out.index_put((target,), dense.reshape(batch * max_len, *inner))
-    return out[:total_L]
+    if batch * max_len == 0:
+        return dense.new_zeros((total_L, *inner))
+    starts = off[:-1]
+    rows = torch.arange(total_L, device=off.device, dtype=torch.int32)
+    seg_base = torch.arange(batch, device=off.device) * max_len - starts
+    src = rows + _segment_broadcast(seg_base, starts, total_L)
+    # Jagged positions past max_len are not written and stay 0, as in fbgemm.
+    limit = _segment_broadcast(starts + max_len, starts, total_L)
+    valid = (rows < limit) & (rows < off[-1])
+    gathered = dense.reshape(batch * max_len, *inner)[src.clamp(0, batch * max_len - 1)]
+    valid = valid.reshape(-1, *([1] * len(inner)))
+    return torch.where(valid, gathered, dense.new_zeros(()))
 
 
 def jagged_to_padded_dense_backward(
@@ -159,6 +186,114 @@ def fbgemm_kernels() -> dict[str, Callable[..., Tensor]]:
     }
 
 
+def concat_2D_jagged_jagged(
+    values_left: Tensor,
+    values_right: Tensor,
+    max_len_left: int,
+    max_len_right: int,
+    offsets_left: Tensor,
+    offsets_right: Tensor,
+) -> Tensor:
+    """GR's ``_concat_2D_jagged_jagged``, as recir's gather-only op."""
+    return torch.ops.recir.concat_2d_jagged(
+        values_left, offsets_left.long(), values_right, offsets_right.long()
+    )
+
+
+def split_2D_jagged_jagged(
+    max_seq_len: int,
+    values: Tensor,
+    offsets_left: Tensor,
+    offsets_right: Tensor,
+    total_len_left: int | None = None,
+    total_len_right: int | None = None,
+) -> tuple[Tensor, Tensor]:
+    """GR's ``_split_2D_jagged_jagged``, as recir's gather-only op."""
+    if total_len_left is None and total_len_right is None:
+        total_len_left = int(offsets_left[-1].item())
+    if total_len_left is None:
+        assert total_len_right is not None
+        total_len_left = values.shape[0] - total_len_right
+    if total_len_right is None:
+        total_len_right = values.shape[0] - total_len_left
+    return torch.ops.recir.split_2d_jagged(
+        values,
+        offsets_left.long(),
+        offsets_right.long(),
+        total_len_left,
+        total_len_right,
+    )
+
+
+def concat_2d_jagged(
+    values_left: Tensor,
+    offsets_left: Tensor,
+    values_right: Tensor,
+    offsets_right: Tensor,
+    output_size: int | None = None,
+) -> Tensor:
+    """recir's ``concat_2d_jagged``: sequence b is left b then right b, read with
+    one gather from the two value tensors stacked. An empty side reads as zeros
+    whatever its offsets, as split's backward passes it."""
+    n_left, n_right = values_left.shape[0], values_right.shape[0]
+    n = n_left + n_right if output_size is None else output_size
+    batch = offsets_left.shape[0] - 1
+    off_l, off_r = offsets_left.int(), offsets_right.int()
+    starts = (off_l + off_r)[:batch]
+    rows = torch.arange(n, device=values_left.device, dtype=torch.int32)
+    # Left row off_l[b] + i sits at output starts[b] + i, and right row
+    # off_r[b] + j at starts[b] + len_left[b] + j = off_r[b] + off_l[b + 1] + j.
+    right_off = _segment_broadcast(off_r[:batch], starts, n)
+    left_end = _segment_broadcast(off_l[1:], starts, n)
+    is_left = rows < right_off + left_end
+    src = torch.where(is_left, rows - right_off, n_left + rows - left_end)
+    valid = rows < off_l[-1] + off_r[-1]
+    if n_left == 0:
+        valid = valid & ~is_left
+    if n_right == 0:
+        valid = valid & is_left
+    stacked = torch.cat([values_left, values_right])
+    if stacked.shape[0] == 0:
+        return values_left.new_zeros((n, *values_left.shape[1:]))
+    out = stacked[src.clamp(0, stacked.shape[0] - 1)]
+    valid = valid.reshape(-1, *([1] * (out.dim() - 1)))
+    return torch.where(valid, out, out.new_zeros(()))
+
+
+def split_2d_jagged(
+    values: Tensor,
+    offsets_left: Tensor,
+    offsets_right: Tensor,
+    seq_len_a: int,
+    seq_len_b: int,
+) -> tuple[Tensor, Tensor]:
+    """recir's ``split_2d_jagged``, the inverse of :func:`concat_2d_jagged`."""
+    batch = offsets_left.shape[0] - 1
+    off_l, off_r = offsets_left.int(), offsets_right.int()
+    inner = values.shape[1:]
+
+    def side(n: int, starts: Tensor, shift: Tensor, total: Tensor) -> Tensor:
+        if values.shape[0] == 0:
+            return values.new_zeros((n, *inner))
+        rows = torch.arange(n, device=values.device, dtype=torch.int32)
+        src = rows + _segment_broadcast(shift, starts, n)
+        out = values[src.clamp(0, values.shape[0] - 1)]
+        valid = (rows < total).reshape(-1, *([1] * len(inner)))
+        return torch.where(valid, out, out.new_zeros(()))
+
+    left = side(seq_len_a, off_l[:batch], off_r[:batch], off_l[-1])
+    right = side(seq_len_b, off_r[:batch], off_l[1:], off_r[-1])
+    return left, right
+
+
+def recir_kernels() -> dict[str, Callable[..., object]]:
+    """recir op name -> its TorchTPU implementation."""
+    return {
+        "concat_2d_jagged": concat_2d_jagged,
+        "split_2d_jagged": split_2d_jagged,
+    }
+
+
 def aten_decomposed() -> list[torch._ops.OpOverload]:
     """ATen ops the HSTU multitask loss reaches that torch_tpu may lack."""
     return [
@@ -193,7 +328,7 @@ def autocast_fp32(
 _LIBS: dict[str, torch.library.Library] = {}
 
 
-def _impl(namespace: str, name: str, fn: Callable[..., Tensor], key: str) -> None:
+def _impl(namespace: str, name: str, fn: Callable[..., object], key: str) -> None:
     if namespace not in _LIBS:
         _LIBS[namespace] = torch.library.Library(namespace, "IMPL")
     _LIBS[namespace].impl(name, fn, key)
@@ -219,6 +354,14 @@ def register(key: str = "PrivateUse1") -> list[str]:
         if not has_kernel(f"fbgemm::{name}", key):
             _impl("fbgemm", name, fn, key)
             registered.append(f"fbgemm::{name}")
+    for name, fn in recir_kernels().items():
+        if not has_kernel(f"recir::{name}", key):
+            _impl("recir", name, fn, key)
+            registered.append(f"recir::{name}")
+    if gr_jagged._concat_2D_jagged_jagged is not concat_2D_jagged_jagged:
+        gr_jagged._concat_2D_jagged_jagged = concat_2D_jagged_jagged
+        gr_jagged._split_2D_jagged_jagged = split_2D_jagged_jagged
+        registered.append("generative_recommenders: concat/split -> recir")
     for op, fn in get_decompositions(aten_decomposed()).items():
         assert isinstance(op, torch._ops.OpOverload)
         name = _aten_name(op)
