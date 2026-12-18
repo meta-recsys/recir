@@ -81,7 +81,8 @@ def _cumsum_lengths(lengths: torch.Tensor, dim: int) -> torch.Tensor:
     # raising, and the caller reads rows from the wrong end of the tensor.
     if lengths.dtype == torch.int64:
         return torch.cumsum(lengths, dim=dim, dtype=torch.int32).to(torch.int64)
-    return torch.cumsum(lengths, dim=dim)
+    # torch.cumsum promotes other integer dtypes to int64; fbgemm keeps them.
+    return torch.cumsum(lengths, dim=dim, dtype=lengths.dtype)
 
 
 def _batched_complete_cumsum_impl(values: torch.Tensor) -> torch.Tensor:

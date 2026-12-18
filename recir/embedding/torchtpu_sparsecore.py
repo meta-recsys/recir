@@ -170,8 +170,14 @@ def install_sparsecore_embeddings(
     world_size: int,
     device: torch.device,
     num_sc_per_device: Optional[int] = None,
+    use_custom_embedding_formatting: bool = True,
 ) -> TorchTPUSparseCoreBackedEC:
-    """Move dense weights to device and swap EmbeddingCollection with SparseCore."""
+    """Move dense weights to device and swap EmbeddingCollection with SparseCore.
+
+    ``use_custom_embedding_formatting`` is passed to
+    ``SparseCoreFusedEmbeddingCollection``: False formats the activations with
+    plain view/transpose ops instead of torch_tpu's activation unstack.
+    """
     check_binding(model, embedding_collection_fqn)
     if not feature_totals or rows <= 0:
         raise ValueError("rows must be positive and feature_totals non-empty")
@@ -212,6 +218,7 @@ def install_sparsecore_embeddings(
         num_sc_per_device=num_sc,
         auto_stack=True,
         wrap_dtensor=False,
+        use_custom_embedding_formatting=use_custom_embedding_formatting,
     )
     preprocessor = SparseCoreInputPreprocessor(
         tables=sc_tables,

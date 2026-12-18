@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from generative_recommenders.dlrm_v3.configs import (
     get_embedding_table_config,
@@ -29,6 +29,29 @@ from torchrec.distributed.embedding_types import OptimType
 from torchrec.modules.embedding_configs import DataType, EmbeddingConfig
 from torchrec.optim.clipping import GradientClipping
 from torchrec.optim.warmup import WarmupPolicy, WarmupStage
+
+
+# A production-style recipe, selected by ``--recipe adamw`` in place of the
+# ``dense_*``/``sparse_*`` flags: AdamW with value clipping for the dense
+# parameters and row-wise Adagrad for the tables. ``--warmup_steps`` warms both
+# up; the LR then stays constant (no decay).
+ADAMW_DENSE_OPTIMIZER: Dict[str, Any] = {
+    "optim_type": OptimType.ADAMW,
+    "lr": 4e-4,
+    "eps": 1e-5,
+    "beta1": 0.9,
+    "beta2": 0.998,
+    "weight_decay": 1e-4,
+    "gradient_clipping": GradientClipping.VALUE,
+    "max_gradient": 1.0,
+}
+ADAMW_SPARSE_OPTIMIZER: Dict[str, Any] = {
+    "optim_type": OptimType.ROWWISE_ADAGRAD,
+    "lr": 0.02,
+    "eps": 1e-3,
+}
+# The LR at the first step of ``--warmup_steps``, as a fraction of the base LR.
+WARMUP_START = 0.1
 
 
 @dataclass
@@ -85,6 +108,11 @@ class DLRMv3TrainConfig:
     sparse_lr: float = 1e-3
     eps: float = 1e-8
     warmup_iters: int = 0
+    # "gr" builds the optimizers from the dense_*/sparse_* flags; "adamw" uses
+    # ADAMW_DENSE_OPTIMIZER and ADAMW_SPARSE_OPTIMIZER. ``warmup_steps`` ramps
+    # both LRs linearly from WARMUP_START to 1x, then holds; 0 means no ramp.
+    recipe: str = "gr"
+    warmup_steps: int = 0
     ckpt_dir: str = ""
     ckpt_every: int = 0
     resume_from: str = ""
@@ -94,6 +122,12 @@ class DLRMv3TrainConfig:
     embedding_dim: int = 0
     num_layers: int = 0
     hash_size: int = 0
+
+    def __post_init__(self) -> None:
+        if self.recipe not in ("gr", "adamw"):
+            raise ValueError("--recipe must be gr or adamw")
+        if self.warmup_steps and self.warmup_iters:
+            raise ValueError("pass --warmup_steps or --warmup_iters, not both")
 
     def hstu_config(self) -> DlrmHSTUConfig:
         if yambda.is_yambda(self.dataset):
@@ -146,6 +180,14 @@ class DLRMv3TrainConfig:
         )
 
     def _warmup(self) -> List[WarmupStage]:
+        if self.warmup_steps:
+            return [
+                WarmupStage(
+                    policy=WarmupPolicy.LINEAR,
+                    max_iters=self.warmup_steps,
+                    value=WARMUP_START,
+                )
+            ]
         if not self.warmup_iters:
             return []
         return [
@@ -159,6 +201,10 @@ class DLRMv3TrainConfig:
         ]
 
     def dense_optimizer(self) -> OptimizerConfig:
+        if self.recipe == "adamw":
+            return OptimizerConfig(
+                **ADAMW_DENSE_OPTIMIZER, lr_warmup_schedule=self._warmup()
+            )
         return OptimizerConfig(
             optim_type=OptimType[self.dense_optim.upper()],
             lr=self.dense_lr,
@@ -169,6 +215,10 @@ class DLRMv3TrainConfig:
         )
 
     def sparse_optimizer(self) -> OptimizerConfig:
+        if self.recipe == "adamw":
+            return OptimizerConfig(
+                **ADAMW_SPARSE_OPTIMIZER, lr_warmup_schedule=self._warmup()
+            )
         return OptimizerConfig(
             optim_type=OptimType[self.sparse_optim.upper()],
             lr=self.sparse_lr,

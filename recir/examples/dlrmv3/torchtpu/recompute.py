@@ -53,7 +53,7 @@ def keyed_dropout(
     return torch.where(keep, x / (1.0 - p), torch.zeros_like(x))
 
 
-def _train_forward(
+def train_forward(
     layer: STULayer,
     salt: int,
     seed: torch.Tensor,
@@ -124,7 +124,7 @@ def checkpoint_layers(stack: STU, seed: torch.Tensor) -> None:
             raise NotImplementedError("fp8 HSTU layers are not supported")
         layer.forward = functools.partial(
             checkpoint,
-            functools.partial(_train_forward, layer, salt),
+            functools.partial(train_forward, layer, salt),
             seed,
             use_reentrant=False,
             # Nothing in the layer draws from the RNG.
