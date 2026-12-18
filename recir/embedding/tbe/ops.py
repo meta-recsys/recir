@@ -364,7 +364,12 @@ def tbe_forward(
     offsets: torch.Tensor,
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
+    keep_context: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Look up ``indices`` in the group's TBE. With ``keep_context``, keep the
+    lookup's autograd graph until ``tbe_backward_update`` takes the returned
+    context; a graph without TBE backward passes False, and the lookup records
+    no autograd."""
     del state_token, autograd_placeholder
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
@@ -395,17 +400,19 @@ def tbe_forward(
     with (
         _disable_current_modes(),
         torch.inference_mode(False),
-        torch.enable_grad(),
+        torch.set_grad_enabled(keep_context),
         torch._C._ForceDispatchKeyGuard(include, exclude),
     ):
         # AOT runtime inputs are detached; native TBE needs a local autograd leaf.
         state["placeholder_autograd_tensor"] = torch.empty(
-            0, dtype=torch.float32, device=indices.device, requires_grad=True
+            0, dtype=torch.float32, device=indices.device, requires_grad=keep_context
         )
         with stateless._reparametrize_module(group.tbe, state):
             group.tbe.iter_cpu = iter_cpu
             group.tbe.learning_rate_tensor = learning_rate
             output = group._forward_impl(indices, offsets, per_sample_weights)
+    if not keep_context:
+        return output, torch.full((), -1, dtype=torch.int64, device="cpu")
     context_id = next(_NEXT_CONTEXT)
     _TBE_CONTEXTS[context_id] = (handle, output)
     context = torch.tensor(context_id, dtype=torch.int64, device="cpu")
@@ -423,8 +430,10 @@ def _fake_tbe_forward(
     offsets: torch.Tensor,
     pooled: bool,
     per_sample_weights: torch.Tensor | None = None,
+    keep_context: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del state_token, autograd_placeholder, tbe_state, learning_rate, per_sample_weights
+    del keep_context
     group = _get_tbe_group(handle)
     if pooled != (group.pooling_mode != "none"):
         raise RuntimeError("TBE pooling metadata does not match the registered group.")
@@ -495,11 +504,37 @@ def mpzch_prepare_lookup(
     group = _get_tbe_group(handle)
     state = dict(zip(group._recir_tbe_state_names, tbe_state, strict=True))
     with stateless._reparametrize_module(group.tbe, state):
-        rows = group._prepare_mpzch_lookup_impl(
+        rows = group._remap_mpzch_impl(
             raw_indices, feature_id_counts, identities, metadata
         )
     state_token.add_(1)
     return rows
+
+
+@torch.library.custom_op("recir::mpzch_lookup_group", mutates_args=())
+def mpzch_lookup_group(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+) -> torch.Tensor:
+    """Remap the raw IDs of a group of MPZCH tables, one feature per table, to
+    local rows, read-only: as TorchRec's eval mode does, it inserts no IDs and
+    resets no rows."""
+    return _get_tbe_group(handle)._remap_mpzch_impl(
+        raw_indices, feature_id_counts, identities
+    )
+
+
+@mpzch_lookup_group.register_fake
+def _fake_mpzch_lookup_group(
+    handle: int,
+    raw_indices: torch.Tensor,
+    feature_id_counts: list[int],
+    identities: list[torch.Tensor],
+) -> torch.Tensor:
+    del handle, feature_id_counts, identities
+    return raw_indices.new_empty(raw_indices.shape, dtype=torch.int64)
 
 
 @mpzch_prepare_lookup.register_fake

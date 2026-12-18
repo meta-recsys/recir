@@ -82,9 +82,14 @@ class SparseTransformLifecycleTest(unittest.TestCase):
         mode._mesh = mesh
 
         actual = _make_hybrid_sparse_transform(mode, {"embedding.weight"}, model)
+        forward_only = _make_hybrid_sparse_transform(
+            mode, {"embedding.weight"}, model, forward_only=True
+        )
 
+        # Graphs without optimizers get the factory's transform too.
         self.assertIs(actual, expected)
-        self.assertEqual(calls, [({"embedding.weight"}, mesh, model)])
+        self.assertIs(forward_only, expected)
+        self.assertEqual(calls, [({"embedding.weight"}, mesh, model)] * 2)
 
     def test_sparse_transform_factory_rejects_wrong_type(self) -> None:
         model = nn.Linear(4, 2)

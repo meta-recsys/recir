@@ -31,6 +31,7 @@ from fbgemm_gpu.tbe.config.embedding_config import (
     PoolingMode,
 )
 from recir.embedding.tbe.ops import (
+    mpzch_lookup_group,
     mpzch_prepare_lookup,
     register_tbe_group,
     TBEFunction,
@@ -38,9 +39,10 @@ from recir.embedding.tbe.ops import (
 
 # Maps a table's raw IDs to its local rows given its MPZCH identities and TTL
 # metadata, which it updates in place. Returns the rows and the local rows whose
-# IDs it evicted.
+# IDs it evicted. Without metadata, it maps them read-only and evicts nothing.
 MPZCHRemap = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    [torch.Tensor, torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor, torch.Tensor | None],
 ]
 
 
@@ -448,7 +450,8 @@ class LocalTBEGroup(torch.nn.Module):
         which scale the lookups and get no gradient.
 
         A group of MPZCH tables takes raw IDs and each table's MPZCH
-        ``identities`` and TTL ``metadata``, which its remap updates.
+        ``identities`` and TTL ``metadata``, which its remap updates. Without
+        ``metadata``, it looks the IDs up read-only.
         """
         if len(feature_indices) != len(self.feature_table_map):
             raise ValueError(
@@ -457,10 +460,12 @@ class LocalTBEGroup(torch.nn.Module):
             )
         if any(indices.dim() != 1 for indices in feature_indices):
             raise ValueError("Local TBE feature indices must be one-dimensional.")
-        if (identities is None or metadata is None) != (not self._mpzch_remaps):
+        if (identities is None) != (not self._mpzch_remaps) or (
+            metadata is not None and identities is None
+        ):
             raise ValueError(
-                "A group takes MPZCH identities and metadata if and only if its "
-                "tables are MPZCH tables."
+                "A group takes MPZCH identities, and metadata to remap, if and only "
+                "if its tables are MPZCH tables."
             )
 
         if self.pooling_mode in ("sum", "mean"):
@@ -487,15 +492,20 @@ class LocalTBEGroup(torch.nn.Module):
             packed_offsets = torch.cat(
                 (packed_lengths.new_zeros((1,)), packed_lengths)
             ).cumsum(dim=0)
+            id_counts = [indices.shape[0] for indices in feature_indices]
             if identities is not None and metadata is not None:
                 flat_indices = mpzch_prepare_lookup(
                     self._recir_handle,
                     flat_indices,
-                    [indices.shape[0] for indices in feature_indices],
+                    id_counts,
                     list(identities),
                     list(metadata),
                     self._recir_state_token,
                     self._tbe_state(),
+                )
+            elif identities is not None:
+                flat_indices = mpzch_lookup_group(
+                    self._recir_handle, flat_indices, id_counts, list(identities)
                 )
             flat_output = self.forward_flat(flat_indices, packed_offsets, flat_weights)
             return tuple(torch.split(flat_output, self.embedding_dim, dim=1))
@@ -541,15 +551,17 @@ class LocalTBEGroup(torch.nn.Module):
         )
 
     @torch.no_grad()
-    def _prepare_mpzch_lookup_impl(
+    def _remap_mpzch_impl(
         self,
         raw_indices: torch.Tensor,
         feature_id_counts: Sequence[int],
         identities: Sequence[torch.Tensor],
-        metadata: Sequence[torch.Tensor],
+        metadata: Sequence[torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """``recir::mpzch_prepare_lookup``'s kernel, as DMP's MC-EBC runs it:
-        remap every table's IDs, then reset every table's evicted rows."""
+        """The kernel of ``recir::mpzch_prepare_lookup``, as DMP's MC-EBC runs
+        it: remap every table's IDs, then reset every table's evicted rows.
+        Without ``metadata``, ``recir::mpzch_lookup_group``'s: remap them
+        read-only."""
         # FBGEMM routes an ID to the owner of its unsigned bucket, and MPZCH
         # probes the rows of its signed one: for a negative ID, rows of another
         # rank.
@@ -559,14 +571,15 @@ class LocalTBEGroup(torch.nn.Module):
             self._mpzch_remaps,
             torch.split(raw_indices, list(feature_id_counts)),
             identities,
-            metadata,
+            [None] * len(identities) if metadata is None else metadata,
             strict=True,
         ):
             table_rows, table_evicted = remap(ids, table_identities, table_metadata)
             rows.append(table_rows)
             evicted.append(table_evicted)
         for table_index, table_evicted in enumerate(evicted):
-            self._reset_rows_impl(table_index, table_evicted)
+            if table_evicted is not None:
+                self._reset_rows_impl(table_index, table_evicted)
         return torch.cat(rows)
 
     @torch.no_grad()
