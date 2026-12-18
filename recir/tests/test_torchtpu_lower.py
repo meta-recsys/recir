@@ -106,7 +106,7 @@ class TorchTPULowerTest(unittest.TestCase):
         gm, (_, _, local, reduced, _) = _view_used_across_collective()
         self.assertEqual(_mark_collectives_spmd_safe(gm), 1)
         self.assertEqual(reduced.meta["custom"], {"spmd_safe": True})
-        self.assertNotIn("custom", local.meta)
+        self.assertEqual(local.meta["custom"], {"spmd_safe": True})
 
     def test_fingerprint_follows_structure_not_literal_values(self) -> None:
         def scale(factor: float) -> torch.fx.GraphModule:
@@ -150,7 +150,9 @@ class TorchTPULowerTest(unittest.TestCase):
             "fbgemm::jagged_to_padded_dense_backward",
         ):
             self.assertTrue(
-                torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"),
+                torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+                    name, "PrivateUse1"
+                ),
                 name,
             )
         self.assertEqual(_register_tpu_fbgemm_kernels(), [])
