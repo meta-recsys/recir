@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from generative_recommenders.dlrm_v3.configs import (
     get_embedding_table_config,
@@ -59,6 +59,39 @@ class OptimizerConfigs:
     sparse: OptimizerGroup
 
 
+# Shapes applied by ``--arch`` to the flags left at 0.
+ARCH_PRESETS: Dict[str, Dict[str, int]] = {
+    "dlrmv3": {},
+    # RankFM (xsurface): the same 512-wide STU layers (4 heads, 128/128 attention
+    # dims), 14 of them like its 3 + 11, 256-wide tables projected to 512, and a
+    # history that gives full causal attention its ~150 GFLOP per row (fwd+bwd).
+    "rankfm": {"num_layers": 14, "embedding_dim": 256, "uih_len": 768},
+}
+
+# RankFM's production optimizers
+# (`model_v5_hstu_standalone_cint_datafm_fm_xsurface_config._optimizer_config`),
+# selected by ``--recipe rankfm`` in place of the ``dense_*``/``sparse_*`` flags.
+# RankFM warms both up and then holds the LR constant (no decay).
+RANKFM_DENSE_OPTIMIZER: Dict[str, Any] = {
+    "optim_type": OptimType.ADAMW,
+    "lr": 4e-4,
+    "eps": 1e-5,
+    "beta1": 0.9,
+    "beta2": 0.998,
+    "weight_decay": 1e-4,
+    "gradient_clipping": GradientClipping.VALUE,
+    "max_gradient": 1.0,
+}
+RANKFM_SPARSE_OPTIMIZER: Dict[str, Any] = {
+    "optim_type": OptimType.ROWWISE_ADAGRAD,
+    "lr": 0.02,
+    "eps": 1e-3,
+}
+# The LR at the first step of ``--warmup_steps``, as a fraction of the base LR
+# (RankFM's warmup value).
+WARMUP_START = 0.1
+
+
 @dataclass
 class DLRMv3TrainConfig:
     dataset: str = "debug"
@@ -85,6 +118,11 @@ class DLRMv3TrainConfig:
     sparse_lr: float = 1e-3
     eps: float = 1e-8
     warmup_iters: int = 0
+    # "gr" builds the optimizers from the dense_*/sparse_* flags; "rankfm" uses
+    # RANKFM_DENSE_OPTIMIZER and RANKFM_SPARSE_OPTIMIZER. ``warmup_steps`` ramps
+    # both LRs linearly from WARMUP_START to 1x, then holds; 0 means no ramp.
+    recipe: str = "gr"
+    warmup_steps: int = 0
     ckpt_dir: str = ""
     ckpt_every: int = 0
     resume_from: str = ""
@@ -94,6 +132,26 @@ class DLRMv3TrainConfig:
     embedding_dim: int = 0
     num_layers: int = 0
     hash_size: int = 0
+    # Model shape preset (ARCH_PRESETS); explicit flags win.
+    arch: str = "dlrmv3"
+    # bf16 autocasts the HSTU trunk (activations and matmuls) and keeps fp32
+    # weights, as the GPU trainer does; fp32 runs the whole model in fp32.
+    dense_dtype: str = "bf16"
+
+    def __post_init__(self) -> None:
+        if self.arch not in ARCH_PRESETS:
+            raise ValueError(f"--arch must be one of {sorted(ARCH_PRESETS)}")
+        if self.dense_dtype not in ("bf16", "fp32"):
+            raise ValueError("--dense_dtype must be bf16 or fp32")
+        if self.recipe not in ("gr", "rankfm"):
+            raise ValueError("--recipe must be gr or rankfm")
+        for name, value in ARCH_PRESETS[self.arch].items():
+            if not getattr(self, name):
+                setattr(self, name, value)
+
+    @property
+    def bf16_training(self) -> bool:
+        return self.dense_dtype == "bf16"
 
     def hstu_config(self) -> DlrmHSTUConfig:
         if yambda.is_yambda(self.dataset):
@@ -146,6 +204,16 @@ class DLRMv3TrainConfig:
         )
 
     def _warmup(self) -> List[WarmupStage]:
+        if self.warmup_steps and self.warmup_iters:
+            raise ValueError("pass --warmup_steps or --warmup_iters, not both")
+        if self.warmup_steps:
+            return [
+                WarmupStage(
+                    policy=WarmupPolicy.LINEAR,
+                    max_iters=self.warmup_steps,
+                    value=WARMUP_START,
+                )
+            ]
         if not self.warmup_iters:
             return []
         return [
@@ -159,6 +227,10 @@ class DLRMv3TrainConfig:
         ]
 
     def dense_optimizer(self) -> OptimizerConfig:
+        if self.recipe == "rankfm":
+            return OptimizerConfig(
+                **RANKFM_DENSE_OPTIMIZER, lr_warmup_schedule=self._warmup()
+            )
         return OptimizerConfig(
             optim_type=OptimType[self.dense_optim.upper()],
             lr=self.dense_lr,
@@ -169,6 +241,10 @@ class DLRMv3TrainConfig:
         )
 
     def sparse_optimizer(self) -> OptimizerConfig:
+        if self.recipe == "rankfm":
+            return OptimizerConfig(
+                **RANKFM_SPARSE_OPTIMIZER, lr_warmup_schedule=self._warmup()
+            )
         return OptimizerConfig(
             optim_type=OptimType[self.sparse_optim.upper()],
             lr=self.sparse_lr,
