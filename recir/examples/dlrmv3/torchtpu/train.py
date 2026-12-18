@@ -172,6 +172,7 @@ class TorchTPUTrainer:
             self.tables,
             self.layout,
             kernel=HammerKernel.PYTORCH,
+            bf16_training=cfg.bf16_training,
         )
 
     def build(self, trace_batch: TokenBudgetBatch) -> DLRMv3TorchTPUModule:
