@@ -12,7 +12,10 @@ sizes that the token-budget layout makes known up front.
 
   tpu       (default) tables are parameters inside the GSPMD program, row-wise
             sharded over all chips (ring-shift lookup) and trained by a second
-            optimizer compiled into the same graph.
+            optimizer compiled into the same graph. ``sparsecore_tables``
+            moves tables onto the TPUs' SparseCores instead: looked up and
+            trained (row-wise Adagrad) there, by a device-resident graph break
+            around the compiled step.
   cpu       torchrec DMP on host CPU over gloo with an eager graph-break lookup
             and FBGEMM-fused sparse optimizer; for debugging without TPUs.
 """
@@ -35,6 +38,7 @@ from recir.examples.dlrmv3.common.model import (
     DlrmV3TrainModule,
     EMBEDDING_COLLECTION_FQN,
 )
+from recir.examples.dlrmv3.tpu.preprocess_break import PreprocessBreakDispatcher
 from torchrec.modules.embedding_configs import EmbeddingConfig
 
 SPARSE_ARCH_OVERRIDE_ID: int = 1
@@ -55,6 +59,7 @@ def build_embedding_backend(
     tables: Dict[str, EmbeddingConfig],
     *,
     on_device_init: bool = True,
+    sparsecore_tables: str = "",
 ) -> EmbeddingBackend:
     if name not in BACKENDS:
         raise ValueError(f"unknown embedding backend {name!r}; use one of {BACKENDS}")
@@ -68,6 +73,7 @@ def build_embedding_backend(
             for t in tables
         },
         on_device_init=on_device_init,
+        sparsecore_tables=sparsecore_tables,
     )
 
 
@@ -82,17 +88,21 @@ def prepare_backend(
 def make_dispatchers(
     backend: EmbeddingBackend, module: DlrmV3TrainModule, geom: BatchGeometry
 ) -> List[Any]:
-    """Tracing dispatchers for the sparse arch (the DLRMv3 preprocess is static
-    and traced in-graph, so nothing else needs one)."""
+    """Tracing dispatchers: for the TPU backend, the per-host preprocessing break
+    (``PreprocessBreakDispatcher``) and the sparse arch's; for the CPU backend,
+    the sparse arch's."""
     keys, cached = module.sparse_io_shapes(geom.real_rows, geom.local_chips)
     if isinstance(backend, TPUEmbeddingBackend):
+        # The preprocessing break first: the sparse arch's input break reads
+        # per-host merged ids, which an in-graph concat isn't on >1 host.
         return [
+            PreprocessBreakDispatcher(num_ranks=geom.num_ranks),
             TPUSparseArchDispatcher(
                 input_kjt_keys=keys,
                 override_id=SPARSE_ARCH_OVERRIDE_ID,
                 num_ranks=geom.num_ranks,
                 feature_seqlens=module.layout.feature_totals(geom.real_rows),
-            )
+            ),
         ]
     if isinstance(backend, CPUEmbeddingBackend):
         return [

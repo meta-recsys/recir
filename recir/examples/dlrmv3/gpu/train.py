@@ -223,7 +223,11 @@ class GPUTrainer:
 
     def _new_module(self) -> Tuple[DlrmV3TrainModule, EmbeddingShardingPlan]:
         module = DlrmV3TrainModule(
-            self.hstu, self.tables, self.layout, kernel=HammerKernel.TRITON
+            self.hstu,
+            self.tables,
+            self.layout,
+            kernel=HammerKernel.TRITON,
+            bf16_training=self.cfg.bf16_training,
         )
         plan = build_embedding_plan(
             module,

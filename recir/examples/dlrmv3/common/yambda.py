@@ -205,6 +205,45 @@ class YambdaDataset:
     def unload_query_samples(self, sample_list: Any) -> None:
         pass
 
+    def windows(self, indices: np.ndarray) -> Tuple[np.ndarray, ...]:
+        """Vectorized ``get_sample`` bounds: per sample, its user's contextual
+        id, history start and end (``[h, p)``, at most ``max_uih_len``) and
+        candidate end (``[p, q)``)."""
+        u = self.sample_user[indices]
+        p = self.sample_pos[indices]
+        h = self.user_start[u]
+        if self.max_uih_len:
+            h = np.maximum(h, p - self.max_uih_len)
+        return (u + 1) % self.user_rows, h, p, self.sample_end[indices]
+
+    def history_columns(self, positions: np.ndarray) -> Dict[str, np.ndarray]:
+        """``get_sample``'s UIH sequence values at listen ``positions``."""
+        return {
+            TRACK: self.item_id[positions].astype(np.int64) % self.track_rows,
+            "action_timestamp": self.timestamp[positions].astype(np.int64),
+            "action_weight": self.action[positions].astype(np.int64),
+            "watch_time": self.watch_time[positions].astype(np.int64),
+        }
+
+    def candidate_columns(
+        self, p: np.ndarray, q: np.ndarray, width: int
+    ) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
+        """``get_sample``'s candidate values as ``[samples, width]`` arrays (the
+        first ``q - p``, at most ``width``, valid; the rest 0, except the
+        request time, which pads with the first candidate's as the collate
+        does) and the validity mask."""
+        valid = np.arange(width)[None, :] < (q - p)[:, None]
+        pos = np.minimum(p[:, None] + np.arange(width), len(self.item_id) - 1)
+        query_time = np.where(q > p, self.timestamp[p].astype(np.int64), 0)
+        columns = {
+            "item_track_id": self.item_id[pos].astype(np.int64) % self.track_rows,
+            "item_action_weight": self.action[pos].astype(np.int64),
+            "item_target_watchtime": self.watch_time[pos].astype(np.int64),
+        }
+        columns = {k: np.where(valid, v, 0) for k, v in columns.items()}
+        columns["item_query_time"] = np.repeat(query_time[:, None], width, axis=1)
+        return columns, valid
+
     def get_sample(self, index: int) -> Sample:
         u = int(self.sample_user[index])
         p, q = int(self.sample_pos[index]), int(self.sample_end[index])
