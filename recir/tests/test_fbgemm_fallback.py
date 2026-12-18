@@ -44,6 +44,22 @@ class CompleteCumsumTest(unittest.TestCase):
             )
         )
 
+    def test_int32_lengths_give_int32_offsets(self) -> None:
+        """fbgemm's op and its fake kernel return int32 offsets for int32
+        lengths; a traced ``.to(torch.int32)`` on them is then a no-op that the
+        decomposition must not undo by promoting to int64."""
+        lengths = torch.randint(0, 1000, (1024,), dtype=torch.int32)
+        out = _asynchronous_complete_cumsum_impl(lengths)
+        self.assertEqual(out.dtype, torch.int32)
+        self.assertTrue(
+            torch.equal(
+                out,
+                torch.cat([torch.zeros(1, dtype=torch.int32), lengths.cumsum(0).int()]),
+            )
+        )
+        batched = _batched_complete_cumsum_impl(lengths.view(4, 256))
+        self.assertEqual(batched.dtype, torch.int32)
+
     def test_float_values_keep_their_dtype(self) -> None:
         values = torch.rand(3, 5)
         out = _batched_complete_cumsum_impl(values)
