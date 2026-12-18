@@ -14,6 +14,7 @@ from typing import Any
 from unittest import mock
 
 import generative_recommenders.ops.hstu_attention as gr_hstu_attention
+import generative_recommenders.ops.pytorch.pt_jagged_tensors as gr_jagged
 import torch
 import torch.distributed as dist
 from recir.examples.dlrmv3.common.data import TokenBudgetBatch
@@ -195,7 +196,19 @@ class VanillaTPUStepTest(unittest.TestCase):
             for k, v in seq_emb.items()
         }
 
-        with _RecordOps() as recorded:
+        with (
+            mock.patch.object(
+                gr_jagged,
+                "_concat_2D_jagged_jagged",
+                tpu_kernels.concat_2D_jagged_jagged,
+            ),
+            mock.patch.object(
+                gr_jagged,
+                "_split_2D_jagged_jagged",
+                tpu_kernels.split_2D_jagged_jagged,
+            ),
+            _RecordOps() as recorded,
+        ):
             losses, _, _, _ = self.step._dense_forward(seq_emb, *rest)
             losses.sum().backward()
 
@@ -206,6 +219,7 @@ class VanillaTPUStepTest(unittest.TestCase):
             if not op.startswith(("aten::", "prim::", "profiler::"))
         }
         kernels = {f"fbgemm::{name}" for name in tpu_kernels.fbgemm_kernels()}
+        kernels |= {f"recir::{name}" for name in tpu_kernels.recir_kernels()}
         self.assertIn("fbgemm::jagged_to_padded_dense_forward", custom)
         self.assertLessEqual(custom, kernels, f"no TPU kernel for {custom - kernels}")
 

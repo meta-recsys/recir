@@ -136,6 +136,87 @@ class FbgemmParityTest(unittest.TestCase):
             tpu_kernels.asynchronous_complete_cumsum(torch.zeros(2, 2, 2))
 
 
+class ConcatSplitTest(unittest.TestCase):
+    """GR's jagged concat and split as recir's ops, against a per-row cat."""
+
+    LEFT = [3, 0, 7, 0, 2]
+    RIGHT = [1, 2, 0, 0, 4]
+
+    def test_concat_and_split_match_per_row_cat(self) -> None:
+        torch.manual_seed(0)
+        left = torch.randn(sum(self.LEFT), DIM, requires_grad=True)
+        right = torch.randn(sum(self.RIGHT), DIM, requires_grad=True)
+        off_l, off_r = _offsets(self.LEFT, torch.int32), _offsets(self.RIGHT)
+        expected = torch.cat(
+            [
+                part
+                for b in range(len(self.LEFT))
+                for part in (
+                    left[off_l[b] : off_l[b + 1]],
+                    right[off_r[b] : off_r[b + 1]],
+                )
+            ]
+        )
+        grad = torch.randn_like(expected)
+        exp_l, exp_r = torch.autograd.grad(expected, (left, right), grad)
+
+        actual = tpu_kernels.concat_2D_jagged_jagged(
+            left, right, max(self.LEFT), max(self.RIGHT), off_l, off_r
+        )
+        act_l, act_r = torch.autograd.grad(actual, (left, right), grad)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(act_l, exp_l, rtol=0, atol=0)
+        torch.testing.assert_close(act_r, exp_r, rtol=0, atol=0)
+
+        merged = expected.detach().requires_grad_()
+        split_l, split_r = tpu_kernels.split_2D_jagged_jagged(
+            0, merged, off_l, off_r, total_len_right=right.shape[0]
+        )
+        torch.testing.assert_close(split_l, left, rtol=0, atol=0)
+        torch.testing.assert_close(split_r, right, rtol=0, atol=0)
+        (split_grad,) = torch.autograd.grad((split_l, split_r), merged, (exp_l, exp_r))
+        torch.testing.assert_close(split_grad, grad, rtol=0, atol=0)
+
+
+class RecirKernelsTest(unittest.TestCase):
+    """The TorchTPU kernels of recir's concat and split match recir's own."""
+
+    LEFT = [3, 0, 7, 0, 2]
+    RIGHT = [1, 2, 0, 0, 4]
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.left = torch.randn(sum(self.LEFT), DIM)
+        self.right = torch.randn(sum(self.RIGHT), DIM)
+        self.off_l, self.off_r = _offsets(self.LEFT), _offsets(self.RIGHT)
+
+    @parameterized.expand(
+        [("both", True, True), ("no_left", False, True), ("no_right", True, False)]
+    )
+    def test_concat(self, _: str, has_left: bool, has_right: bool) -> None:
+        left = self.left if has_left else self.left[:0]
+        right = self.right if has_right else self.right[:0]
+        n = self.left.shape[0] + self.right.shape[0] + 3
+
+        actual = tpu_kernels.concat_2d_jagged(left, self.off_l, right, self.off_r, n)
+
+        expected = torch.ops.recir.concat_2d_jagged(
+            left, self.off_l, right, self.off_r, n
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_split(self) -> None:
+        values = torch.randn(self.left.shape[0] + self.right.shape[0] + 3, DIM)
+        a, b = self.left.shape[0] + 2, self.right.shape[0] + 1
+
+        actual = tpu_kernels.split_2d_jagged(values, self.off_l, self.off_r, a, b)
+
+        expected = torch.ops.recir.split_2d_jagged(values, self.off_l, self.off_r, a, b)
+        for x, y in zip(actual, expected):
+            torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+
 class RegisterTest(unittest.TestCase):
     def test_register_fills_missing_kernels_once(self) -> None:
         has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
