@@ -16,6 +16,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import torch
+import torch.nn.functional as F
 from generative_recommenders.ops.pytorch.pt_hstu_attention import pytorch_hstu_mha
 from recir.examples.dlrmv3.torchtpu import attention
 from recir.examples.dlrmv3.torchtpu.tests.pallas_cpu import cpu_ops
@@ -58,6 +59,52 @@ class AdapterTest(unittest.TestCase):
         for name, a, e in zip(("out", "dq", "dk", "dv"), actual, expected):
             torch.testing.assert_close(a, e, atol=1e-5, rtol=1e-5, msg=name)
 
+    @mock.patch.dict(os.environ, {"RECIR_HSTU_BLOCK": "4"})
+    def test_uvqk_matches_hstu_mha_on_its_slices(self) -> None:
+        inputs = _jagged_inputs()
+        rows, heads, dim = inputs["q"].shape
+        torch.manual_seed(1)
+        uvqk = torch.randn(rows, 4 * heads * dim)
+        grads = (torch.randn(rows, heads * dim), torch.randn(rows, heads * dim))
+
+        def run(fn: Callable[[torch.Tensor], tuple[torch.Tensor, ...]]) -> list[Any]:
+            x = uvqk.clone().requires_grad_(True)
+            outs = [out.reshape(rows, -1) for out in fn(x)]
+            torch.autograd.backward(outs, grads)
+            return [out.detach() for out in outs] + [x.grad]
+
+        def sliced(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            u, v, q, k = (t.view(rows, heads, dim) for t in x.split(heads * dim, 1))
+            attn = attention.make_hstu_mha(cpu_ops(), interpret=True)(
+                inputs["max_seq_len"],
+                inputs["alpha"],
+                q,
+                k,
+                v,
+                inputs["seq_offsets"],
+                num_targets=inputs["num_targets"],
+            )
+            return F.silu(u), attn
+
+        def in_place(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return attention.make_uvqk_attention(cpu_ops(), interpret=True)(
+                x,
+                num_heads=heads,
+                attn_dim=dim,
+                hidden_dim=dim,
+                max_seq_len=inputs["max_seq_len"],
+                alpha=inputs["alpha"],
+                seq_offsets=inputs["seq_offsets"],
+                num_targets=inputs["num_targets"],
+                causal=True,
+                max_attn_len=0,
+                contextual_seq_len=0,
+                min_full_attn_seq_len=0,
+            )
+
+        for name, a, e in zip(("u", "attn", "grad"), run(in_place), run(sliced)):
+            torch.testing.assert_close(a, e, atol=0, rtol=0, msg=name)
+
     def test_rejects_unsupported_arguments(self) -> None:
         inputs = _jagged_inputs()
         hstu_mha = attention.make_hstu_mha(cpu_ops(), interpret=True)
@@ -78,29 +125,29 @@ class TpuExportTest(unittest.TestCase):
 
     @mock.patch.object(attention, "tpu_device_kind", return_value="TPU7x")
     def test_exports_native_kernels_for_tpu(self, _: mock.Mock) -> None:
-        qkv = jax.ShapeDtypeStruct((1280, 2 * 128), jnp.bfloat16)
+        rows, heads, dim = 1280, 2, 128
+        uvqk = jax.ShapeDtypeStruct((rows, 4 * heads * dim), jnp.bfloat16)
         jagged = (
-            qkv,
-            qkv,
-            qkv,
+            uvqk,
             jax.ShapeDtypeStruct((3,), jnp.int32),
             jax.ShapeDtypeStruct((2,), jnp.int32),
         )
         static = {
             "alpha": 0.1,
             "max_seq_len": 640,
-            "num_heads": 2,
+            "num_heads": heads,
+            "qk_dim": dim,
+            "v_dim": dim,
             "interpret": False,
         }
-        for fn, args, num_outputs in (
-            (attention.hstu_attention_fwd, jagged, 1),
-            (attention.hstu_attention_bwd, (qkv, *jagged), 3),
+        grad_out = jax.ShapeDtypeStruct((rows, heads * dim), jnp.bfloat16)
+        for fn, args, out_shapes in (
+            (attention.hstu_attention_fwd, jagged, [grad_out.shape]),
+            (attention.hstu_attention_bwd, (grad_out, *jagged), [grad_out.shape] * 3),
         ):
             exported = jax.export.export(
                 jax.jit(functools.partial(fn, **static)),
                 platforms=["tpu"],
                 disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("ALL")],
             )(*args)
-            self.assertEqual(
-                [a.shape for a in exported.out_avals], [qkv.shape] * num_outputs
-            )
+            self.assertEqual([a.shape for a in exported.out_avals], out_shapes)
