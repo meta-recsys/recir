@@ -185,6 +185,11 @@ scale.
   `recir.embedding` tpu backend). They are row-wise sharded over all chips,
   looked up with the ring-shift kernel, and trained by a second optimizer
   compiled into the graph. The ring-shift kernel only runs on real TPUs.
+- `--sparsecore_tables all` (or a comma-separated list of tables) moves tables
+  onto the TPUs' SparseCores instead: looked up and trained with row-wise
+  Adagrad there, by a device-resident graph break around the compiled step.
+  `RECIR_SPARSECORE_MAX_IDS_PER_PARTITION` (default 12288) bounds the ids per
+  SparseCore partition per step.
 - `--embedding_backend cpu` keeps the tables in torchrec DMP on the hosts
   instead (graph-break lookup, fused sparse optimizer), for debugging without
   TPUs.

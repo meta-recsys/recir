@@ -82,6 +82,16 @@ class OptimizerConfigs:
     sparse: OptimizerGroup
 
 
+# Shapes applied by ``--arch`` to the flags left at 0.
+ARCH_PRESETS: Dict[str, Dict[str, int]] = {
+    "dlrmv3": {},
+    # RankFM (xsurface): the same 512-wide STU layers (4 heads, 128/128 attention
+    # dims), 14 of them like its 3 + 11, 256-wide tables projected to 512, and a
+    # history that gives full causal attention its ~150 GFLOP per row (fwd+bwd).
+    "rankfm": {"num_layers": 14, "embedding_dim": 256, "uih_len": 768},
+}
+
+
 @dataclass
 class DLRMv3TrainConfig:
     dataset: str = "debug"
@@ -122,12 +132,28 @@ class DLRMv3TrainConfig:
     embedding_dim: int = 0
     num_layers: int = 0
     hash_size: int = 0
+    # Model shape preset (ARCH_PRESETS); explicit flags win.
+    arch: str = "dlrmv3"
+    # bf16 autocasts the HSTU trunk (activations and matmuls) and keeps fp32
+    # weights, as the GPU trainer does; fp32 runs the whole model in fp32.
+    dense_dtype: str = "bf16"
 
     def __post_init__(self) -> None:
+        if self.arch not in ARCH_PRESETS:
+            raise ValueError(f"--arch must be one of {sorted(ARCH_PRESETS)}")
+        if self.dense_dtype not in ("bf16", "fp32"):
+            raise ValueError("--dense_dtype must be bf16 or fp32")
         if self.recipe not in ("gr", "adamw"):
             raise ValueError("--recipe must be gr or adamw")
         if self.warmup_steps and self.warmup_iters:
             raise ValueError("pass --warmup_steps or --warmup_iters, not both")
+        for name, value in ARCH_PRESETS[self.arch].items():
+            if not getattr(self, name):
+                setattr(self, name, value)
+
+    @property
+    def bf16_training(self) -> bool:
+        return self.dense_dtype == "bf16"
 
     def hstu_config(self) -> DlrmHSTUConfig:
         if yambda.is_yambda(self.dataset):
