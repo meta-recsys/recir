@@ -6,7 +6,8 @@
 
 """Download Yambda (huggingface.co/datasets/yandex/yambda) and convert it for DLRMv3.
 
-Layout written under --out_root:
+Layout written under --out_root (the .npy files straight into processed/, so
+only the downloaded parquet needs local disk under --work_dir):
   raw/README.md, raw/flat/<scale>/multi_event.parquet
   processed/yambda-<scale>/
     item_id.npy       int32  dense item id per listen (1-based, 0 = padding)
@@ -20,9 +21,12 @@ Layout written under --out_root:
 
 One token per listen, ordered by (uid, timestamp). Like/dislike events are folded
 into the action bits of the latest listen of the same (uid, item) at or before them.
+The file is sorted by uid, so it is converted a chunk of whole users at a time:
+memory follows --chunk_rows, not the scale.
 """
 
 import argparse
+import collections
 import datetime
 import hashlib
 import json
@@ -30,6 +34,7 @@ import logging
 import os
 import shutil
 import urllib.request
+from collections.abc import Iterator
 
 import numpy as np
 import pyarrow as pa
@@ -46,6 +51,15 @@ LISTEN_PLUS_PCT = 50
 MAX_FEEDBACK_GAP_SECONDS = 3_600
 ACTION_BITS: dict[str, int] = {"listen_plus": 1, "like": 2, "dislike": 4, "organic": 8}
 ITEM_BITS = 24
+# Parquet rows read per chunk (~60 GB peak while converting one).
+CHUNK_ROWS = 250_000_000
+# Listen columns kept per chunk (11 bytes per listen) and saved at the end.
+LISTEN_COLUMNS: dict[str, type] = {
+    "item": np.uint32,
+    "timestamp": np.int32,
+    "action": np.uint8,
+    "watch_time": np.uint16,
+}
 
 
 def download(url: str, path: str) -> str:
@@ -81,9 +95,26 @@ def attach_feedback(
     return out
 
 
-def load_events(parquet_path: str) -> tuple[dict[str, np.ndarray], pa.ChunkedArray]:
-    t = pq.read_table(parquet_path)
-    logger.info(f"read {parquet_path}: {t.num_rows} rows")
+def user_chunks(parquet_path: str, chunk_rows: int) -> Iterator[pa.Table]:
+    """The file's rows in order, about ``chunk_rows`` at a time, each chunk
+    holding every row of its users (the rows of the last uid read so far wait
+    for the next chunk)."""
+    carry = None
+    for batch in pq.ParquetFile(parquet_path).iter_batches(batch_size=chunk_rows):
+        t = pa.Table.from_batches([batch])
+        if carry is not None:
+            t = pa.concat_tables([carry, t])
+        uid = t["uid"].to_numpy()
+        others = np.flatnonzero(uid != uid[-1])
+        cut = int(others[-1]) + 1 if len(others) else 0
+        if cut:
+            yield t.slice(0, cut)
+        carry = t.slice(cut)
+    if carry is not None and carry.num_rows:
+        yield carry
+
+
+def load_events(t: pa.Table) -> tuple[dict[str, np.ndarray], pa.ChunkedArray]:
     cols = {
         c: t[c].fill_null(0).to_numpy().astype(np.int64)
         for c in (
@@ -134,38 +165,62 @@ def build_listens(
     return listens, stats
 
 
-def convert(parquet_path: str, out_dir: str) -> dict[str, object]:
-    listens, stats = build_listens(*load_events(parquet_path))
-    item_vocab, item_dense = np.unique(listens["item"], return_inverse=True)
-    user_ids, user_start = np.unique(listens["uid"], return_index=True)
-    ts = listens["timestamp"]
-    arrays = {
-        "item_id": (item_dense + 1).astype(np.int32),
-        "timestamp": ts.astype(np.int32),
-        "action": listens["action"],
-        "watch_time": listens["watch_time"],
-        "user_offsets": np.append(user_start, len(ts)).astype(np.int64),
-        "user_ids": user_ids.astype(np.uint32),
-        "item_vocab": item_vocab.astype(np.uint32),
-    }
-    os.makedirs(out_dir, exist_ok=True)
-    for name, arr in arrays.items():
-        np.save(os.path.join(out_dir, f"{name}.npy"), arr)
+def convert(
+    parquet_path: str, out_dir: str, chunk_rows: int = CHUNK_ROWS
+) -> dict[str, object]:
     test_start = LAST_TIMESTAMP - TEST_SECONDS
     train_end = test_start - TRAIN_TEST_GAP_SECONDS
-    stats["train_listens"] = int((ts < train_end).sum())
-    stats["test_listens"] = int((ts >= test_start).sum())
+    columns: dict[str, list[np.ndarray]] = {c: [] for c in LISTEN_COLUMNS}
+    seen_items = np.zeros(1 << ITEM_BITS, dtype=bool)
+    user_ids, user_counts = [], []
+    stats: collections.Counter[str] = collections.Counter()
+    last_uid = -1
+    for i, t in enumerate(user_chunks(parquet_path, chunk_rows)):
+        listens, chunk_stats = build_listens(*load_events(t))
+        stats.update(chunk_stats)
+        uid, ts = listens["uid"], listens["timestamp"]
+        if len(uid):
+            assert uid[0] > last_uid, "not sorted by uid across chunks"
+            last_uid = int(uid[-1])
+        seen_items[listens["item"]] = True
+        for c, dtype in LISTEN_COLUMNS.items():
+            columns[c].append(listens[c].astype(dtype))
+        ids, starts = np.unique(uid, return_index=True)
+        user_ids.append(ids)
+        user_counts.append(np.diff(np.append(starts, len(uid))))
+        stats["train_listens"] += int((ts < train_end).sum())
+        stats["test_listens"] += int((ts >= test_start).sum())
+        logger.info(f"chunk {i}: {t.num_rows} rows, {stats['listens']} listens so far")
+
+    os.makedirs(out_dir, exist_ok=True)
+    item_vocab = np.flatnonzero(seen_items)
+    dense = np.zeros(1 << ITEM_BITS, dtype=np.int32)
+    dense[item_vocab] = np.arange(1, len(item_vocab) + 1, dtype=np.int32)
+    np.save(
+        os.path.join(out_dir, "item_id.npy"), dense[np.concatenate(columns.pop("item"))]
+    )
+    for c in list(columns):
+        np.save(os.path.join(out_dir, f"{c}.npy"), np.concatenate(columns.pop(c)))
+    ids = np.concatenate(user_ids)
+    counts = np.concatenate(user_counts)
+    arrays = {
+        "user_offsets": np.append(0, np.cumsum(counts)).astype(np.int64),
+        "user_ids": ids.astype(np.uint32),
+        "item_vocab": item_vocab.astype(np.uint32),
+    }
+    for name, arr in arrays.items():
+        np.save(os.path.join(out_dir, f"{name}.npy"), arr)
     return {
-        "num_users": len(user_ids),
+        "num_users": len(ids),
         "num_items": len(item_vocab),
-        "num_listens": len(ts),
+        "num_listens": stats["listens"],
         "train_end_ts": train_end,
         "test_start_ts": test_start,
         "last_ts": LAST_TIMESTAMP,
         "action_bits": ACTION_BITS,
         "listen_plus_pct": LISTEN_PLUS_PCT,
         "max_feedback_gap_seconds": MAX_FEEDBACK_GAP_SECONDS,
-        "stats": stats,
+        "stats": dict(stats),
     }
 
 
@@ -182,15 +237,9 @@ def write_readme(raw_root: str, scale: str, sha: str) -> None:
         f.write(text + "\n")
 
 
-def publish(local_dir: str, dest_dir: str, meta: dict[str, object]) -> None:
-    os.makedirs(dest_dir, exist_ok=True)
-    for name in sorted(os.listdir(local_dir)):
-        shutil.copyfile(os.path.join(local_dir, name), os.path.join(dest_dir, name))
+def publish(dest_dir: str, meta: dict[str, object]) -> None:
     with open(os.path.join(dest_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
-    for name in sorted(os.listdir(local_dir)):
-        local, dest = os.path.join(local_dir, name), os.path.join(dest_dir, name)
-        assert os.path.getsize(local) == os.path.getsize(dest), f"size mismatch {dest}"
     shape = np.load(os.path.join(dest_dir, "item_id.npy"), mmap_mode="r").shape
     logger.info(f"published {dest_dir}: {sorted(os.listdir(dest_dir))} item_id{shape}")
 
@@ -202,6 +251,7 @@ def main() -> None:
     p.add_argument("--out_root", required=True)
     p.add_argument("--work_dir", default="/tmp/yambda_work")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--chunk_rows", type=int, default=CHUNK_ROWS)
     args = p.parse_args()
 
     dest_dir = os.path.join(args.out_root, "processed", f"yambda-{args.scale}")
@@ -215,7 +265,7 @@ def main() -> None:
     sha = download(f"{HF_REPO}/resolve/main/{rel}", parquet)
     logger.info(f"downloaded {rel}: {os.path.getsize(parquet)} bytes sha256 {sha}")
 
-    meta = convert(parquet, os.path.join(work, "processed"))
+    meta = convert(parquet, dest_dir, args.chunk_rows)
     meta |= {
         "source": f"{HF_REPO}/{rel}",
         "sha256": sha,
@@ -227,7 +277,7 @@ def main() -> None:
     os.makedirs(os.path.join(raw_root, "flat", args.scale), exist_ok=True)
     shutil.copyfile(parquet, os.path.join(raw_root, rel))
     write_readme(raw_root, args.scale, sha)
-    publish(os.path.join(work, "processed"), dest_dir, meta)
+    publish(dest_dir, meta)
     logger.info("DONE")
 
 
