@@ -214,7 +214,7 @@ class VanillaTPUStep:
         self.device = device
         self.world = world
         self.real_rows: int = cfg.batch_size
-        self.bf16 = args.dense_dtype == "bf16"
+        self.bf16 = cfg.bf16_training
         # Keys the dropout of checkpointed HSTU layers; advanced every step,
         # distinct per rank.
         self.dropout_seed: torch.Tensor | None = None
@@ -369,7 +369,7 @@ def build_module(
         cfg.embedding_tables(),
         cfg.layout(hstu),
         kernel=HammerKernel.PYTORCH,
-        bf16_training=args.dense_dtype == "bf16",
+        bf16_training=cfg.bf16_training,
     )
     ec = module.model._embedding_collection
     sparse = sum(p.numel() for p in ec.parameters())
@@ -396,7 +396,7 @@ def build_module(
             hstu.hstu_embedding_table_dim,
             layout.uih_len,
             layout.num_candidates,
-            args.dense_dtype == "bf16",
+            cfg.bf16_training,
             dense,
             sparse,
         )
@@ -557,7 +557,6 @@ def parse_args(
 ) -> tuple[DLRMv3TrainConfig, argparse.Namespace]:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--nproc_per_node", type=int, default=8)
-    p.add_argument("--dense_dtype", choices=["bf16", "fp32"], default="bf16")
     p.add_argument("--compile", type=int, default=1, help="0: eager TorchTPU")
     p.add_argument("--compile_optimizer", type=int, default=1)
     p.add_argument(

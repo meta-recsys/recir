@@ -31,8 +31,9 @@ Tensors (dim 0 is the sharded dim; blocks are concatenated along it):
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -43,6 +44,26 @@ from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 
 # Where DlrmHSTU keeps its torchrec EmbeddingCollection inside DlrmV3TrainModule.
 EMBEDDING_COLLECTION_FQN = "model._embedding_collection"
+
+
+def _autocast_on_cpu(transducer: nn.Module) -> None:
+    """Run ``transducer`` under bf16 autocast when its inputs are on CPU.
+
+    ``DlrmHSTU`` autocasts its HSTU trunk with ``torch.autocast("cuda")``, which
+    leaves CPU tensors alone; the TPU (torchax) trainer traces the step on CPU,
+    so this gives its trace the same bf16 casts a GPU trace gets.
+    """
+    forward = transducer.forward
+
+    @functools.wraps(forward)
+    def autocast_forward(*args: Any, **kwargs: Any) -> Any:
+        embeddings = kwargs.get("seq_embeddings")
+        if embeddings is None or embeddings.device.type != "cpu":
+            return forward(*args, **kwargs)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            return forward(*args, **kwargs)
+
+    transducer.forward = autocast_forward
 
 
 @dataclass(frozen=True)
@@ -128,6 +149,8 @@ class DlrmV3TrainModule(nn.Module):
             bf16_training=bf16_training,
         )
         self.model.set_hammer_kernel(kernel)
+        if bf16_training:
+            _autocast_on_cpu(self.model._hstu_transducer)
         self.layout = layout
         self._tables = tables
         self._task_names: List[str] = [

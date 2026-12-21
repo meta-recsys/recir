@@ -90,6 +90,8 @@ def _trainer(
 ) -> TPUTrainer:
     trainer_args = argparse.Namespace(
         embedding_backend="tpu",
+        sparsecore_tables="",
+        attention_backend="baseline",
         profile_dir="",
         profile_start_step=0,
         profile_end_step=0,
