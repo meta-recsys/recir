@@ -10,9 +10,15 @@ import tempfile
 import unittest
 
 import numpy as np
+import torch
 from recir.examples.dlrmv3.common import yambda
 from recir.examples.dlrmv3.common.config import DLRMv3TrainConfig
-from recir.examples.dlrmv3.common.data import make_dataset, TokenBudgetCollate
+from recir.examples.dlrmv3.common.data import (
+    make_dataset,
+    TokenBudgetCollate,
+    YambdaIndexDataset,
+    YambdaTokenBudgetCollate,
+)
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 DATASET = "yambda-test"
@@ -59,13 +65,14 @@ class YambdaTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _cfg(self, hash_size: int = 0) -> DLRMv3TrainConfig:
+    def _cfg(self, hash_size: int = 0, uih_budget: int = 0) -> DLRMv3TrainConfig:
         return DLRMv3TrainConfig(
             dataset=DATASET,
             data_root=self.root,
             uih_len=3,
             num_candidates=2,
             hash_size=hash_size,
+            uih_budget=uih_budget,
         )
 
     def _dataset(self, cfg: DLRMv3TrainConfig) -> yambda.YambdaDataset:
@@ -122,3 +129,47 @@ class YambdaTest(unittest.TestCase):
         self.assertEqual(batch.uih_seq.shape, (layout.tokens(2), len(layout.seq_keys)))
         # Sample 5 has one candidate: the second is padding with weight 0.
         self.assertEqual(batch.cand_weight[:2].tolist(), [[1.0, 0.0], [1.0, 1.0]])
+
+    def test_index_collate_matches_sample_collate(self) -> None:
+        # Budget 1 truncates histories to fit; the default keeps them whole.
+        for uih_budget in (0, 1):
+            for hash_size in (0, 4):
+                cfg = self._cfg(hash_size=hash_size, uih_budget=uih_budget)
+                hstu = cfg.hstu_config()
+                layout = cfg.layout(hstu)
+                ds = self._dataset(cfg)
+                # Sample 5 has a single candidate.
+                indices = [5, 0, 7, 6, 3, 4]
+                want = TokenBudgetCollate(layout, hstu, real_rows=3, num_blocks=2)(
+                    [ds.get_sample(i) for i in indices]
+                )
+                index_ds = YambdaIndexDataset(
+                    make_dataset(
+                        DATASET, self.root, hstu, cfg.embedding_tables(), layout
+                    )
+                )
+                collate = YambdaTokenBudgetCollate(
+                    ds, layout, hstu, real_rows=3, num_blocks=2
+                )
+                got = collate(index_ds.__getitems__(indices))
+                for g, w in zip(got.flat(), want.flat()):
+                    self.assertEqual(g.dtype, w.dtype)
+                    torch.testing.assert_close(g, w, rtol=0, atol=0)
+
+    def test_int32_batches(self) -> None:
+        cfg = self._cfg()
+        hstu = cfg.hstu_config()
+        layout = cfg.layout(hstu)
+        ds = self._dataset(cfg)
+        collate = YambdaTokenBudgetCollate(ds, layout, hstu, real_rows=2, int32=True)
+        want = TokenBudgetCollate(layout, hstu, real_rows=2)(
+            [ds.get_sample(5), ds.get_sample(6)]
+        )
+        got = collate([5, 6])
+        self.assertEqual(got.uih_seq.dtype, torch.int32)
+        self.assertEqual(got.cand_weight.dtype, torch.float32)
+        for g, w in zip(got.flat(), want.flat()):
+            torch.testing.assert_close(g, w.to(g.dtype), rtol=0, atol=0)
+        ds.timestamp = ds.timestamp.astype(np.int64) + 2**31
+        with self.assertRaises(ValueError):
+            collate([0, 1])
