@@ -6,7 +6,8 @@
 
 """Per-layer activation checkpointing of GR's HSTU layers on TorchTPU.
 
-Each ``STULayer`` saves only its input and recomputes the rest in backward.
+Each ``STULayer`` saves its input and the Pallas attention output (see
+``attention.py``) and recomputes the rest in backward.
 Its output dropout cannot stay ``F.dropout``: a recomputed random op has to
 replay the forward's RNG state, and AOTAutograd's replay
 (``run_and_save_rng_state``) has no TPU backend. The layers draw a keyed mask
@@ -21,13 +22,29 @@ import torch
 from generative_recommenders.modules.stu import STU, STULayer, STUStack
 from generative_recommenders.ops.hstu_compute import hstu_preprocess_and_attention
 from generative_recommenders.ops.pytorch.pt_hstu_linear import pytorch_norm_mul_dropout
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import (
+    checkpoint,
+    CheckpointPolicy,
+    create_selective_checkpoint_contexts,
+)
 
 # lowbias32 (Wellons' hash-prospector), as signed int32.
 _MUL1 = 0x7FEB352D
 _MUL2 = 0x846CA68B - (1 << 32)
 _GOLDEN = 0x9E3779B9 - (1 << 32)
 _MASK_BITS = 24
+
+# The Pallas attention forward of attention.py, in any op namespace. Saving all
+# of a layer's activations runs out of HBM at 512 rows per device.
+_SAVED_OP = "::hstu_attention_fwd"
+
+
+def _save_policy(
+    ctx: object, op: torch._ops.OpOverload, *args: object, **kwargs: object
+) -> CheckpointPolicy:
+    if op.name().endswith(_SAVED_OP):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
 
 
 def _mix32(h: torch.Tensor) -> torch.Tensor:
@@ -129,4 +146,7 @@ def checkpoint_layers(stack: STU, seed: torch.Tensor) -> None:
             use_reentrant=False,
             # Nothing in the layer draws from the RNG.
             preserve_rng_state=False,
+            context_fn=functools.partial(
+                create_selective_checkpoint_contexts, _save_policy
+            ),
         )

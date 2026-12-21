@@ -6,12 +6,19 @@
 
 """Checkpointed HSTU layers and their keyed dropout, on CPU."""
 
+import collections
+import os
 import unittest
+from typing import Any
+from unittest import mock
 
+import generative_recommenders.ops.hstu_attention as gr_hstu_attention
 import torch
 from generative_recommenders.common import HammerKernel
 from generative_recommenders.modules.stu import STU, STULayer, STULayerConfig, STUStack
-from recir.examples.dlrmv3.torchtpu import recompute
+from recir.examples.dlrmv3.torchtpu import attention, recompute
+from recir.examples.dlrmv3.torchtpu.tests.pallas_cpu import cpu_ops
+from torch.utils._python_dispatch import TorchDispatchMode
 
 _SEED = torch.tensor(7, dtype=torch.int32)
 
@@ -34,8 +41,8 @@ def _stack(dropout: float) -> STUStack:
     return stack
 
 
-def _run(stack: STUStack) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
-    """Output and parameter gradients of a fixed jagged batch."""
+def _forward(stack: STUStack) -> tuple[torch.Tensor, torch.Tensor]:
+    """Input and output of a fixed jagged batch."""
     torch.manual_seed(1)
     lengths = torch.tensor([5, 9, 3])
     x = torch.randn(int(lengths.sum()), 32, requires_grad=True)
@@ -46,10 +53,28 @@ def _run(stack: STUStack) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
         max_seq_len=9,
         num_targets=torch.tensor([1, 2, 1]),
     )
+    return x, out
+
+
+def _run(stack: STUStack) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
+    """Output and parameter gradients of a fixed jagged batch."""
+    x, out = _forward(stack)
     out.square().sum().backward()
     grads = [x.grad] + [p.grad for p in stack.parameters()]
     stack.zero_grad(set_to_none=True)
     return out.detach(), grads
+
+
+class _OpCounter(TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: collections.Counter[str] = collections.Counter()
+
+    def __torch_dispatch__(
+        self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+    ) -> Any:
+        self.calls[func.name()] += 1
+        return func(*args, **(kwargs or {}))
 
 
 class KeyedDropoutTest(unittest.TestCase):
@@ -99,3 +124,17 @@ class CheckpointLayersTest(unittest.TestCase):
         recompute.checkpoint_layers(stack, _SEED)
 
         torch.testing.assert_close(_run(stack), _run(uncheckpointed))
+
+    @mock.patch.dict(os.environ, {"RECIR_HSTU_BLOCK": "32"})
+    def test_backward_reuses_the_pallas_attention_output(self) -> None:
+        stack = _stack(dropout=0.0)
+        recompute.checkpoint_layers(stack, _SEED)
+        pallas = attention.make_hstu_mha(cpu_ops(), interpret=True)
+
+        with mock.patch.object(gr_hstu_attention, "pytorch_hstu_mha", pallas):
+            _, out = _forward(stack)
+            with _OpCounter() as counter:
+                out.square().sum().backward()
+
+        self.assertEqual(counter.calls["dlrmv3_tpu_test::hstu_attention_fwd"], 0)
+        self.assertEqual(counter.calls["dlrmv3_tpu_test::hstu_attention_bwd"], 2)
