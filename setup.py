@@ -10,8 +10,8 @@ import os
 from setuptools import find_packages, setup
 
 _XLA_REQUIREMENTS = [
-    "jax>=0.8.0,<0.11",
-    "jaxlib>=0.8.0,<0.11",
+    "jax>=0.8.0,<0.13",
+    "jaxlib>=0.8.0,<0.13",
     "flax>=0.10.5",
     "optax>=0.2.5",
 ]
