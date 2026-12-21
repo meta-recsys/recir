@@ -78,7 +78,7 @@ class TpuExportTest(unittest.TestCase):
 
     @mock.patch.object(attention, "tpu_device_kind", return_value="TPU7x")
     def test_exports_native_kernels_for_tpu(self, _: mock.Mock) -> None:
-        qkv = jax.ShapeDtypeStruct((1280, 2, 128), jnp.bfloat16)
+        qkv = jax.ShapeDtypeStruct((1280, 2 * 128), jnp.bfloat16)
         jagged = (
             qkv,
             qkv,
@@ -86,7 +86,12 @@ class TpuExportTest(unittest.TestCase):
             jax.ShapeDtypeStruct((3,), jnp.int32),
             jax.ShapeDtypeStruct((2,), jnp.int32),
         )
-        static = {"alpha": 0.1, "max_seq_len": 640, "interpret": False}
+        static = {
+            "alpha": 0.1,
+            "max_seq_len": 640,
+            "num_heads": 2,
+            "interpret": False,
+        }
         for fn, args, num_outputs in (
             (attention.hstu_attention_fwd, jagged, 1),
             (attention.hstu_attention_bwd, (qkv, *jagged), 3),
