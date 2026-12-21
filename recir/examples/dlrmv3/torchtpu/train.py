@@ -361,8 +361,9 @@ class TorchTPUTrainer:
             self.tables,
             self.layout,
             kernel=HammerKernel.PYTORCH,
+            bf16_training=cfg.bf16_training,
             real_rows=cfg.batch_size,
-            bf16_trunk=args.dense_dtype == "bf16",
+            bf16_trunk=cfg.bf16_training,
         )
         self.region_transforms: List[RecomputeTransform] = (
             [recompute_stu_layers(self.module, rank, world)]
@@ -716,7 +717,6 @@ def _parse(
         default="host",
         help="sparsecore: torchrec's SparseCore modules (torchtpu_sparsecore.py)",
     )
-    parser.add_argument("--dense_dtype", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument(
         "--attention_backend",
         choices=["pytorch", "pallas"],
