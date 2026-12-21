@@ -29,9 +29,23 @@ import contextlib
 import functools
 import logging
 import os
+import queue
 import sys
+import threading
 import time
-from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
 # torch_tpu (if installed) would claim PrivateUse1 before torchax registers it.
 if __name__ == "__main__" and os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0":
@@ -51,6 +65,7 @@ from recir.embedding.backend import EmbeddingBackend
 from recir.embedding.tpu import SHARDED_TABLE_PREFIX, TPUEmbeddingBackend
 from recir.examples.dlrmv3.common.config import DLRMv3TrainConfig, parse_config
 from recir.examples.dlrmv3.common.data import (
+    make_collate,
     make_dataset,
     make_train_eval_loaders,
     TokenBudgetBatch,
@@ -81,9 +96,11 @@ from recir.training.compile import (
 from recir.training.compiled_module import RecirGSPMDCompiledModuleBase
 from recir.training.optim import WarmupController
 from recir.training.setup import setup_dense_optimizer_and_warmup
+from recir.training.tpu_checkpoint import logical_replay_rank
 from torch.utils.data import DataLoader
 
 logger: logging.Logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
@@ -203,9 +220,56 @@ def _parse(
     parser.add_argument("--profile_dir", default="")
     parser.add_argument("--profile_start_step", type=int, default=0)
     parser.add_argument("--profile_end_step", type=int, default=0)
+    # Training batches built ahead on a background thread; 0 builds each one
+    # between steps.
+    parser.add_argument("--prefetch_batches", type=int, default=2)
     # Steps in the window_* metrics (e.g. per-task window NE).
     parser.add_argument("--ne_window_steps", type=int, default=100)
     return parse_config(argv, parser)
+
+
+_DONE = object()
+
+
+def _put(items: queue.Queue[Any], stop: threading.Event, item: Any) -> bool:
+    while not stop.is_set():
+        try:
+            items.put(item, timeout=1.0)
+            return True
+        except queue.Full:
+            pass
+    return False
+
+
+def _produce(
+    batches: Iterable[Any], items: queue.Queue[Any], stop: threading.Event
+) -> None:
+    last: Any = _DONE
+    try:
+        for batch in batches:
+            if not _put(items, stop, batch):
+                return
+    except BaseException as e:  # noqa: B036 -- re-raised by the consumer
+        last = e
+    _put(items, stop, last)
+
+
+def _prefetch(batches: Iterable[T], depth: int) -> Iterator[T]:
+    """Yield ``batches`` in order, built up to ``depth`` ahead on a background
+    thread while the main thread waits for the device (which releases the GIL).
+    Exceptions from ``batches`` are re-raised here."""
+    items: queue.Queue[Any] = queue.Queue(maxsize=depth)
+    stop = threading.Event()
+    threading.Thread(
+        target=_produce, args=(batches, items, stop), name="batch-prefetch", daemon=True
+    ).start()
+    try:
+        while (item := items.get()) is not _DONE:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
 
 
 class TPUTrainer:
@@ -352,8 +416,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
         cfg.dataset, cfg.data_root, trainer.hstu, trainer.tables, trainer.layout
     )
     geom = trainer.geom
-    collate = TokenBudgetCollate(
-        trainer.layout, trainer.hstu, geom.real_rows, geom.local_chips
+    # int32: the SparseCore lookup copies the step's KJT values from the TPUs
+    # back to the host, and int64 arrays take a slow path there at twice the bytes.
+    dataset, collate = make_collate(
+        dataset,
+        trainer.layout,
+        trainer.hstu,
+        geom.real_rows,
+        geom.local_chips,
+        int32=True,
+    )
+    # JAX numbers the processes differently from torchrun's ranks, and the
+    # pairing changes between launches: a shard picked by gloo rank would land
+    # on different chips each run, changing the order of every cross-chip sum.
+    data_rank = logical_replay_rank(
+        rank, world, [device.platform for device in jax.devices()]
+    )
+    logger.info(
+        "data shard: gloo_rank=%d jax_process_index=%d data_rank=%d",
+        rank,
+        jax.process_index(),
+        data_rank,
     )
     train_dl, eval_dl = make_train_eval_loaders(
         dataset,
@@ -362,7 +445,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
         cfg.train_split,
         cfg.num_workers,
         world,
-        rank,
+        data_rank,
         cfg.seed,
         pin_memory=False,
     )
@@ -399,7 +482,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:  # noqa: C901
     done = False
     for epoch in range(cfg.num_epochs):
         train_dl.sampler.set_epoch(epoch)  # pyre-ignore[16]
-        for batch in train_dl:
+        batches = (
+            _prefetch(train_dl, args.prefetch_batches)
+            if args.prefetch_batches > 0
+            else train_dl
+        )
+        for batch in batches:
             if args.profile_dir and step == args.profile_start_step:
                 jax.profiler.start_trace(args.profile_dir)
                 profiling = True
