@@ -26,6 +26,10 @@ one element per row.
 and are each other's backward. GR's PyTorch versions pad both sides to the
 longer one's max length and scatter back.
 
+``register()`` also routes GR's PyTorch timestamp and position embeddings to
+:func:`add_timestamp_positional_embeddings`, which reads them at the jagged
+rows. GR's version pads the activations to ``[B, max_seq_len]`` and back.
+
 ``register()`` also gives ATen ops that torch_tpu has no kernel for (the
 multitask loss's ``log_sigmoid``) their ``torch._decomp`` decomposition, and
 runs ``layer_norm`` in fp32 under TorchTPU autocast, as CUDA autocast does.
@@ -36,10 +40,13 @@ its compiler cannot lower.
 import logging
 from collections.abc import Callable, Sequence
 
+import generative_recommenders.ops.position as gr_position
 import generative_recommenders.ops.pytorch.pt_jagged_tensors as gr_jagged
 import recir.ops.jagged_ops  # noqa: F401 (defines torch.ops.recir.*)
 import torch
 import torch.utils._pytree as pytree
+from generative_recommenders.common import jagged_to_padded_dense
+from generative_recommenders.ops.pytorch.pt_position import _get_col_indices
 from torch._decomp import get_decompositions
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -286,6 +293,55 @@ def split_2d_jagged(
     return left, right
 
 
+def add_timestamp_positional_embeddings(
+    seq_embeddings: Tensor,
+    seq_offsets: Tensor,
+    pos_embeddings: Tensor,
+    ts_embeddings: Tensor,
+    timestamps: Tensor,
+    max_seq_len: int,
+    max_contextual_seq_len: int,
+    seq_lengths: Tensor,
+    num_targets: Tensor | None,
+    interleave_targets: bool,
+    time_bucket_fn: str,
+) -> Tensor:
+    """GR's ``pytorch_add_timestamp_positional_embeddings``: its ``[B,
+    max_seq_len]`` position and time bucket indices are taken to the jagged
+    rows, and the embeddings added there. Like GR's, it needs every sequence
+    no longer than ``max_seq_len``."""
+    pos_inds = _get_col_indices(
+        max_seq_len=max_seq_len,
+        max_contextual_seq_len=max_contextual_seq_len,
+        max_pos_ind=int(pos_embeddings.size(0)),
+        seq_lengths=seq_lengths,
+        num_targets=num_targets,
+        interleave_targets=interleave_targets,
+    )
+    # GR's time buckets, as in pytorch_add_timestamp_positional_embeddings.
+    num_time_buckets = ts_embeddings.size(1) - 1
+    padded_ts = jagged_to_padded_dense(
+        values=timestamps.unsqueeze(-1),
+        offsets=[seq_offsets],
+        max_lengths=[max_seq_len],
+        padding_value=0.0,
+    ).squeeze(-1)
+    query_time = torch.gather(
+        padded_ts, dim=1, index=(seq_lengths - 1).unsqueeze(1).clamp(min=0)
+    )
+    ts = (query_time - padded_ts).clamp(min=1e-6) / 60.0
+    ts = torch.log(ts) if time_bucket_fn == "log" else torch.sqrt(ts)
+    ts = torch.clamp(ts.clamp(min=0).int(), min=0, max=num_time_buckets)
+
+    off, total = [seq_offsets], seq_embeddings.shape[0]
+    embeddings = torch.index_select(
+        ts_embeddings, 0, dense_to_jagged_forward(ts, off, total)
+    ) + torch.index_select(
+        pos_embeddings, 0, dense_to_jagged_forward(pos_inds, off, total)
+    )
+    return seq_embeddings + embeddings.to(seq_embeddings.dtype)
+
+
 def recir_kernels() -> dict[str, Callable[..., object]]:
     """recir op name -> its TorchTPU implementation."""
     return {
@@ -362,6 +418,14 @@ def register(key: str = "PrivateUse1") -> list[str]:
         gr_jagged._concat_2D_jagged_jagged = concat_2D_jagged_jagged
         gr_jagged._split_2D_jagged_jagged = split_2D_jagged_jagged
         registered.append("generative_recommenders: concat/split -> recir")
+    if (
+        gr_position.pytorch_add_timestamp_positional_embeddings
+        is not add_timestamp_positional_embeddings
+    ):
+        gr_position.pytorch_add_timestamp_positional_embeddings = (
+            add_timestamp_positional_embeddings
+        )
+        registered.append("generative_recommenders: jagged position embeddings")
     for op, fn in get_decompositions(aten_decomposed()).items():
         assert isinstance(op, torch._ops.OpOverload)
         name = _aten_name(op)
