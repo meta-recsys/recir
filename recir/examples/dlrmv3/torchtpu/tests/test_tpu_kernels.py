@@ -7,6 +7,8 @@
 import unittest
 
 import torch
+from generative_recommenders.common import HammerKernel
+from generative_recommenders.modules.action_encoder import ActionEncoder
 from generative_recommenders.ops.pytorch.pt_position import (
     pytorch_add_timestamp_positional_embeddings,
 )
@@ -17,6 +19,7 @@ from recir.examples.dlrmv3.torchtpu import tpu_kernels
 LENGTHS = [3, 0, 7, 1, 5]
 MAX_LEN = 4
 DIM = 6
+GR_ACTION_ENCODER_FORWARD = ActionEncoder.forward
 
 
 def _offsets(lengths: list[int], dtype: torch.dtype = torch.int64) -> torch.Tensor:
@@ -253,6 +256,47 @@ class PositionalEmbeddingsTest(unittest.TestCase):
             results.append((out, *grads))
         for expected, actual in zip(*results):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class ActionEncoderTest(unittest.TestCase):
+    def test_matches_gr(self) -> None:
+        torch.manual_seed(0)
+        encoder = ActionEncoder(
+            action_embedding_dim=4,
+            action_feature_name="actions",
+            action_weights=[1, 2, 4],
+            watchtime_feature_name="watchtime",
+            watchtime_to_action_thresholds_and_weights=[(10, 8)],
+        )
+        encoder.recursive_setattr("_hammer_kernel", HammerKernel.PYTORCH)
+        uih, targets = [3, 0, 2, 1], [1, 2, 0, 1]
+        rows = sum(uih)
+        kwargs = {
+            "max_uih_len": max(uih),
+            "max_targets": max(targets),
+            "uih_offsets": _offsets(uih),
+            "target_offsets": _offsets(targets),
+            "seq_embeddings": torch.randn(rows + sum(targets), DIM),
+            "seq_payloads": {
+                "actions": torch.randint(0, 8, (rows,)),
+                "watchtime": torch.randint(0, 20, (rows,)),
+            },
+        }
+        params = (
+            encoder._action_embedding_table,
+            encoder._target_action_embedding_table,
+        )
+        grad = torch.randn(rows + sum(targets), encoder.output_embedding_dim)
+        results = []
+        for forward in (GR_ACTION_ENCODER_FORWARD, tpu_kernels.action_encoder_forward):
+            out = forward(encoder, **kwargs)
+            grads = torch.autograd.grad(out, params, grad)
+            results.append((out, *grads))
+        (out, *grads), (expected_out, *expected_grads) = results[1], results[0]
+        torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+        # The table gradients sum over the rows in a different order.
+        for actual, expected in zip(grads, expected_grads):
+            torch.testing.assert_close(actual, expected)
 
 
 class RegisterTest(unittest.TestCase):
