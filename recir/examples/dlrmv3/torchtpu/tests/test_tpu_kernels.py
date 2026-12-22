@@ -7,6 +7,9 @@
 import unittest
 
 import torch
+from generative_recommenders.ops.pytorch.pt_position import (
+    pytorch_add_timestamp_positional_embeddings,
+)
 from parameterized import parameterized
 from recir.examples.dlrmv3.torchtpu import tpu_kernels
 
@@ -215,6 +218,41 @@ class RecirKernelsTest(unittest.TestCase):
         expected = torch.ops.recir.split_2d_jagged(values, self.off_l, self.off_r, a, b)
         for x, y in zip(actual, expected):
             torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+
+class PositionalEmbeddingsTest(unittest.TestCase):
+    # GR's version needs num_targets and every sequence no longer than MAX_LEN.
+    LENGTHS = [3, 0, 4, 1, 2]
+
+    @parameterized.expand([("sqrt", "sqrt", 0), ("log_contextual", "log", 2)])
+    def test_matches_gr(
+        self, _: str, time_bucket_fn: str, max_contextual_seq_len: int
+    ) -> None:
+        torch.manual_seed(0)
+        offsets = _offsets(self.LENGTHS)
+        seq = torch.randn(sum(self.LENGTHS), DIM).bfloat16().requires_grad_()
+        pos = torch.randn(MAX_LEN + 2, DIM, requires_grad=True)
+        ts = torch.randn(DIM + 1, DIM, requires_grad=True)
+        kwargs = {
+            "seq_offsets": offsets,
+            "timestamps": torch.randint(0, 10**6, (sum(self.LENGTHS),)),
+            "max_seq_len": MAX_LEN,
+            "max_contextual_seq_len": max_contextual_seq_len,
+            "seq_lengths": torch.tensor(self.LENGTHS),
+            "num_targets": torch.tensor([1, 0, 2, 0, 1]),
+            "interleave_targets": False,
+            "time_bucket_fn": time_bucket_fn,
+        }
+        results = []
+        for fn in (
+            pytorch_add_timestamp_positional_embeddings,
+            tpu_kernels.add_timestamp_positional_embeddings,
+        ):
+            out = fn(seq_embeddings=seq, pos_embeddings=pos, ts_embeddings=ts, **kwargs)
+            grads = torch.autograd.grad(out, (seq, pos, ts), torch.ones_like(out))
+            results.append((out, *grads))
+        for expected, actual in zip(*results):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class RegisterTest(unittest.TestCase):
