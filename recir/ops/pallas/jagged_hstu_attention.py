@@ -3647,6 +3647,28 @@ def _causal_stage_mask(
     return valid
 
 
+def _causal_masked(x, first: int, rows: int, keys: int, first_target, band=None):
+    """``where(_causal_stage_mask(first, rows, keys, first_target), x, 0)`` for
+    an ``[H, rows, keys]`` strip. A key before the strip's first row precedes
+    every query of the strip, so it is visible exactly when it precedes the
+    first target: that part of the mask is one row of keys, not rows x keys
+    compares, and only the strip's diagonal keys take the full mask."""
+    if first == 0 or band is not None:
+        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
+        return jnp.where(valid[None, :, :], x, 0)
+    before = jax.lax.broadcasted_iota(jnp.int32, (1, first), 1) < first_target
+    diagonal = _causal_stage_mask(
+        first, rows, keys - first, first_target, key_first=first
+    )
+    return jnp.concatenate(
+        (
+            jnp.where(before[None, :, :], x[:, :, :first], 0),
+            jnp.where(diagonal[None, :, :], x[:, :, first:], 0),
+        ),
+        axis=-1,
+    )
+
+
 def _strip_rows(single_block: bool) -> int:
     """Query rows per causal strip: ``RECIR_HSTU_STRIP_ROWS`` for the diagonal
     tiles of layers longer than a block, ``RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS``
@@ -3726,10 +3748,9 @@ def _jagged_fwd_single_block_kernel(
             _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
         else:
             weights = jax.nn.silu(scores * alpha) * inv_n
-        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
-        weights = cast(Any, jnp.where(valid[None, :, :], weights, 0)).astype(
-            v_tile.dtype
-        )
+        weights = cast(
+            Any, _causal_masked(weights, first, rows, keys, first_target, band=band)
+        ).astype(v_tile.dtype)
         yield
         output = jax.lax.dot(
             weights,
@@ -3819,7 +3840,6 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
         q_strip = q_tile[:, first : first + rows, :]
         do_strip = do_tile[:, first : first + rows, :]
         k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
-        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
         scores = jax.lax.dot(
             q_strip,
             k_keys,
@@ -3831,7 +3851,7 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
         else:
             scaled_scores = scores * alpha
             weights = jax.nn.silu(scaled_scores) * inv_n
-        weights = jnp.where(valid[None, :, :], weights, 0)
+        weights = _causal_masked(weights, first, rows, keys, first_target, band=band)
         dv_acc[:, :keys, :] += jax.lax.dot(
             cast(Any, weights).astype(do_tile.dtype),
             do_strip,
@@ -3848,7 +3868,9 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
             ds = _tanh_silu_ds(dp, h, t)
         else:
             ds = dp * _silu_grad(scaled_scores) * inv_n
-        ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
+        ds = cast(
+            Any, _causal_masked(ds, first, rows, keys, first_target, band=band)
+        ).astype(q_tile.dtype)
         dk_acc[:, :keys, :] += jax.lax.dot(
             ds,
             q_strip,
