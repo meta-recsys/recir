@@ -25,7 +25,7 @@ import itertools
 import math
 import os
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, cast, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -403,6 +403,41 @@ def _flat_rows(values: tuple[Any, ...]) -> tuple[Any, ...]:
     """``[rows, heads, dim]`` -> ``[rows, heads * dim]``. The projections produce
     the 2-D layout; giving a kernel the 3-D one makes XLA relayout every input."""
     return tuple(value.reshape(value.shape[0], -1) for value in values)
+
+
+class QKVColumns(NamedTuple):
+    """Where Q, K and V sit in one ``[T, W]`` projection output: each one's first
+    column, and their heads and per-head widths."""
+
+    q: int
+    k: int
+    v: int
+    num_heads: int
+    dqk: int
+    dv: int
+
+
+def _column_views(
+    kernel: Callable[..., None], first_input: int, columns: QKVColumns
+) -> Callable[..., None]:
+    """``kernel`` with its Q, K and V HBM refs (inputs ``first_input`` to
+    ``first_input + 2``) narrowed to their columns of the projection output: the
+    kernels only DMA row windows of them, which then read a 2-D strided window
+    instead of slicing Q, K and V out (a copy of each) before the call."""
+    qk_width = columns.num_heads * columns.dqk
+    windows = (
+        (columns.q, qk_width),
+        (columns.k, qk_width),
+        (columns.v, columns.num_heads * columns.dv),
+    )
+
+    def run(*refs: Any) -> None:
+        narrowed = list(refs)
+        for i, (start, width) in enumerate(windows):
+            narrowed[first_input + i] = refs[first_input + i].at[:, pl.ds(start, width)]
+        kernel(*narrowed)
+
+    return run
 
 
 def _native_qkv_inputs(
@@ -1066,11 +1101,17 @@ def _native_jagged_hstu_attention(
     query_tiles_per_program: int,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    columns: QKVColumns | None = None,
 ) -> jax.Array:
+    """With ``columns``, ``q``, ``k`` and ``v`` are the same ``[T, W]`` projection
+    output, read where ``columns`` places each."""
     num_sequences = seq_offsets.shape[0] - 1
-    num_heads = q.shape[1]
-    dqk = q.shape[2]
-    dv = v.shape[2]
+    if columns is None:
+        num_heads, dqk, dv = q.shape[1], q.shape[2], v.shape[2]
+        q_2d, k_2d, v_2d = _flat_rows((q, k, v))
+    else:
+        num_heads, dqk, dv = columns.num_heads, columns.dqk, columns.dv
+        q_2d = k_2d = v_2d = q
     aligned_offsets = _aligned_sequence_offsets(seq_offsets)
     # A sequence lies in the first ``seq_rows`` rows of its stage.
     seq_rows = _single_block_seq_rows(max_seq_len)
@@ -1078,7 +1119,12 @@ def _native_jagged_hstu_attention(
     query_group_rows = block_q * query_tiles_per_program
     tail_rows = max(query_group_rows, block_k) + _ALIGNMENT_ROWS
     single_block = _single_block_fits(max_seq_len, block_q, block_k)
-    q_2d, k_2d, v_2d = _flat_rows((q, k, v))
+
+    def with_columns(kernel: Callable[..., None], first_input: int) -> Any:
+        return (
+            kernel if columns is None else _column_views(kernel, first_input, columns)
+        )
+
     scalar_args, hbm_args = _native_qkv_inputs(
         q_2d,
         k_2d,
@@ -1101,16 +1147,19 @@ def _native_jagged_hstu_attention(
             * q.dtype.itemsize,
         )
         output = pl.pallas_call(
-            functools.partial(
-                _jagged_fwd_single_block_kernel,
-                alpha=scale,
-                block=block_k,
-                seq_rows=seq_rows,
-                num_heads=num_heads,
-                tanh_silu=_tanh_silu_enabled(),
-                per_step=per_step,
-                max_attn_len=max_attn_len,
-                full_attn_size=full_attn_size,
+            with_columns(
+                functools.partial(
+                    _jagged_fwd_single_block_kernel,
+                    alpha=scale,
+                    block=block_k,
+                    seq_rows=seq_rows,
+                    num_heads=num_heads,
+                    tanh_silu=_tanh_silu_enabled(),
+                    per_step=per_step,
+                    max_attn_len=max_attn_len,
+                    full_attn_size=full_attn_size,
+                ),
+                2,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1178,17 +1227,20 @@ def _native_jagged_hstu_attention(
             _INPUT_STAGES,
         )
         output = pl.pallas_call(
-            functools.partial(
-                _jagged_fwd_kernel,
-                alpha=scale,
-                block_k=block_k,
-                block_q=block_q,
-                query_tiles_per_program=query_tiles_per_program,
-                num_heads=num_heads,
-                step_bits=step_bits,
-                tanh_silu=_tanh_silu_enabled(),
-                max_attn_len=max_attn_len,
-                full_attn_size=full_attn_size,
+            with_columns(
+                functools.partial(
+                    _jagged_fwd_kernel,
+                    alpha=scale,
+                    block_k=block_k,
+                    block_q=block_q,
+                    query_tiles_per_program=query_tiles_per_program,
+                    num_heads=num_heads,
+                    step_bits=step_bits,
+                    tanh_silu=_tanh_silu_enabled(),
+                    max_attn_len=max_attn_len,
+                    full_attn_size=full_attn_size,
+                ),
+                15,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -3595,6 +3647,28 @@ def _causal_stage_mask(
     return valid
 
 
+def _causal_masked(x, first: int, rows: int, keys: int, first_target, band=None):
+    """``where(_causal_stage_mask(first, rows, keys, first_target), x, 0)`` for
+    an ``[H, rows, keys]`` strip. A key before the strip's first row precedes
+    every query of the strip, so it is visible exactly when it precedes the
+    first target: that part of the mask is one row of keys, not rows x keys
+    compares, and only the strip's diagonal keys take the full mask."""
+    if first == 0 or band is not None:
+        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
+        return jnp.where(valid[None, :, :], x, 0)
+    before = jax.lax.broadcasted_iota(jnp.int32, (1, first), 1) < first_target
+    diagonal = _causal_stage_mask(
+        first, rows, keys - first, first_target, key_first=first
+    )
+    return jnp.concatenate(
+        (
+            jnp.where(before[None, :, :], x[:, :, :first], 0),
+            jnp.where(diagonal[None, :, :], x[:, :, first:], 0),
+        ),
+        axis=-1,
+    )
+
+
 def _strip_rows(single_block: bool) -> int:
     """Query rows per causal strip: ``RECIR_HSTU_STRIP_ROWS`` for the diagonal
     tiles of layers longer than a block, ``RECIR_HSTU_SINGLE_BLOCK_STRIP_ROWS``
@@ -3674,10 +3748,9 @@ def _jagged_fwd_single_block_kernel(
             _, _, weights = _tanh_silu_scores(scores, 0.5 * alpha)
         else:
             weights = jax.nn.silu(scores * alpha) * inv_n
-        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
-        weights = cast(Any, jnp.where(valid[None, :, :], weights, 0)).astype(
-            v_tile.dtype
-        )
+        weights = cast(
+            Any, _causal_masked(weights, first, rows, keys, first_target, band=band)
+        ).astype(v_tile.dtype)
         yield
         output = jax.lax.dot(
             weights,
@@ -3767,7 +3840,6 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
         q_strip = q_tile[:, first : first + rows, :]
         do_strip = do_tile[:, first : first + rows, :]
         k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
-        valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
         scores = jax.lax.dot(
             q_strip,
             k_keys,
@@ -3779,7 +3851,7 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
         else:
             scaled_scores = scores * alpha
             weights = jax.nn.silu(scaled_scores) * inv_n
-        weights = jnp.where(valid[None, :, :], weights, 0)
+        weights = _causal_masked(weights, first, rows, keys, first_target, band=band)
         dv_acc[:, :keys, :] += jax.lax.dot(
             cast(Any, weights).astype(do_tile.dtype),
             do_strip,
@@ -3796,7 +3868,9 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
             ds = _tanh_silu_ds(dp, h, t)
         else:
             ds = dp * _silu_grad(scaled_scores) * inv_n
-        ds = cast(Any, jnp.where(valid[None, :, :], ds, 0)).astype(q_tile.dtype)
+        ds = cast(
+            Any, _causal_masked(ds, first, rows, keys, first_target, band=band)
+        ).astype(q_tile.dtype)
         dk_acc[:, :keys, :] += jax.lax.dot(
             ds,
             q_strip,
@@ -3888,11 +3962,16 @@ def _native_jagged_hstu_attention_backward(
     query_tiles_per_program: int,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    columns: QKVColumns | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """With ``columns``, ``q``, ``k`` and ``v`` are the same ``[T, W]`` projection
+    output, read where ``columns`` places each. The separate dQ and dK/dV
+    kernels take ``[T, H, D]`` inputs, sliced out for them."""
     num_sequences = seq_offsets.shape[0] - 1
-    num_heads = q.shape[1]
-    dqk = q.shape[2]
-    dv_dim = v.shape[2]
+    if columns is None:
+        num_heads, dqk, dv_dim = q.shape[1], q.shape[2], v.shape[2]
+    else:
+        num_heads, dqk, dv_dim = columns.num_heads, columns.dqk, columns.dv
     aligned_offsets = _aligned_sequence_offsets(seq_offsets)
 
     num_query_blocks = (max_seq_len + block_q - 1) // block_q
@@ -3931,7 +4010,23 @@ def _native_jagged_hstu_attention_backward(
             )
             <= _FUSED_BACKWARD_VMEM_LIMIT
         )
-    q_in, k_in, v_in = _flat_rows((q, k, v)) if fused else (q, k, v)
+    if columns is not None and not fused:
+        projections = q
+        q, k, v = (
+            projections[:, start : start + num_heads * width].reshape(
+                projections.shape[0], num_heads, width
+            )
+            for start, width in (
+                (columns.q, dqk),
+                (columns.k, dqk),
+                (columns.v, dv_dim),
+            )
+        )
+        columns = None
+    if columns is not None:
+        q_in = k_in = v_in = q
+    else:
+        q_in, k_in, v_in = _flat_rows((q, k, v)) if fused else (q, k, v)
     scalar_args, qkv_hbm_args = _native_qkv_inputs(
         q_in,
         k_in,
@@ -4094,6 +4189,8 @@ def _native_jagged_hstu_attention_backward(
                     scalar_args[0], block_k, num_sequences * num_blocks
                 )
                 scratch = (*dkv_acc, dq_acc, *carries, k_masked)
+        if columns is not None:
+            kernel = _column_views(kernel, len(scalar_args) + len(blocks), columns)
         dk, dv, dq = pl.pallas_call(
             kernel,
             out_shape=(
@@ -4434,4 +4531,97 @@ def pallas_jagged_hstu_attention(
         query_tiles_per_program,
         max_attn_len,
         full_attn_size,
+    )
+
+
+def _validate_columns(projections: jax.Array, columns: QKVColumns) -> None:
+    if projections.ndim != 2:
+        raise ValueError("projections must have shape [T, W]")
+    if projections.dtype != jnp.bfloat16:
+        raise ValueError("the native packed Pallas path currently requires bf16 Q/K/V")
+    qk_width = columns.num_heads * columns.dqk
+    widths = (qk_width, qk_width, columns.num_heads * columns.dv)
+    for start, width in zip((columns.q, columns.k, columns.v), widths):
+        if start < 0 or start % 128 or start + width > projections.shape[1]:
+            raise ValueError(
+                f"columns {columns} do not fit lane-aligned in {projections.shape}"
+            )
+
+
+@_in_32bit_index_mode
+def pallas_jagged_hstu_attention_columns(
+    projections: jax.Array,
+    columns: QKVColumns,
+    seq_offsets: jax.Array,
+    num_targets: jax.Array,
+    *,
+    max_seq_len: int,
+    scale: float,
+    inv_n: float | jax.Array,
+) -> jax.Array:
+    """``pallas_jagged_hstu_attention`` (native TPU path) on Q, K and V read in
+    place from their ``columns`` of one ``[T, W]`` projection output."""
+    _validate_columns(projections, columns)
+    block_k, block_q, query_tiles_per_program = _tile_config(
+        None,
+        None,
+        None,
+        max_seq_len=max_seq_len,
+        backward=False,
+    )
+    resolved_inv_n: Any = inv_n
+    return _native_jagged_hstu_attention(
+        projections,
+        projections,
+        projections,
+        seq_offsets,
+        num_targets,
+        max_seq_len,
+        scale,
+        resolved_inv_n,
+        block_k,
+        block_q,
+        query_tiles_per_program,
+        columns=columns,
+    )
+
+
+@_in_32bit_index_mode
+def pallas_jagged_hstu_attention_columns_backward(
+    grad_out: jax.Array,
+    projections: jax.Array,
+    columns: QKVColumns,
+    seq_offsets: jax.Array,
+    num_targets: jax.Array,
+    attn_scale: jax.Array,
+    *,
+    max_seq_len: int,
+    alpha: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pallas_jagged_hstu_attention_backward`` (fused native TPU path) on Q, K
+    and V read in place from their ``columns`` of ``projections``."""
+    _validate_columns(projections, columns)
+    if grad_out.shape != (projections.shape[0], columns.num_heads, columns.dv):
+        raise ValueError("grad_out must have packed shape [T, H, Dv]")
+    block_k, block_q, query_tiles_per_program = _tile_config(
+        None,
+        None,
+        None,
+        max_seq_len=max_seq_len,
+        backward=True,
+    )
+    return _native_jagged_hstu_attention_backward(
+        grad_out,
+        projections,
+        projections,
+        projections,
+        seq_offsets,
+        num_targets,
+        attn_scale,
+        max_seq_len=max_seq_len,
+        alpha=alpha,
+        block_k=block_k,
+        block_q=block_q,
+        query_tiles_per_program=query_tiles_per_program,
+        columns=columns,
     )
