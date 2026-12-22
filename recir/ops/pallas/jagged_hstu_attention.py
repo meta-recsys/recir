@@ -405,6 +405,41 @@ def _flat_rows(values: tuple[Any, ...]) -> tuple[Any, ...]:
     return tuple(value.reshape(value.shape[0], -1) for value in values)
 
 
+# ``(source, (q_column, k_column, v_column))``: see ``pallas_jagged_hstu_attention``.
+PackedQKV = tuple[jax.Array, tuple[int, int, int]]
+
+
+def _packed_sources(
+    packed_qkv: PackedQKV, num_heads: int, dqk: int, dv: int
+) -> tuple[tuple[Any, ...], tuple[tuple[int, int], ...]]:
+    """The 2-D HBM operands for Q, K and V (``source`` each time) and their
+    column windows ``(start, width)``, for ``_narrow_columns``."""
+    source, (q_column, k_column, v_column) = packed_qkv
+    widths = (num_heads * dqk, num_heads * dqk, num_heads * dv)
+    return (source,) * 3, tuple(zip((q_column, k_column, v_column), widths))
+
+
+def _narrow_columns(
+    kernel: Callable[..., None],
+    first: int,
+    columns: tuple[tuple[int, int], ...] | None,
+) -> Callable[..., None]:
+    """``kernel`` with its refs ``first``, ``first + 1`` and ``first + 2`` (Q, K
+    and V in HBM) narrowed to the column windows ``columns``."""
+    if columns is None:
+        return kernel
+
+    def narrowed(*refs: Any) -> None:
+        narrowed_refs = list(refs)
+        for index, (start, width) in enumerate(columns):
+            narrowed_refs[first + index] = refs[first + index].at[
+                :, pl.ds(start, width)
+            ]
+        kernel(*narrowed_refs)
+
+    return narrowed
+
+
 def _native_qkv_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -1066,6 +1101,7 @@ def _native_jagged_hstu_attention(
     query_tiles_per_program: int,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    packed_qkv: PackedQKV | None = None,
 ) -> jax.Array:
     num_sequences = seq_offsets.shape[0] - 1
     num_heads = q.shape[1]
@@ -1078,11 +1114,15 @@ def _native_jagged_hstu_attention(
     query_group_rows = block_q * query_tiles_per_program
     tail_rows = max(query_group_rows, block_k) + _ALIGNMENT_ROWS
     single_block = _single_block_fits(max_seq_len, block_q, block_k)
-    q_2d, k_2d, v_2d = _flat_rows((q, k, v))
+    if packed_qkv is None:
+        sources, columns = _flat_rows((q, k, v)), None
+    else:
+        sources, columns = _packed_sources(packed_qkv, num_heads, dqk, dv)
+    q_source, k_source, v_source = sources
     scalar_args, hbm_args = _native_qkv_inputs(
-        q_2d,
-        k_2d,
-        v_2d,
+        q_source,
+        k_source,
+        v_source,
         seq_offsets,
         num_targets,
         inv_n,
@@ -1101,16 +1141,20 @@ def _native_jagged_hstu_attention(
             * q.dtype.itemsize,
         )
         output = pl.pallas_call(
-            functools.partial(
-                _jagged_fwd_single_block_kernel,
-                alpha=scale,
-                block=block_k,
-                seq_rows=seq_rows,
-                num_heads=num_heads,
-                tanh_silu=_tanh_silu_enabled(),
-                per_step=per_step,
-                max_attn_len=max_attn_len,
-                full_attn_size=full_attn_size,
+            _narrow_columns(
+                functools.partial(
+                    _jagged_fwd_single_block_kernel,
+                    alpha=scale,
+                    block=block_k,
+                    seq_rows=seq_rows,
+                    num_heads=num_heads,
+                    tanh_silu=_tanh_silu_enabled(),
+                    per_step=per_step,
+                    max_attn_len=max_attn_len,
+                    full_attn_size=full_attn_size,
+                ),
+                2,
+                columns,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1178,17 +1222,21 @@ def _native_jagged_hstu_attention(
             _INPUT_STAGES,
         )
         output = pl.pallas_call(
-            functools.partial(
-                _jagged_fwd_kernel,
-                alpha=scale,
-                block_k=block_k,
-                block_q=block_q,
-                query_tiles_per_program=query_tiles_per_program,
-                num_heads=num_heads,
-                step_bits=step_bits,
-                tanh_silu=_tanh_silu_enabled(),
-                max_attn_len=max_attn_len,
-                full_attn_size=full_attn_size,
+            _narrow_columns(
+                functools.partial(
+                    _jagged_fwd_kernel,
+                    alpha=scale,
+                    block_k=block_k,
+                    block_q=block_q,
+                    query_tiles_per_program=query_tiles_per_program,
+                    num_heads=num_heads,
+                    step_bits=step_bits,
+                    tanh_silu=_tanh_silu_enabled(),
+                    max_attn_len=max_attn_len,
+                    full_attn_size=full_attn_size,
+                ),
+                15,
+                columns,
             ),
             out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -3888,6 +3936,7 @@ def _native_jagged_hstu_attention_backward(
     query_tiles_per_program: int,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    packed_qkv: PackedQKV | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     num_sequences = seq_offsets.shape[0] - 1
     num_heads = q.shape[1]
@@ -3931,11 +3980,19 @@ def _native_jagged_hstu_attention_backward(
             )
             <= _FUSED_BACKWARD_VMEM_LIMIT
         )
-    q_in, k_in, v_in = _flat_rows((q, k, v)) if fused else (q, k, v)
+    # Only the fused kernels read 2-D Q, K and V, and so column windows.
+    columns = None
+    if not fused:
+        sources = (q, k, v)
+    elif packed_qkv is None:
+        sources = _flat_rows((q, k, v))
+    else:
+        sources, columns = _packed_sources(packed_qkv, num_heads, dqk, dv_dim)
+    q_source, k_source, v_source = sources
     scalar_args, qkv_hbm_args = _native_qkv_inputs(
-        q_in,
-        k_in,
-        v_in,
+        q_source,
+        k_source,
+        v_source,
         seq_offsets,
         num_targets,
         attn_scale,
@@ -4095,7 +4152,7 @@ def _native_jagged_hstu_attention_backward(
                 )
                 scratch = (*dkv_acc, dq_acc, *carries, k_masked)
         dk, dv, dq = pl.pallas_call(
-            kernel,
+            _narrow_columns(kernel, len(scalar_args) + len(blocks), columns),
             out_shape=(
                 jax.ShapeDtypeStruct((rows, num_heads * dqk), k.dtype),
                 jax.ShapeDtypeStruct((rows, num_heads * dv_dim), v.dtype),
@@ -4211,9 +4268,11 @@ def pallas_jagged_hstu_attention_backward(
     query_tiles_per_program: int | None = None,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    packed_qkv: PackedQKV | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compute HSTU gradients while reading Q/K/V from packed storage.
-    ``max_attn_len`` and ``full_attn_size`` as in ``pallas_jagged_hstu_attention``."""
+    ``max_attn_len``, ``full_attn_size`` and ``packed_qkv`` as in
+    ``pallas_jagged_hstu_attention``."""
     from recir.ops.pallas.hstu_attention import pallas_hstu_attention_backward
 
     block_k, block_q, query_tiles_per_program = _tile_config(
@@ -4236,6 +4295,7 @@ def pallas_jagged_hstu_attention_backward(
         max_attn_len=max_attn_len,
         full_attn_size=full_attn_size,
     )
+    _validate_packed_qkv(packed_qkv, q, k, v)
     if grad_out.shape != v.shape:
         raise ValueError("grad_out must have packed shape [T, H, Dv]")
     if grad_out.dtype != v.dtype:
@@ -4283,7 +4343,25 @@ def pallas_jagged_hstu_attention_backward(
             query_tiles_per_program=query_tiles_per_program,
             max_attn_len=max_attn_len,
             full_attn_size=full_attn_size,
+            packed_qkv=packed_qkv,
         )
+
+
+def _validate_packed_qkv(
+    packed_qkv: PackedQKV | None, q: jax.Array, k: jax.Array, v: jax.Array
+) -> None:
+    if packed_qkv is None:
+        return
+    source, columns = packed_qkv
+    if source.ndim != 2 or source.shape[0] != q.shape[0] or source.dtype != q.dtype:
+        raise ValueError("packed_qkv's source must be [T, C] with q's rows and dtype")
+    for x, column in zip((q, k, v), columns):
+        width = x.shape[1] * x.shape[2]
+        if column % 128 or not 0 <= column <= source.shape[1] - width:
+            raise ValueError(
+                f"packed_qkv column {column} must be a multiple of 128 with "
+                f"{width} columns after it in the source"
+            )
 
 
 def _validate_jagged_hstu_attention_inputs(
@@ -4353,6 +4431,7 @@ def pallas_jagged_hstu_attention(
     query_tiles_per_program: int | None = None,
     max_attn_len: int = 0,
     full_attn_size: int = 0,
+    packed_qkv: PackedQKV | None = None,
 ) -> jax.Array:
     """Compute HSTU attention from packed Q/K/V and return packed output.
 
@@ -4364,6 +4443,12 @@ def pallas_jagged_hstu_attention(
     rows and the targets see their whole causal prefix, and every other row
     only itself and the ``max_attn_len`` rows before it. The programs skip the
     KV (or query) tiles outside the band.
+
+    ``packed_qkv=(source, (q_column, k_column, v_column))`` says that ``q``,
+    ``k`` and ``v`` are the column windows ``source[:, column:column + H * D]``
+    of one 2-D array, such as a fused projection. The native kernels then read
+    them from ``source`` in place, and XLA drops the slices that made ``q``,
+    ``k`` and ``v``; the other paths use ``q``, ``k`` and ``v``.
     """
     block_k, block_q, query_tiles_per_program = _tile_config(
         block_k,
@@ -4385,6 +4470,7 @@ def pallas_jagged_hstu_attention(
         max_attn_len=max_attn_len,
         full_attn_size=full_attn_size,
     )
+    _validate_packed_qkv(packed_qkv, q, k, v)
     if num_targets is None:
         num_targets = jnp.zeros((num_sequences,), dtype=seq_offsets.dtype)
     if scale is None:
@@ -4434,4 +4520,5 @@ def pallas_jagged_hstu_attention(
         query_tiles_per_program,
         max_attn_len,
         full_attn_size,
+        packed_qkv,
     )

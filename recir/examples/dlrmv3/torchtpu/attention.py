@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 import recir.ops.pallas.jagged_hstu_attention as pallas
 import torch
+import torch.nn.functional as F
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -62,58 +63,73 @@ def _target_tpu(interpret: bool) -> Iterator[None]:
         yield
 
 
-def _split_heads(num_heads: int, *xs: jax.Array) -> list[jax.Array]:
-    """``[rows, heads * dim]`` -> ``[rows, heads, dim]``, the kernels' API."""
-    return [x.reshape(x.shape[0], num_heads, -1) for x in xs]
+def _vqk(
+    source: jax.Array, num_heads: int, qk_dim: int, v_dim: int
+) -> tuple[list[jax.Array], tuple[int, int, int]]:
+    """q, k and v as ``[rows, heads, dim]`` and their first columns in
+    ``source``, whose last columns hold v, q and k in that order."""
+    k_column = source.shape[1] - num_heads * qk_dim
+    q_column = k_column - num_heads * qk_dim
+    v_column = q_column - num_heads * v_dim
+    qkv = [
+        source[:, column : column + num_heads * dim].reshape(-1, num_heads, dim)
+        for column, dim in ((q_column, qk_dim), (k_column, qk_dim), (v_column, v_dim))
+    ]
+    return qkv, (q_column, k_column, v_column)
 
 
 def hstu_attention_fwd(
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
+    source: jax.Array,
     seq_offsets: jax.Array,
     num_targets: jax.Array,
     alpha: float,
     max_seq_len: int,
     num_heads: int,
+    qk_dim: int,
+    v_dim: int,
     interpret: bool,
 ) -> jax.Array:
+    qkv, columns = _vqk(source, num_heads, qk_dim, v_dim)
     with _target_tpu(interpret):
         out = pallas.pallas_jagged_hstu_attention(
-            *_split_heads(num_heads, q, k, v),
+            *qkv,
             seq_offsets,
             num_targets,
             max_seq_len=max_seq_len,
             scale=alpha,
             inv_n=1.0 / max_seq_len,
             interpret=interpret,
+            packed_qkv=None if interpret else (source, columns),
         )
     return out.reshape(out.shape[0], -1)
 
 
 def hstu_attention_bwd(
     grad_out: jax.Array,
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
+    source: jax.Array,
     seq_offsets: jax.Array,
     num_targets: jax.Array,
     alpha: float,
     max_seq_len: int,
     num_heads: int,
+    qk_dim: int,
+    v_dim: int,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    qkv, columns = _vqk(source, num_heads, qk_dim, v_dim)
     with _target_tpu(interpret):
-        grads = pallas.pallas_jagged_hstu_attention_backward(
-            *_split_heads(num_heads, grad_out, q, k, v),
+        dq, dk, dv = pallas.pallas_jagged_hstu_attention_backward(
+            grad_out.reshape(qkv[2].shape),
+            *qkv,
             seq_offsets,
             num_targets,
             jnp.asarray(1.0 / max_seq_len, jnp.float32),
             max_seq_len=max_seq_len,
             alpha=alpha,
             interpret=interpret,
+            packed_qkv=None if interpret else (source, columns),
         )
-    return tuple(g.reshape(g.shape[0], -1) for g in grads)
+    return tuple(g.reshape(g.shape[0], -1) for g in (dq, dk, dv))
 
 
 class HstuOps(NamedTuple):
@@ -130,13 +146,18 @@ def make_ops(
     bwd = jax_op(f"{namespace}::hstu_attention_bwd", hstu_attention_bwd)
 
     def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
-        *tensors, alpha, max_seq_len, num_heads, interpret = inputs
+        *tensors, alpha, max_seq_len, num_heads, qk_dim, v_dim, interpret = inputs
         ctx.save_for_backward(*tensors)
-        ctx.static = (alpha, max_seq_len, num_heads, interpret)
+        ctx.static = (alpha, max_seq_len, num_heads, qk_dim, v_dim, interpret)
 
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        grads = bwd(grad_out.contiguous(), *ctx.saved_tensors, *ctx.static)
-        return (*grads, None, None, None, None, None, None)
+        saved = ctx.saved_tensors
+        source = saved[0]
+        dq, dk, dv = bwd(grad_out.contiguous(), *saved, *ctx.static)
+        lead = dv.new_zeros(
+            source.shape[0], source.shape[1] - 2 * dq.shape[1] - dv.shape[1]
+        )
+        return (torch.cat([lead, dv, dq, dk], dim=1), *(None,) * 8)
 
     fwd.register_autograd(backward, setup_context=setup_context)
     return HstuOps(fwd, bwd)
@@ -158,6 +179,44 @@ def _check_supported(
         raise ValueError("packed HSTU attention here scales by 1/max_seq_len only")
     if max_attn_len or contextual_seq_len or min_full_attn_seq_len:
         raise ValueError("packed HSTU attention does not support attention windows")
+
+
+def _int32_offsets_and_targets(
+    seq_offsets: Tensor, num_targets: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    # The kernels index in int32 (JAX's default integer width).
+    offsets = seq_offsets.to(torch.int32)
+    if num_targets is None:
+        return offsets, offsets.new_zeros(offsets.shape[0] - 1)
+    return offsets, num_targets.to(torch.int32)
+
+
+def _attend(
+    ops: HstuOps,
+    interpret: bool,
+    source: Tensor,
+    num_heads: int,
+    qk_dim: int,
+    v_dim: int,
+    max_seq_len: int,
+    alpha: float,
+    seq_offsets: Tensor,
+    num_targets: Tensor | None,
+) -> Tensor:
+    """``[rows, heads * v_dim]`` attention of the q, k and v in the last columns
+    of ``source`` (see ``_vqk``)."""
+    offsets, targets = _int32_offsets_and_targets(seq_offsets, num_targets)
+    return ops.fwd(
+        source,
+        offsets,
+        targets,
+        alpha,
+        max_seq_len,
+        num_heads,
+        qk_dim,
+        v_dim,
+        interpret,
+    )
 
 
 def make_hstu_mha(ops: HstuOps, interpret: bool = False) -> Callable[..., Tensor]:
@@ -187,33 +246,103 @@ def make_hstu_mha(ops: HstuOps, interpret: bool = False) -> Callable[..., Tensor
             contextual_seq_len,
             min_full_attn_seq_len,
         )
-        # The kernels index in int32 (JAX's default integer width).
-        offsets = seq_offsets.to(torch.int32)
-        targets = (
-            offsets.new_zeros(offsets.shape[0] - 1)
-            if num_targets is None
-            else num_targets.to(torch.int32)
-        )
-        rows, num_heads = q.shape[:2]
-        # The op takes and returns [rows, heads * dim]: at its boundary a
+        rows, num_heads, qk_dim = q.shape
+        # The op takes and returns 2-D tensors: at its boundary a
         # [rows, heads, dim] tensor gets a different TPU layout, and converting
-        # costs a copy. q/k/v are column slices of GR's fused uvqk projection;
-        # saved for backward as views, each would cross into the backward graph
-        # as the whole [T, 2048] buffer.
-        out = ops.fwd(
-            q.reshape(rows, -1).contiguous(),
-            k.reshape(rows, -1).contiguous(),
-            v.reshape(rows, -1).contiguous(),
+        # costs a copy.
+        source = torch.cat([x.reshape(rows, -1) for x in (v, q, k)], dim=1)
+        out = _attend(
+            ops,
+            interpret,
+            source,
+            num_heads,
+            qk_dim,
+            v.shape[2],
+            max_seq_len,
+            alpha,
+            seq_offsets,
+            num_targets,
+        )
+        return out.view(rows, num_heads, -1)
+
+    return hstu_mha
+
+
+def make_uvqk_attention(
+    ops: HstuOps, interpret: bool = False
+) -> Callable[..., tuple[Tensor, Tensor]]:
+    """``(silu(u), attention)`` of GR's fused ``[rows, u | v | q | k]``
+    projection, as GR's ``hstu_preprocess_and_attention`` returns them. The
+    kernels read q, k and v from the projection in place, where ``hstu_mha``
+    gets them as slices and has to copy them, and the backward writes the
+    projection's gradient in one concatenation."""
+
+    class _UvqkAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            uvqk: Tensor,
+            offsets: Tensor,
+            targets: Tensor,
+            *static: Any,
+        ) -> tuple[Tensor, Tensor]:
+            _, _, num_heads, qk_dim, v_dim, _ = static
+            ctx.u_dim = uvqk.shape[1] - num_heads * (2 * qk_dim + v_dim)
+            ctx.static = static
+            ctx.save_for_backward(uvqk, offsets, targets)
+            attn = ops.fwd(uvqk, offsets, targets, *static)
+            return F.silu(uvqk[:, : ctx.u_dim]), attn
+
+        @staticmethod
+        def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor | None, ...]:
+            grad_u, grad_attn = grad_outputs
+            uvqk, offsets, targets = ctx.saved_tensors
+            dq, dk, dv = ops.bwd(
+                grad_attn.contiguous(), uvqk, offsets, targets, *ctx.static
+            )
+            du = torch.ops.aten.silu_backward(grad_u, uvqk[:, : ctx.u_dim])
+            return (
+                torch.cat([du, dv, dq, dk], dim=1),
+                *(None,) * (2 + len(ctx.static)),
+            )
+
+    def uvqk_attention(
+        uvqk: Tensor,
+        num_heads: int,
+        attn_dim: int,
+        hidden_dim: int,
+        max_seq_len: int,
+        alpha: float,
+        seq_offsets: Tensor,
+        num_targets: Tensor | None,
+        causal: bool,
+        max_attn_len: int,
+        contextual_seq_len: int,
+        min_full_attn_seq_len: int,
+    ) -> tuple[Tensor, Tensor]:
+        _check_supported(
+            causal, 0.0, None, max_attn_len, contextual_seq_len, min_full_attn_seq_len
+        )
+        if uvqk.shape[1] != 2 * num_heads * (hidden_dim + attn_dim):
+            raise ValueError("uvqk must be [rows, u | v | q | k]")
+        offsets, targets = _int32_offsets_and_targets(seq_offsets, num_targets)
+        return _UvqkAttention.apply(
+            uvqk,
             offsets,
             targets,
             alpha,
             max_seq_len,
             num_heads,
+            attn_dim,
+            hidden_dim,
             interpret,
         )
-        return out.view(rows, num_heads, -1)
 
-    return hstu_mha
+    return uvqk_attention
+
+
+# Set by ``install``.
+uvqk_attention: Callable[..., tuple[Tensor, Tensor]] | None = None
 
 
 def install() -> None:
@@ -226,4 +355,6 @@ def install() -> None:
     jax.config.update("jax_platforms", "cpu")
     ops = make_ops(torch.get_device_module("tpu").pallas.jax_op, "dlrmv3_tpu")
     gr_hstu_attention.pytorch_hstu_mha = make_hstu_mha(ops)
+    global uvqk_attention
+    uvqk_attention = make_uvqk_attention(ops)
     logger.info("HSTU attention: packed Pallas kernels")

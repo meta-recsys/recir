@@ -126,12 +126,28 @@ class CheckpointLayersTest(unittest.TestCase):
         torch.testing.assert_close(_run(stack), _run(uncheckpointed))
 
     @mock.patch.dict(os.environ, {"RECIR_HSTU_BLOCK": "32"})
+    def test_pallas_layers_read_uvqk_in_place(self) -> None:
+        torch.manual_seed(0)
+        stack = _stack(dropout=0.0)
+        recompute.checkpoint_layers(stack, _SEED)
+        sliced = attention.make_hstu_mha(cpu_ops(), interpret=True)
+        with mock.patch.object(gr_hstu_attention, "pytorch_hstu_mha", sliced):
+            expected = _run(stack)
+
+        in_place = attention.make_uvqk_attention(cpu_ops(), interpret=True)
+        with mock.patch.object(attention, "uvqk_attention", in_place):
+            with mock.patch.object(gr_hstu_attention, "pytorch_hstu_mha", None):
+                actual = _run(stack)
+
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @mock.patch.dict(os.environ, {"RECIR_HSTU_BLOCK": "32"})
     def test_backward_reuses_the_pallas_attention_output(self) -> None:
         stack = _stack(dropout=0.0)
         recompute.checkpoint_layers(stack, _SEED)
-        pallas = attention.make_hstu_mha(cpu_ops(), interpret=True)
+        pallas = attention.make_uvqk_attention(cpu_ops(), interpret=True)
 
-        with mock.patch.object(gr_hstu_attention, "pytorch_hstu_mha", pallas):
+        with mock.patch.object(attention, "uvqk_attention", pallas):
             _, out = _forward(stack)
             with _OpCounter() as counter:
                 out.square().sum().backward()

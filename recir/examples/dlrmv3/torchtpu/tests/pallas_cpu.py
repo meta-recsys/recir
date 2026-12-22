@@ -21,13 +21,13 @@ import torch
 import torch.utils._pytree as pytree
 from recir.examples.dlrmv3.torchtpu import attention
 
-_TAIL = "Tensor seq_offsets, Tensor num_targets, float alpha, int max_seq_len, int num_heads, bool interpret"
+_TAIL = (
+    "Tensor source, Tensor seq_offsets, Tensor num_targets, float alpha,"
+    " int max_seq_len, int num_heads, int qk_dim, int v_dim, bool interpret"
+)
 _SCHEMAS = {
-    "hstu_attention_fwd": f"(Tensor q, Tensor k, Tensor v, {_TAIL}) -> Tensor",
-    "hstu_attention_bwd": (
-        f"(Tensor grad_out, Tensor q, Tensor k, Tensor v, {_TAIL})"
-        " -> (Tensor, Tensor, Tensor)"
-    ),
+    "hstu_attention_fwd": f"({_TAIL}) -> Tensor",
+    "hstu_attention_bwd": f"(Tensor grad_out, {_TAIL}) -> (Tensor, Tensor, Tensor)",
 }
 
 
