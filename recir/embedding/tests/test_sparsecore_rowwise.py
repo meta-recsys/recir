@@ -31,14 +31,17 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding import sparsecore_rowwise
 from recir.embedding.sparsecore_custom_call import _sc_fwd_p
 from recir.embedding.sparsecore_rowwise import (
+    _bag_index,
     _coo_inputs,
     _device_inputs,
     _exchange_jobs,
     _exchange_layout,
     _ExchangeInputs,
+    _fan_out,
     _GATHER_BLOCK,
     _HostInputs,
     _owner_sizes,
+    _pool_rows,
     _request_ids,
     _round_up,
     _SEGMENT_ROWS,
@@ -101,6 +104,47 @@ class DeviceInputsTest(unittest.TestCase):
             )
             self.assertLessEqual(per_sc.max() - per_sc.min(), 1)
             self.assertEqual(np.unique(ids[d]).size, per_sc.sum())
+
+
+class PooledBagsTest(unittest.TestCase):
+    """A pooled feature's per-position bags and the bag sums of its rows, with
+    their backward."""
+
+    def test_bag_index_from_each_devices_bag_lengths(self) -> None:
+        # Device 0: bags of 2, 0 and 1 ids, its last position in no bag (3);
+        # device 1: bags of 2, 1 and 1 ids.
+        np.testing.assert_array_equal(
+            _bag_index(np.array([2, 0, 1, 2, 1, 1]), local=2, positions=4),
+            [0, 0, 2, 3, 0, 0, 1, 2],
+        )
+
+    def test_bags_holding_more_ids_than_positions_are_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "more than its 4 positions"):
+            _bag_index(np.array([2, 0, 1, 3, 1, 1]), local=2, positions=4)
+
+    def test_pool_sums_weighted_rows_and_fan_out_is_its_backward(self) -> None:
+        rng = np.random.default_rng(0)
+        rows = rng.standard_normal((7, 16)).astype(np.float32)
+        # The last position belongs to no bag.
+        bag = np.array([0, 0, 1, 1, 1, 3, 4], np.int32)
+        weight = rng.random(7).astype(np.float32)
+        grad = rng.standard_normal((4, 16)).astype(np.float32)
+        for w in (None, weight):
+            with self.subTest(weighted=w is not None):
+                scaled = rows if w is None else rows * w[:, None]
+                want = np.zeros((5, 16), np.float32)
+                np.add.at(want, bag, scaled)
+
+                pooled, vjp = jax.vjp(
+                    lambda r, w=w: _pool_rows(r, jnp.asarray(bag), w, 4), rows
+                )
+
+                np.testing.assert_allclose(pooled, want[:4], rtol=1e-6)
+                np.testing.assert_allclose(
+                    _fan_out(jnp.asarray(grad), jnp.asarray(bag), w),
+                    vjp(jnp.asarray(grad))[0],
+                    rtol=1e-6,
+                )
 
 
 class UniqueInverseTest(unittest.TestCase):
@@ -1036,10 +1080,11 @@ class PrefetchTest(unittest.TestCase):
             )
 
         sc._host_inputs = host_inputs
+        sc._host_plans = {tuple(sorted(self._SIZES.items())): ("specs", "exchange")}
         sc._programs = {
-            tuple(sorted(self._SIZES.items())): (
+            (tuple(sorted(self._SIZES.items())), ()): (
                 "specs",
-                lambda csr, ev_w, slots: {"f": csr},
+                lambda csr, ev_w, slots, bags, weights: {"f": csr},
                 None,
                 "exchange",
             )
@@ -1151,7 +1196,7 @@ class PrefetchTest(unittest.TestCase):
         self.assertEqual(2, len(self.sc._host_processes))
 
     def test_prefetch_waits_for_a_lookup_to_build_the_program(self) -> None:
-        self.sc._programs = {}
+        self.sc._host_plans = {}
 
         self.sc.prefetch({"f": self.ids[:8]})
 
@@ -1211,7 +1256,7 @@ class BackwardFailureTest(unittest.TestCase):
         overflowed.set_exception(
             RuntimeError("a device sends 9 unique rows to one owner")
         )
-        sc._step_inputs = ({"f": (4, 4)}, overflowed)
+        sc._step_inputs = ({"f": (4, 4)}, overflowed, {})
         return sc
 
     def test_an_overflow_does_not_leave_the_step_behind(self) -> None:
@@ -1288,11 +1333,11 @@ class OverlapCompanionTest(unittest.TestCase):
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
         exchange: Future[_ExchangeInputs] = Future()
         exchange.set_result(_ExchangeInputs(dest={}, send_rows={}, fill=0.5))
-        sc._step_inputs = (self._SIZES, exchange)
+        sc._step_inputs = (self._SIZES, exchange, {})
         sc._overlap_done, sc._expected, sc._rounding_counter = False, expected, 0
         sc._exchange_fill, sc._world, sc._uvm_stacks = 0.0, 1, []
         sc._lr = lambda: 0.1
-        sc._merged_bwd = {tuple(sorted(self._SIZES.items())): None}
+        sc._merged_bwd = {(tuple(sorted(self._SIZES.items())), ()): None}
         sc._feature_table = {"f0": "t", "f1": "t"}
         sc._tables = {"t": cast(Any, SimpleNamespace(embedding_dim=8))}
         sc.ev_w, sc.momentum = {}, {}

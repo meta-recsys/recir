@@ -42,7 +42,7 @@ from recir.embedding.backend import (
     TableSharding,
 )
 from recir.embedding.sparsecore_break import _expect_gradients
-from recir.embedding.sparsecore_rowwise import SparseCoreRowwiseTables
+from recir.embedding.sparsecore_rowwise import _bag_index, SparseCoreRowwiseTables
 from recir.embedding.tpu import (
     TPUEmbeddingBackend,
     TPUSparseArch,
@@ -58,6 +58,7 @@ from torchrec.modules.embedding_configs import (
     DataType,
     EmbeddingBagConfig,
     EmbeddingConfig,
+    PoolingType,
 )
 from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.optim.warmup import WarmupPolicy, WarmupStage
@@ -86,18 +87,37 @@ class _NumpySparseCore(SparseCoreRowwiseTables):
         self.grad_replicated: set = set()
         self.jax_sharding: Any = None
         self._host_ids: Dict[str, np.ndarray] = {}
+        # Per pooled feature: each position's global bag, -1 for none.
+        self._bag_of: Dict[str, np.ndarray] = {}
         self._bf16_features: set = set()
         self._programs: Dict[Any, Any] = {}
         self._overlap_done = False
 
-    def lookup(self, host_ids: Dict[str, np.ndarray]) -> List[Any]:
+    def lookup(
+        self,
+        host_ids: Dict[str, np.ndarray],
+        bags: Any = None,
+        weights: Any = None,
+    ) -> List[Any]:
         self._step_inputs = ({f: (a.size, a.size) for f, a in host_ids.items()},)
         self._host_ids = host_ids
         self._pending = {}
-        rows = [
-            self.w[self._feature_table[f]][a].astype(np.float32)
-            for f, a in host_ids.items()
-        ]
+        rows = []
+        for f, a in host_ids.items():
+            r = self.w[self._feature_table[f]][a]
+            if f in (bags or {}):
+                count = bags[f].size // _CHIPS
+                local = _bag_index(bags[f], _CHIPS, a.size // _CHIPS).reshape(
+                    _CHIPS, -1
+                )
+                bag_of = np.where(
+                    local < count, local + count * np.arange(_CHIPS)[:, None], -1
+                ).reshape(-1)
+                self._bag_of[f] = bag_of
+                pooled = np.zeros((bags[f].size, r.shape[1]))
+                np.add.at(pooled, bag_of[bag_of >= 0], r[bag_of >= 0])
+                r = pooled
+            rows.append(r.astype(np.float32))
         if self.jax_sharding is None:
             return [torch.from_numpy(r) for r in rows]
         return [
@@ -117,7 +137,11 @@ class _NumpySparseCore(SparseCoreRowwiseTables):
             g = np.zeros_like(w)
             for i, (f, ids) in enumerate(self._host_ids.items()):
                 if self._feature_table[f] == t and i in pending:
-                    np.add.at(g, ids, np.asarray(pending[i], np.float64))
+                    grad = np.asarray(pending[i], np.float64)
+                    if f in self._bag_of:
+                        bag_of = self._bag_of[f]
+                        ids, grad = ids[bag_of >= 0], grad[bag_of[bag_of >= 0]]
+                    np.add.at(g, ids, grad)
             rows = np.flatnonzero(np.any(g != 0, axis=1))
             self.m[t][rows] += np.mean(g[rows] ** 2, axis=1)
             w[rows] -= _LR * g[rows] / (np.sqrt(self.m[t][rows])[:, None] + _EPS)
@@ -225,10 +249,12 @@ def _run(
     bf16: bool = False,
     overlap: bool = False,
     with_eval: bool = False,
+    pooled: bool = False,
 ) -> Dict[str, Any]:
+    """``pooled``: "big" is sum-pooled, two bags per chip."""
     torch.manual_seed(0)
     tables = [
-        EmbeddingConfig(
+        (EmbeddingBagConfig if pooled else EmbeddingConfig)(
             num_embeddings=50,
             embedding_dim=_D,
             name="big",
@@ -268,6 +294,17 @@ def _run(
     ids["f1"][0] = ids["f0"][0]  # one row shared by both features
     values = torch.from_numpy(np.concatenate([ids[k] for k in _KEYS])).long()
     lengths = torch.tensor([3] * _CHIPS + [2] * _CHIPS + [1] * _CHIPS)
+    bag_lengths: Dict[str, np.ndarray] = {}
+    if pooled:
+        # Each chip's bags hold at most its positions; the rest are padding.
+        bag_lengths = {
+            "f0": np.array([[2, 1], [0, 3], [1, 1], [0, 0]] * 2),
+            "f1": np.array([[1, 1], [2, 0], [0, 1], [1, 0]] * 2),
+            "f2": np.array([[1, 0]] * _CHIPS),
+        }
+        lengths = torch.from_numpy(
+            np.concatenate([bag_lengths[k].reshape(-1) for k in _KEYS])
+        )
     dispatcher = TPUSparseArchDispatcher(
         input_kjt_keys=_KEYS, override_id=1, num_ranks=1, feature_seqlens=_SEQ
     )
@@ -305,6 +342,16 @@ def _run(
         "f1": big[torch.from_numpy(ids["f1"])],
         "f2": p["arch._dp_tables.rep"][torch.from_numpy(ids["f2"])],
     }
+    if pooled:
+        for k in ("f0", "f1"):
+            per_chip = acts[k].reshape(_CHIPS, _SEQ[k], _D)
+            acts[k] = torch.stack(
+                [
+                    per_chip[c, start : start + n].sum(0)
+                    for c, chip in enumerate(bag_lengths[k])
+                    for start, n in zip((0, chip[0]), chip)
+                ]
+            )
     if bf16:
         acts = {k: a.to(torch.bfloat16).double() for k, a in acts.items()}
     ref_loss = torch.stack(
@@ -405,8 +452,14 @@ class SparseCoreInGraphTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     TablePlan(sharding, optimizer, ComputeKernel.SPARSECORE)
 
-    def test_pooled_table_cannot_use_sparsecore(self) -> None:
-        with self.assertRaisesRegex(ValueError, "unpooled"):
+    def test_eager_pooled_step_matches_torch(self) -> None:
+        self._check(_run(["f0", "f1", "f2"], lower=False, pooled=True), [[0, 1]])
+
+    def test_lowered_pooled_step_matches_torch(self) -> None:
+        self._check(_run(["f0", "f1", "f2"], lower=True, pooled=True), [[0, 1]])
+
+    def test_mean_pooled_table_cannot_use_sparsecore(self) -> None:
+        with self.assertRaisesRegex(ValueError, "pool by sum only"):
             TPUSparseArch(
                 [
                     EmbeddingBagConfig(
@@ -414,6 +467,7 @@ class SparseCoreInGraphTest(unittest.TestCase):
                         embedding_dim=_D,
                         name="big",
                         feature_names=["f0"],
+                        pooling=PoolingType.MEAN,
                     )
                 ],
                 {"f0": 3},

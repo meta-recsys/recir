@@ -240,10 +240,10 @@ class TPUSparseArch(nn.Module):
                     f"table {tc.name!r} is pooled ({pooling}) but its TablePlan "
                     f"selects {sharding.value}; pooling needs ROWWISE sharding"
                 )
-            if pooling != "none" and kernel is ComputeKernel.SPARSECORE:
+            if pooling not in ("none", "sum") and kernel is ComputeKernel.SPARSECORE:
                 raise ValueError(
                     f"table {tc.name!r} is pooled ({pooling}); SparseCore tables "
-                    "are unpooled"
+                    "pool by sum only"
                 )
             self._table_pooling[tc.name] = pooling
             dtype = data_type_to_dtype(tc.data_type)
@@ -433,6 +433,14 @@ class TPUSparseArch(nn.Module):
             is ComputeKernel.SPARSECORE
         ]
 
+    def sparsecore_pooled_keys(self, keys: List[str]) -> List[str]:
+        """The features of ``sparsecore_keys(keys)`` whose tables are pooled."""
+        return [
+            k
+            for k in self.sparsecore_keys(keys)
+            if self._table_pooling[self._feature_to_table[k]] != "none"
+        ]
+
     def _mark_sparsecore_lookup(
         self, values: torch.Tensor, lengths: torch.Tensor, keys: List[str]
     ) -> Dict[str, torch.Tensor]:
@@ -443,13 +451,18 @@ class TPUSparseArch(nn.Module):
         if not sc_keys:
             return {}
         n_chips = values.shape[0] // sum(self._feature_seqlens[k] for k in keys)
+        bags = lengths.shape[0] // len(keys)
+        pooled = set(self.sparsecore_pooled_keys(keys))
         dims = {t.name: t.embedding_dim for t in self._sparsecore_tables}
         stand_ins = plant_stand_ins(
             getattr(self, GRAD_ANCHOR),
             _sparsecore_prefix(self._break_override_id),
             [values, lengths],
             [
-                (n_chips * self._feature_seqlens[k], dims[self._feature_to_table[k]])
+                (
+                    bags if k in pooled else n_chips * self._feature_seqlens[k],
+                    dims[self._feature_to_table[k]],
+                )
                 for k in sc_keys
             ],
         )
@@ -498,6 +511,8 @@ class TPUSparseArch(nn.Module):
             if self._table_kernel[table_name] is ComputeKernel.SPARSECORE:
                 assert sparsecore_acts is not None
                 emb = torch.ops.recir.shard_batch0(sparsecore_acts[key])
+                if self._table_pooling[table_name] != "none":
+                    k_lengths = torch.ones_like(k_lengths)
                 result[key] = JaggedTensor(values=emb, lengths=k_lengths)
             elif self._table_sharding[table_name] is TableSharding.ROWWISE:
                 if self._table_pooling[table_name] == "none":
@@ -836,13 +851,18 @@ class TPUSparseArchDispatcher:
                 ids_2d, _ = _slice_per_feature(values, lengths, keys, seqlens)
                 return {k: ids_2d[keys.index(k)].reshape(-1).numpy() for k in sc_keys}
 
+            pooled_keys = arch.sparsecore_pooled_keys(keys)
+
             def _sparsecore_fwd(
                 values: torch.Tensor,
                 lengths: torch.Tensor,
                 sparsecore: SparseCoreRowwiseTables = sparsecore,
                 host_ids: Callable[..., Dict[str, np.ndarray]] = _host_ids,
+                pooled: List[str] = pooled_keys,
             ) -> List[Any]:
-                return sparsecore.lookup(host_ids(values, lengths))
+                per_key = lengths.reshape(len(keys), -1)
+                bags = {k: per_key[keys.index(k)].numpy() for k in pooled}
+                return sparsecore.lookup(host_ids(values, lengths), bags)
 
             dispatch_id = install_dispatch(
                 gm,
