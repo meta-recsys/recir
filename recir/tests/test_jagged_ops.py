@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-import recir.ops.jagged_ops  # noqa: F401
+import recir.ops.jagged_ops
 import torch
 from functorch import make_fx
 
@@ -223,3 +223,90 @@ class JaggedOpsTest(unittest.TestCase):
         (actual_left.sum() + actual_right.sum()).backward()
         torch.testing.assert_close(left.grad, torch.ones_like(left))
         torch.testing.assert_close(right.grad, torch.ones_like(right))
+
+
+def _offsets(lengths: list[int], dtype: torch.dtype = torch.int64) -> torch.Tensor:
+    return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=dtype)
+
+
+class GatherOnlyKernelsTest(unittest.TestCase):
+    LEFT = [3, 0, 7, 0, 2]
+    RIGHT = [1, 2, 0, 0, 4]
+
+    def test_concat_and_split_match_per_row_cat(self) -> None:
+        torch.manual_seed(0)
+        left = torch.randn(sum(self.LEFT), 6)
+        right = torch.randn(sum(self.RIGHT), 6)
+        off_l, off_r = _offsets(self.LEFT, torch.int32), _offsets(self.RIGHT)
+        per_row = torch.cat(
+            [
+                part
+                for b in range(len(self.LEFT))
+                for part in (
+                    left[off_l[b] : off_l[b + 1]],
+                    right[off_r[b] : off_r[b + 1]],
+                )
+            ]
+        )
+        expected = torch.cat([per_row, per_row.new_zeros(3, 6)])
+
+        actual = torch.ops.recir.concat_2d_jagged(
+            left, off_l, right, off_r, per_row.shape[0] + 3
+        )
+        split_l, split_r = torch.ops.recir.split_2d_jagged(
+            actual, off_l, off_r, left.shape[0], right.shape[0]
+        )
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(split_l, left, rtol=0, atol=0)
+        torch.testing.assert_close(split_r, right, rtol=0, atol=0)
+
+    def test_dense_to_jagged_leaves_rows_past_max_len_zero(self) -> None:
+        lengths, max_len = [3, 0, 5, 1], 4
+        offsets = _offsets(lengths)
+        dense = torch.randn(len(lengths), max_len, 2)
+        expected = torch.zeros(sum(lengths), 2)
+        for b, n in enumerate(lengths):
+            kept = min(n, max_len)
+            start = int(offsets[b])
+            expected[start : start + kept] = dense[b, :kept]
+
+        actual, _ = torch.ops.recir.dense_to_jagged(dense, [offsets], sum(lengths))
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_jagged_to_padded_dense_of_empty_values_is_padding(self) -> None:
+        actual = torch.ops.recir.jagged_to_padded_dense(
+            torch.zeros(0, 2), [_offsets([0, 0])], [3], -1.0
+        )
+
+        torch.testing.assert_close(actual, torch.full((2, 3, 2), -1.0))
+
+    def test_kernels_move_rows_without_searchsorted_or_scatter(self) -> None:
+        off_l, off_r = _offsets(self.LEFT), _offsets(self.RIGHT)
+        left, right = torch.randn(sum(self.LEFT), 4), torch.randn(sum(self.RIGHT), 4)
+        dense = torch.randn(len(self.LEFT), 7, 4)
+        calls = {
+            "concat": lambda: recir.ops.jagged_ops.concat_2d_jagged(
+                left, off_l, right, off_r
+            ),
+            "split": lambda: recir.ops.jagged_ops.split_2d_jagged(
+                torch.cat([left, right]), off_l, off_r, left.shape[0], right.shape[0]
+            ),
+            "dense_to_jagged": lambda: recir.ops.jagged_ops.dense_to_jagged_forward(
+                dense, [off_l], sum(self.LEFT)
+            ),
+            "jagged_to_padded_dense": (
+                lambda: recir.ops.jagged_ops.jagged_to_padded_dense_forward(
+                    left, [off_l], [7]
+                )
+            ),
+        }
+        for name, call in calls.items():
+            targets = {
+                str(n.target)
+                for n in make_fx(call)().graph.nodes
+                if n.op == "call_function"
+            }
+            banned = {t for t in targets if "searchsorted" in t or "index_put" in t}
+            self.assertEqual(banned, set(), name)

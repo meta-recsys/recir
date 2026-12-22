@@ -7,6 +7,7 @@
 """The recir TorchTPU trainer's dense-model options, run eagerly on CPU."""
 
 import copy
+import dataclasses
 import unittest
 
 import torch
@@ -106,6 +107,29 @@ class TrainModuleTest(unittest.TestCase):
         losses.sum().backward()
         grads = [p.grad for p in self.module.parameters() if p.grad is not None]
         self.assertTrue(grads)
+
+    def test_aligned_layout_rows_are_a_multiple(self) -> None:
+        layout = self.module.layout
+        aligned = train._AlignedFeatureLayout(
+            **dataclasses.asdict(layout), row_multiple=4
+        )
+        for real_rows in (1, 3, 4, 7):
+            self.assertEqual(aligned.rows(real_rows) % 4, 0, real_rows)
+            self.assertGreaterEqual(aligned.rows(real_rows), layout.rows(real_rows))
+
+    def test_sparsecore_kjt_drops_dummy_rows(self) -> None:
+        real_rows = self.cfg.batch_size
+        total_rows = int(self.batch.uih_lengths.shape[0])
+        self.assertGreater(total_rows, real_rows)
+
+        self.module._real_rows = real_rows
+        kjt = train._sc_kjt_for_batch(self.batch, self.module)
+        self.module._real_rows = None
+        full = train._sc_kjt_for_batch(self.batch, self.module)
+
+        self.assertEqual(kjt.stride(), real_rows)
+        self.assertEqual(full.stride(), total_rows)
+        self.assertEqual(kjt.keys(), full.keys())
 
     def test_options_parse(self) -> None:
         _, args = train._parse(

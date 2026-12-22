@@ -218,10 +218,17 @@ class VanillaTPUStepTest(unittest.TestCase):
             for op in recorded.ops
             if not op.startswith(("aten::", "prim::", "profiler::"))
         }
-        kernels = {f"fbgemm::{name}" for name in tpu_kernels.fbgemm_kernels()}
-        kernels |= {f"recir::{name}" for name in tpu_kernels.recir_kernels()}
+        tpu_kernels.register("PrivateUse1")
+        missing = {
+            op
+            for op in custom
+            if not torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+                op, "PrivateUse1"
+            )
+        }
         self.assertIn("fbgemm::jagged_to_padded_dense_forward", custom)
-        self.assertLessEqual(custom, kernels, f"no TPU kernel for {custom - kernels}")
+        self.assertIn("recir::concat_2d_jagged", custom)
+        self.assertEqual(missing, set(), f"no TPU kernel for {missing}")
 
     def test_lookup_hides_tpu_check_from_torchrec(self) -> None:
         def internal_only() -> bool:
