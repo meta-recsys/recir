@@ -14,14 +14,17 @@ gathered from the packed buffer, rather than the packed buffers themselves.
 
 RecIR's TBE path never divides sparse gradients by the world size, so it matches
 DMP only with TorchRec's gradient division off (`set_gradient_division(False)`),
-as XSM's trainer config sets it."""
+as XSM's trainer config sets it.
+
+Tests train FP32 tables, and FP16 tables whose TBE writes BF16 rows. Comparisons
+use `assert_close`'s default tolerances for each tensor's dtype."""
 
 import random
 from copy import deepcopy
 from typing import cast
 
 import torch
-from fbgemm_gpu.split_embedding_configs import EmbOptimType
+from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
 from recir.compiler.runtime import sync_device_state_to_torch
 from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
 from recir.ops.fake.packed_ec import patch_ec_for_packed_tracing
@@ -51,7 +54,7 @@ from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.model_parallel import DistributedModelParallel
 from torchrec.distributed.sharding_plan import row_wise
 from torchrec.distributed.types import ModuleSharder
-from torchrec.modules.embedding_configs import EmbeddingConfig
+from torchrec.modules.embedding_configs import DataType, EmbeddingConfig
 from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
@@ -78,7 +81,7 @@ _STEP_SIZES: tuple[tuple[tuple[int, tuple[int, ...]], ...], ...] = (
 
 
 class _Model(nn.Module):
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, data_type: DataType) -> None:
         super().__init__()
         self.ec = EmbeddingCollection(
             tables=[
@@ -87,6 +90,7 @@ class _Model(nn.Module):
                     embedding_dim=_DIM,
                     num_embeddings=rows,
                     feature_names=list(features),
+                    data_type=data_type,
                 )
                 for name, (rows, features, _) in _TABLES.items()
             ],
@@ -113,8 +117,8 @@ class _Model(nn.Module):
             materialized = jt.materialize()
             gathered = jt.packed_values()[jt.reverse_indices()]
             losses.append(
-                self.dense(materialized.values()).square().sum()
-                + (index + 1) * gathered.square().sum()
+                self.dense(materialized.values().float()).square().sum()
+                + (index + 1) * gathered.float().square().sum()
             )
             named[f"{key}.values"] = materialized.values()
             named[f"{key}.lengths"] = materialized.lengths()
@@ -143,17 +147,18 @@ def _batch(rank: int, step: int, device: torch.device) -> tuple[torch.Tensor, ..
 
 
 class _PackedEcDmpParityTest(DTensorTestBase):
-    def _run_training(self) -> None:
+    def _run_training(self, data_type: DataType, output_dtype: torch.dtype) -> None:
+        """Train tables of ``data_type`` whose TBE writes ``output_dtype``."""
         torch.manual_seed(0)
         device = torch.device(f"cuda:{self.rank}")
-        recir_model = _Model(device)
+        recir_model = _Model(device, data_type)
         dmp_model = deepcopy(recir_model)
         table_fqns = [f"ec.embeddings.{name}.weight" for name in _TABLES]
         initial_tables = {
             fqn: recir_model.get_parameter(fqn).detach().clone() for fqn in table_fqns
         }
 
-        self.assertEqual(patch_ec_for_packed_tracing(recir_model, torch.float32), 1)
+        self.assertEqual(patch_ec_for_packed_tracing(recir_model, output_dtype), 1)
         # Citrine C2: foreach=True for multi-tensor execution.
         dense_optimizer = torch.optim.SGD(
             recir_model.dense.parameters(), lr=_LEARNING_RATE, foreach=True
@@ -192,6 +197,9 @@ class _PackedEcDmpParityTest(DTensorTestBase):
                 "optimizer": EmbOptimType.EXACT_ROWWISE_ADAGRAD,
                 "learning_rate": _LEARNING_RATE,
                 "eps": _EPS,
+                "output_dtype": SparseType.from_dtype(output_dtype),
+                # Both sides round FP16 updates to nearest, so they agree.
+                "stochastic_rounding": False,
             },
             use_index_dedup=True,
             use_packed_jagged_tensor=True,
@@ -266,8 +274,13 @@ class PackedEcDmpParityOneGpuTest(_PackedEcDmpParityTest):
 
     @skip_if_lt_x_gpu(1)
     @with_comms
-    def test_training_matches_dmp(self) -> None:
-        self._run_training()
+    def test_fp32_tables_match_dmp(self) -> None:
+        self._run_training(DataType.FP32, torch.float32)
+
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_fp16_tables_writing_bf16_match_dmp(self) -> None:
+        self._run_training(DataType.FP16, torch.bfloat16)
 
 
 class PackedEcDmpParityTwoGpuTest(_PackedEcDmpParityTest):
@@ -277,5 +290,10 @@ class PackedEcDmpParityTwoGpuTest(_PackedEcDmpParityTest):
 
     @skip_if_lt_x_gpu(2)
     @with_comms
-    def test_training_matches_dmp(self) -> None:
-        self._run_training()
+    def test_fp32_tables_match_dmp(self) -> None:
+        self._run_training(DataType.FP32, torch.float32)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_tables_writing_bf16_match_dmp(self) -> None:
+        self._run_training(DataType.FP16, torch.bfloat16)

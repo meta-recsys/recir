@@ -13,7 +13,12 @@ Both legs start from the same weights and MPZCH state and train on the same
 rank-local batches under the same frozen wall clock. Each step looks up each
 of its IDs once over all ranks and gives every bucket at most one ID: CUDA
 remaps race for a bucket's slots, so two IDs in one bucket could take each
-other's slot in one leg and not the other.
+other's slot in one leg and not the other. Eval remaps read-only, so its batch
+may hold any IDs.
+
+The legacy compile path compiles no eval step, so a RecIR leg that evaluates
+compiles its training and eval steps together with a backend that runs the
+compiled graphs as they are.
 """
 
 import copy
@@ -26,14 +31,21 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
 from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
+from recir.backends.base import Backend
 from recir.compiler.runtime import COMPILED_OBJECT_KEY
+from recir.distributed.parallel_mode import HybridParallel
 from recir.ops.fake.managed_collision import patch_mc_ebc_for_tracing
+from recir.tests.tbe_test_utils import tbe_sparse_transform_factory
 from recir.training.compile import (
+    build_default_pg_mesh,
     compile_hdp_step,
+    compile_step,
+    recir_train_step,
     RecirCompileSpec,
     RecirMode,
     TBESparseConfig,
@@ -205,6 +217,45 @@ def _batches(steps: int, device: torch.device) -> list[_Batch]:
     return batches
 
 
+def _joined(first: _Batch, second: _Batch) -> _Batch:
+    """One batch of ``first``'s rows, then ``second``'s."""
+    features = []
+    for values, lengths, labels in (first, second):
+        feature_lengths = lengths.view(len(_FEATURES), labels.numel())
+        features.append(
+            (values.split(feature_lengths.sum(dim=1).tolist()), feature_lengths)
+        )
+    (first_values, first_lengths), (second_values, second_lengths) = features
+    return (
+        torch.cat(
+            [
+                values
+                for pair in zip(first_values, second_values, strict=True)
+                for values in pair
+            ]
+        ),
+        torch.cat((first_lengths, second_lengths), dim=1).flatten(),
+        torch.cat((first[2], second[2])),
+    )
+
+
+def _eval_step(model: nn.Module, *batch: torch.Tensor) -> torch.Tensor:
+    """``batch``'s loss in eval mode, which remaps MPZCH IDs read-only."""
+    model.eval()
+    try:
+        with torch.no_grad():
+            return model(*batch)[0]
+    finally:
+        model.train()
+
+
+class _EagerBackend(Backend):
+    """Runs the compiled FX graphs as they are."""
+
+    def dispatch(self, gm: fx.GraphModule) -> nn.Module:
+        return gm
+
+
 class _Clock:
     """The eviction module's wall clock, at a settable hour."""
 
@@ -227,6 +278,8 @@ class _Run:
     sums: dict[str, torch.Tensor]
     # This rank's MPZCH state after sharding, before the first step.
     initial_mpzch: dict[str, torch.Tensor]
+    # The eval batch's loss after training, if evaluated.
+    eval_loss: torch.Tensor | None = None
 
 
 def _table_fqn(name: str) -> str:
@@ -250,9 +303,12 @@ def _train_recir(
     device: torch.device,
     sharding_plan: ShardingPlan,
     location: _Location,
+    eval_batch: _Batch | None = None,
 ) -> _Run:
     """Train ``model`` through RecIR's TBE path on the legacy compile path,
-    without Inductor, with DMP's ``sharding_plan`` and its cache settings."""
+    without Inductor, with DMP's ``sharding_plan`` and its cache settings. With
+    ``eval_batch``, compile an eval step with the training step and evaluate it
+    an hour after training."""
     patch_mc_ebc_for_tracing(model)
     world_size = dist.get_world_size()
     plan = build_embedding_plan(
@@ -282,23 +338,45 @@ def _train_recir(
         foreach=True,
     )
     clock = _Clock()
+    eval_runner = None
     with patch.object(hash_mc_evictions, "time", clock):
-        runner = compile_hdp_step(
-            model,
-            dense_opt,
-            sparse_opt,
-            batches[0],
-            RecirCompileSpec(
-                mode=RecirMode.HDP_GPU,
-                device=device,
-                world_size=world_size,
-                rank=dist.get_rank(),
+        if eval_batch is None:
+            runner = compile_hdp_step(
+                model,
+                dense_opt,
+                sparse_opt,
+                batches[0],
+                RecirCompileSpec(
+                    mode=RecirMode.HDP_GPU,
+                    device=device,
+                    world_size=world_size,
+                    rank=dist.get_rank(),
+                    embedding_plan=plan,
+                    use_legacy_compile=True,
+                    tbe_sparse_config=TBESparseConfig(),
+                ),
+                flatten_batch=lambda batch, global_loss_denom: batch,
+            )
+        else:
+            parallel_mode = HybridParallel(
+                dense_style="replicate",
                 embedding_plan=plan,
-                use_legacy_compile=True,
-                tbe_sparse_config=TBESparseConfig(),
-            ),
-            flatten_batch=lambda batch, global_loss_denom: batch,
-        )
+                sparse_transform_factory=tbe_sparse_transform_factory(plan),
+            )
+            parallel_mode._mesh = build_default_pg_mesh(
+                device.type, world_size, dist.get_rank()
+            )
+            runner, eval_runner = compile_step(
+                recir_train_step,
+                model,
+                (dense_opt, sparse_opt),
+                batches[0],
+                parallel_mode=parallel_mode,
+                backend=_EagerBackend(),
+                global_loss_denom=False,
+                flatten_batch=lambda batch, global_loss_denom: batch,
+                eval_step_fn=_eval_step,
+            )
         compiled = runner.__dict__[COMPILED_OBJECT_KEY]
         initial_state = _recir_state(compiled)[0]
         initial_mpzch = {
@@ -314,8 +392,17 @@ def _train_recir(
                     name: tensor.clone()
                     for name, tensor in _recir_state(compiled)[1].items()
                 }
+        eval_loss = None
+        if eval_runner is not None:
+            trained = _model_state(compiled, model)
+            clock.hour = hours[-1] + 1
+            eval_loss = eval_runner(model, *cast(_Batch, eval_batch))
+            # Eval reads the state that training left and changes none of it.
+            for name, tensor in _model_state(compiled, model).items():
+                if not torch.equal(tensor, trained[name]):
+                    raise AssertionError(f"Eval changed {name}.")
     state, sums = _trained_state(compiled, model)
-    return _Run(losses, state, first_step_sums, sums, initial_mpzch)
+    return _Run(losses, state, first_step_sums, sums, initial_mpzch, eval_loss)
 
 
 def _trained_state(
@@ -328,6 +415,18 @@ def _trained_state(
     model_state = model.state_dict()
     tables = {_table_fqn(name): model_state[_table_fqn(name)] for name, _, _ in _TABLES}
     return state | tables, sums
+
+
+def _model_state(compiled: Any, model: _ToyModel) -> dict[str, torch.Tensor]:
+    """A copy of the model's state, tables and MPZCH state included, and of
+    row-wise Adagrad's sums. The TBE group's own state also counts lookups, as
+    DMP's TBE does, in eval too."""
+    state, sums = _trained_state(compiled, model)
+    return {
+        name: tensor.clone()
+        for name, tensor in (state | sums).items()
+        if not name.startswith("_recir_tbe")
+    }
 
 
 def _recir_state(
@@ -399,9 +498,11 @@ def _train_dmp(
     hours: Sequence[int],
     device: torch.device,
     sharding_plan: ShardingPlan,
+    eval_batch: _Batch | None = None,
 ) -> _Run:
     """Train ``model`` with TorchRec DMP on ``sharding_plan``, with fused
-    row-wise Adagrad and sparse gradients summed over ranks."""
+    row-wise Adagrad and sparse gradients summed over ranks. Then evaluate
+    ``eval_batch``, if given, an hour after training."""
     initial_state = {
         name: value.detach().clone() for name, value in model.state_dict().items()
     }
@@ -452,9 +553,20 @@ def _train_dmp(
                     first_step_sums = {
                         name: sum_.clone() for name, sum_ in _dmp_sums(dmp).items()
                     }
+            eval_loss = None
+            if eval_batch is not None:
+                clock.hour = hours[-1] + 1
+                eval_loss = _eval_step(dmp, *eval_batch)
     finally:
         set_gradient_division(gradient_division)
-    return _Run(losses, _dmp_state(dmp), first_step_sums, _dmp_sums(dmp), initial_mpzch)
+    return _Run(
+        losses,
+        _dmp_state(dmp),
+        first_step_sums,
+        _dmp_sums(dmp),
+        initial_mpzch,
+        eval_loss,
+    )
 
 
 def _dmp_state(dmp: DistributedModelParallel) -> dict[str, torch.Tensor]:
@@ -500,13 +612,16 @@ def _check_parity(
     *,
     mpzch_on_meta: bool = False,
     prefill: bool = False,
+    check_eval: bool = False,
     location: _Location = _Location.HBM,
 ) -> None:
     """Train five steps that make every bucket of `table_0` evict an ID; with
     ``prefill``, three steps without evictions from MPZCH state that each rank
     filled with other IDs. With ``mpzch_on_meta``, the MPZCH modules are built
     on `meta`, and each leg creates each rank's state empty, at its local
-    size. The tables are stored in ``location``."""
+    size. ``check_eval`` then evaluates the last batch's
+    IDs, stored, and new ones in both legs. The tables are stored in
+    ``location``."""
     device = torch.device(f"cuda:{test.rank}")
     torch.manual_seed(0)
     model = _ToyModel(
@@ -522,10 +637,15 @@ def _check_parity(
     reference = copy.deepcopy(model)
     hours = (_HOUR,) * 3 if prefill else _EVICTING_HOURS
     batches = _batches(len(hours), device)
+    eval_batch = None
+    if check_eval:
+        eval_batch = _joined(batches[-1], _batches(len(hours) + 1, device)[-1])
 
     sharding_plan = _dmp_plan(reference, location)
-    expected = _train_dmp(reference, batches, hours, device, sharding_plan)
-    run = _train_recir(model, batches, hours, device, sharding_plan, location)
+    expected = _train_dmp(reference, batches, hours, device, sharding_plan, eval_batch)
+    run = _train_recir(
+        model, batches, hours, device, sharding_plan, location, eval_batch
+    )
 
     # Both legs shard the same MPZCH state; a prefilled one keeps its IDs.
     for name in _mpzch_state_fqns():
@@ -545,6 +665,8 @@ def _check_parity(
         zip(run.losses, expected.losses, strict=True)
     ):
         torch.testing.assert_close(loss, expected_loss, msg=f"step {step} loss")
+    if check_eval:
+        torch.testing.assert_close(run.eval_loss, expected.eval_loss, msg="eval loss")
     for sums, expected_sums in (
         (run.first_step_sums, expected.first_step_sums),
         (run.sums, expected.sums),
@@ -599,6 +721,16 @@ class MPZCHDMPParityOneGPUTest(DTensorTestBase):
     def test_evicted_cached_rows_restart_as_in_dmp(self) -> None:
         _check_parity(self, location=_Location.UVM_CACHING)
 
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_eval_remaps_read_only_as_dmp(self) -> None:
+        _check_parity(self, check_eval=True)
+
+    @skip_if_lt_x_gpu(1)
+    @with_comms
+    def test_eval_of_cached_tables_remaps_read_only_as_dmp(self) -> None:
+        _check_parity(self, check_eval=True, location=_Location.UVM_CACHING)
+
 
 class MPZCHDMPParityTwoGPUTest(DTensorTestBase):
     @property
@@ -620,3 +752,13 @@ class MPZCHDMPParityTwoGPUTest(DTensorTestBase):
     def test_prefilled_state_of_each_rank_trains_as_dmp(self) -> None:
         # A rank that started from rank 0's identities would fail.
         _check_parity(self, prefill=True)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_eval_remaps_read_only_as_dmp(self) -> None:
+        _check_parity(self, check_eval=True)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_eval_of_cached_tables_remaps_read_only_as_dmp(self) -> None:
+        _check_parity(self, check_eval=True, location=_Location.UVM_CACHING)

@@ -396,8 +396,8 @@ class LocalTBEGroupTest(unittest.TestCase):
 
 
 def _remap_unused(
-    ids: torch.Tensor, identities: torch.Tensor, metadata: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    ids: torch.Tensor, identities: torch.Tensor, metadata: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     raise AssertionError("The group's op traces without remapping.")
 
 
