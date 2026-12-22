@@ -1045,12 +1045,16 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
             max_seq_len=200, block_q=256, block_k=256
         )
         backward = self._trace_fused_backward(max_seq_len=200, block=256)
-        for call in (forward, backward):
-            shapes = self._dot_output_shapes(call)
+        forward_shapes = self._dot_output_shapes(forward)
+        backward_shapes = self._dot_output_shapes(backward)
+        for shapes in (forward_shapes, backward_shapes):
             self.assertIn((1, 128, 128), shapes)
-            self.assertIn((1, 80, 256), shapes)
             self.assertNotIn((1, 128, 256), shapes)
             self.assertNotIn((1, 256, 256), shapes)
+        self.assertIn((1, 80, 256), forward_shapes)
+        # The backward scores the 128 keys before the strip apart from its
+        # diagonal 128.
+        self.assertNotIn((1, 80, 256), backward_shapes)
 
     def test_strip_rows_from_the_environment(self) -> None:
         # 64-row strips of the 208 computed rows: 64 rows see 128 keys twice,
@@ -1060,11 +1064,17 @@ class JaggedHSTUAttentionTest(unittest.TestCase):
                 max_seq_len=200, block_q=256, block_k=256
             )
             backward = self._trace_fused_backward(max_seq_len=200, block=256)
-        for call in (forward, backward):
-            shapes = self._dot_output_shapes(call)
-            self.assertIn((1, 64, 128), shapes)
-            self.assertIn((1, 64, 256), shapes)
-            self.assertIn((1, 16, 256), shapes)
+        forward_shapes = self._dot_output_shapes(forward)
+        backward_shapes = self._dot_output_shapes(backward)
+        self.assertIn((1, 64, 128), forward_shapes)
+        self.assertIn((1, 64, 256), forward_shapes)
+        self.assertIn((1, 16, 256), forward_shapes)
+        # The backward's history and diagonal keys apart: the second strip's
+        # 64 + 64, the last strip's 192 + 64.
+        self.assertIn((1, 64, 64), backward_shapes)
+        self.assertIn((1, 16, 192), backward_shapes)
+        self.assertNotIn((1, 64, 256), backward_shapes)
+        for shapes in (forward_shapes, backward_shapes):
             # The default 128-row strips' second strip.
             self.assertNotIn((1, 80, 256), shapes)
 
