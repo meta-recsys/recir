@@ -41,7 +41,7 @@ def tpu_device_kind() -> str:
 
 
 @contextlib.contextmanager
-def _target_tpu(interpret: bool) -> Iterator[None]:
+def target_tpu(interpret: bool) -> Iterator[None]:
     """Mosaic lowering reads the TPU generation from JAX's default device, which
     here is the CPU; an abstract mesh names the TPU instead."""
     if interpret:
@@ -78,7 +78,7 @@ def hstu_attention_fwd(
     num_heads: int,
     interpret: bool,
 ) -> jax.Array:
-    with _target_tpu(interpret):
+    with target_tpu(interpret):
         out = pallas.pallas_jagged_hstu_attention(
             *_split_heads(num_heads, q, k, v),
             seq_offsets,
@@ -103,7 +103,7 @@ def hstu_attention_bwd(
     num_heads: int,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    with _target_tpu(interpret):
+    with target_tpu(interpret):
         grads = pallas.pallas_jagged_hstu_attention_backward(
             *_split_heads(num_heads, grad_out, q, k, v),
             seq_offsets,

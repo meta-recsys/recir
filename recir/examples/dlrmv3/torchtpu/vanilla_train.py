@@ -76,7 +76,13 @@ from recir.examples.dlrmv3.common.metrics import (
     update_metrics,
 )
 from recir.examples.dlrmv3.common.model import DlrmV3TrainModule
-from recir.examples.dlrmv3.torchtpu import attention, recompute, sparsecore, tpu_kernels
+from recir.examples.dlrmv3.torchtpu import (
+    attention,
+    fused_hstu,
+    recompute,
+    sparsecore,
+    tpu_kernels,
+)
 from recir.training import torchtpu_runtime
 from torch.distributed.optim import (
     _apply_optimizer_in_backward as apply_optimizer_in_backward,
@@ -572,6 +578,13 @@ def parse_args(
         help="1: recompute each HSTU layer in backward (see recompute.py)",
     )
     p.add_argument(
+        "--fused_hstu",
+        type=int,
+        default=0,
+        help="1: recir's fused Pallas HSTU layer input and output kernels (see "
+        "fused_hstu.py); needs --activation_checkpointing 1",
+    )
+    p.add_argument(
         "--sparse_backend",
         choices=["host", "sparsecore"],
         default="host",
@@ -586,6 +599,8 @@ def parse_args(
     p.add_argument("--profile_from", type=int, default=200)
     p.add_argument("--profile_dir", default="/tmp/tt_profile")
     cfg, args = parse_config(argv, p)
+    if args.fused_hstu and not args.activation_checkpointing:
+        raise ValueError("--fused_hstu 1 needs --activation_checkpointing 1")
     if cfg.ckpt_dir or cfg.resume_from or cfg.eval_every or cfg.warmup_iters:
         raise NotImplementedError(
             "checkpoints, periodic eval and LR warmup are not supported here"
@@ -608,6 +623,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     tpu_kernels.register()
     if args.attention_backend == "pallas":
         attention.install()
+    if args.fused_hstu:
+        fused_hstu.install()
     dist.init_process_group("cpu:gloo,tpu:tpu")
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device("tpu")
