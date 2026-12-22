@@ -30,6 +30,10 @@ longer one's max length and scatter back.
 :func:`add_timestamp_positional_embeddings`, which reads them at the jagged
 rows. GR's version pads the activations to ``[B, max_seq_len]`` and back.
 
+It also makes GR's ``ActionEncoder`` concatenate each row's action bits and
+build the embeddings after: its ``[rows, 32]`` embedding concat gathers
+element by element on TPU, whose layout puts the narrow dimension major.
+
 ``register()`` also gives ATen ops that torch_tpu has no kernel for (the
 multitask loss's ``log_sigmoid``) their ``torch._decomp`` decomposition, and
 runs ``layer_norm`` in fp32 under TorchTPU autocast, as CUDA autocast does.
@@ -46,6 +50,8 @@ import recir.ops.jagged_ops  # noqa: F401 (defines torch.ops.recir.*)
 import torch
 import torch.utils._pytree as pytree
 from generative_recommenders.common import jagged_to_padded_dense
+from generative_recommenders.modules.action_encoder import ActionEncoder
+from generative_recommenders.ops.jagged_tensors import concat_2D_jagged
 from generative_recommenders.ops.pytorch.pt_position import _get_col_indices
 from torch._decomp import get_decompositions
 
@@ -342,6 +348,50 @@ def add_timestamp_positional_embeddings(
     return seq_embeddings + embeddings.to(seq_embeddings.dtype)
 
 
+def action_encoder_forward(
+    self: ActionEncoder,
+    max_uih_len: int,
+    max_targets: int,
+    uih_offsets: Tensor,
+    target_offsets: Tensor,
+    seq_embeddings: Tensor,
+    seq_payloads: dict[str, Tensor],
+) -> Tensor:
+    """GR's ``ActionEncoder.forward``, concatenating each history row's action
+    bits and a target flag instead of the embeddings built from them."""
+    seq_actions = seq_payloads[self._action_feature_name]
+    for threshold, weight in self._watchtime_to_action_thresholds_and_weights:
+        watchtimes = seq_payloads[self._watchtime_feature_name]
+        seq_actions = torch.bitwise_or(
+            seq_actions, (watchtimes >= threshold).to(torch.int64) * weight
+        )
+    total_targets = seq_embeddings.size(0) - seq_actions.size(0)
+    actions, is_target = concat_2D_jagged(
+        max_seq_len=max_uih_len + max_targets,
+        values_left=torch.stack([seq_actions, torch.zeros_like(seq_actions)], 1),
+        values_right=seq_actions.new_tensor([0, 1]).expand(total_targets, 2),
+        max_len_left=max_uih_len,
+        max_len_right=max_targets,
+        offsets_left=uih_offsets,
+        offsets_right=target_offsets,
+        kernel=self.hammer_kernel(),
+    ).unbind(1)
+    exploded = (
+        torch.bitwise_and(
+            actions.unsqueeze(-1), self._combined_action_weights.unsqueeze(0)
+        )
+        > 0
+    )
+    action_embeddings = (
+        exploded.unsqueeze(-1) * self._action_embedding_table.unsqueeze(0)
+    ).view(-1, self._num_action_types * self._action_embedding_dim)
+    return torch.where(
+        is_target.bool().unsqueeze(-1),
+        self._target_action_embedding_table,
+        action_embeddings,
+    )
+
+
 def recir_kernels() -> dict[str, Callable[..., object]]:
     """recir op name -> its TorchTPU implementation."""
     return {
@@ -426,6 +476,9 @@ def register(key: str = "PrivateUse1") -> list[str]:
             add_timestamp_positional_embeddings
         )
         registered.append("generative_recommenders: jagged position embeddings")
+    if ActionEncoder.forward is not action_encoder_forward:
+        ActionEncoder.forward = action_encoder_forward
+        registered.append("generative_recommenders: ActionEncoder concats actions")
     for op, fn in get_decompositions(aten_decomposed()).items():
         assert isinstance(op, torch._ops.OpOverload)
         name = _aten_name(op)
