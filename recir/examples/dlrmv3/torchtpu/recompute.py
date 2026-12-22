@@ -22,6 +22,7 @@ import torch
 from generative_recommenders.modules.stu import STU, STULayer, STUStack
 from generative_recommenders.ops.hstu_compute import hstu_preprocess_and_attention
 from generative_recommenders.ops.pytorch.pt_hstu_linear import pytorch_norm_mul_dropout
+from recir.examples.dlrmv3.torchtpu import fused_hstu
 from torch.utils.checkpoint import (
     checkpoint,
     CheckpointPolicy,
@@ -82,10 +83,16 @@ def train_forward(
     max_kv_caching_len: int = 0,
     kv_caching_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``STULayer.forward`` for training with GR's PyTorch kernels, with the
-    output dropout keyed."""
+    """``STULayer.forward`` for training with GR's PyTorch kernels, or recir's
+    fused ones once ``fused_hstu.install`` is called, with the output dropout
+    keyed."""
     if max_kv_caching_len or kv_caching_lengths is not None:
         raise NotImplementedError("activation checkpointing is for training")
+    if fused_hstu.applies(layer, x):
+        key = _mix32(seed * _GOLDEN + salt)
+        return fused_hstu.layer_forward(
+            layer, key, x, x_offsets, max_seq_len, num_targets
+        )
     u, attn, _, _ = hstu_preprocess_and_attention(
         x=x,
         norm_weight=layer._input_norm_weight.to(x.dtype),

@@ -22,7 +22,9 @@ options, so the two train the same model: ``--dense_dtype bf16`` (the default)
 runs the trunk under TorchTPU bf16 autocast, ``--attention_backend pallas``
 swaps in recir's packed Pallas HSTU kernels (``attention.py``) and
 ``--activation_checkpointing 1`` recomputes each HSTU layer in backward with
-recir's ``RecomputeTransform``, its dropout keyed on the in-graph step counter.
+recir's ``RecomputeTransform``, its dropout keyed on the in-graph step counter;
+with it, ``--fused_hstu 1`` runs each layer's input projection and output
+prologue as recir's fused Pallas kernels (``fused_hstu.py``).
 ``--profile_steps N`` records steps ``--profile_from`` + 1 to ``--profile_from`` + N
 with TorchTPU's profiler, an XPlane per rank under ``--profile_dir``.
 
@@ -86,7 +88,7 @@ from recir.examples.dlrmv3.common.model import (
     FeatureLayout,
 )
 from recir.examples.dlrmv3.common.steps import eval_step, flatten_batch
-from recir.examples.dlrmv3.torchtpu import attention, recompute, tpu_kernels
+from recir.examples.dlrmv3.torchtpu import attention, fused_hstu, recompute, tpu_kernels
 from recir.examples.dlrmv3.torchtpu.vanilla_train import make_profiler
 from recir.examples.dlrmv3.tpu.embedding_backends import (
     build_embedding_backend,
@@ -830,6 +832,13 @@ def _parse(
         help="1: recompute each HSTU layer in backward",
     )
     parser.add_argument(
+        "--fused_hstu",
+        type=int,
+        default=0,
+        help="1: recir's fused Pallas HSTU layer input and output kernels (see "
+        "fused_hstu.py); needs --activation_checkpointing 1",
+    )
+    parser.add_argument(
         "--sc_calibration_batches",
         type=int,
         default=8,
@@ -844,6 +853,8 @@ def _parse(
     lo, hi = (int(x) for x in args.window.split(","))
     if not 0 < lo < hi:
         raise ValueError(f"--window needs 0 < A < B, got {args.window}")
+    if args.fused_hstu and not args.activation_checkpointing:
+        raise ValueError("--fused_hstu 1 needs --activation_checkpointing 1")
     if cfg.ckpt_dir or cfg.resume_from:
         raise NotImplementedError("checkpointing is not wired up for TorchTPU yet")
     if cfg.eval_every and args.sparse_backend != "sparsecore":
@@ -882,6 +893,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     tpu_kernels.register()
     if args.attention_backend == "pallas":
         attention.install()
+    if args.fused_hstu:
+        fused_hstu.install()
     dist.init_process_group("cpu:gloo,tpu:tpu")
     rank, world = dist.get_rank(), dist.get_world_size()
     # Metric all-gathers run on gloo; keep barrier off the TPU.
