@@ -11,6 +11,7 @@ import os
 import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
@@ -30,14 +31,17 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from recir.embedding import sparsecore_rowwise
 from recir.embedding.sparsecore_custom_call import _sc_fwd_p
 from recir.embedding.sparsecore_rowwise import (
+    _bag_index,
     _coo_inputs,
     _device_inputs,
     _exchange_jobs,
     _exchange_layout,
     _ExchangeInputs,
+    _fan_out,
     _GATHER_BLOCK,
     _HostInputs,
     _owner_sizes,
+    _pool_rows,
     _request_ids,
     _round_up,
     _SEGMENT_ROWS,
@@ -100,6 +104,47 @@ class DeviceInputsTest(unittest.TestCase):
             )
             self.assertLessEqual(per_sc.max() - per_sc.min(), 1)
             self.assertEqual(np.unique(ids[d]).size, per_sc.sum())
+
+
+class PooledBagsTest(unittest.TestCase):
+    """A pooled feature's per-position bags and the bag sums of its rows, with
+    their backward."""
+
+    def test_bag_index_from_each_devices_bag_lengths(self) -> None:
+        # Device 0: bags of 2, 0 and 1 ids, its last position in no bag (3);
+        # device 1: bags of 2, 1 and 1 ids.
+        np.testing.assert_array_equal(
+            _bag_index(np.array([2, 0, 1, 2, 1, 1]), local=2, positions=4),
+            [0, 0, 2, 3, 0, 0, 1, 2],
+        )
+
+    def test_bags_holding_more_ids_than_positions_are_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "more than its 4 positions"):
+            _bag_index(np.array([2, 0, 1, 3, 1, 1]), local=2, positions=4)
+
+    def test_pool_sums_weighted_rows_and_fan_out_is_its_backward(self) -> None:
+        rng = np.random.default_rng(0)
+        rows = rng.standard_normal((7, 16)).astype(np.float32)
+        # The last position belongs to no bag.
+        bag = np.array([0, 0, 1, 1, 1, 3, 4], np.int32)
+        weight = rng.random(7).astype(np.float32)
+        grad = rng.standard_normal((4, 16)).astype(np.float32)
+        for w in (None, weight):
+            with self.subTest(weighted=w is not None):
+                scaled = rows if w is None else rows * w[:, None]
+                want = np.zeros((5, 16), np.float32)
+                np.add.at(want, bag, scaled)
+
+                pooled, vjp = jax.vjp(
+                    lambda r, w=w: _pool_rows(r, jnp.asarray(bag), w, 4), rows
+                )
+
+                np.testing.assert_allclose(pooled, want[:4], rtol=1e-6)
+                np.testing.assert_allclose(
+                    _fan_out(jnp.asarray(grad), jnp.asarray(bag), w),
+                    vjp(jnp.asarray(grad))[0],
+                    rtol=1e-6,
+                )
 
 
 class UniqueInverseTest(unittest.TestCase):
@@ -510,6 +555,100 @@ class SendToOwnersTest(unittest.TestCase):
             np.testing.assert_array_equal(ragged.reshape(padded.shape), padded)
 
 
+@dataclass(frozen=True)
+class _StackedSpec:
+    suggested_coo_buffer_size_per_device: int = 0
+
+
+class TableLimitsTest(unittest.TestCase):
+    """The max ids per partition each stack's TableSpec and buffer get, with and
+    without RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE."""
+
+    _ENV = "RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE"
+
+    def _specs(self, env: Dict[str, str]) -> Dict[str, Tuple[int, int, int]]:
+        """stack -> (max ids, max unique ids, buffer size) for 2 hosts of 4
+        devices; table "big" (two sub-tables) has 96 ids per host, "small" 16."""
+        tables = [
+            SparseCoreTable("big", 100, 4, ("a", "b"), 0.1),
+            SparseCoreTable("small", 100, 4, ("c",), 0.1),
+        ]
+        sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
+        sc._limits, sc._stack_limits = (8192, 2048), {}
+        sc._world, sc._local_devices, sc._num_sc = 8, 4, _NUM_SC
+        sc._tables = {t.name: t for t in tables}
+        sc._feature_table = {f: t.name for t in tables for f in t.feature_names}
+        sc._subs = {
+            "big": [
+                _SubTable("big@0", "big", 0, 50),
+                _SubTable("big@1", "big", 50, 50),
+            ],
+            "small": [_SubTable("small@0", "small", 0, 100)],
+        }
+
+        def stack_tables(specs: Any, table_names: Any, **kwargs: Any) -> None:
+            for spec in specs.values():
+                if spec.table_spec.name in table_names:
+                    spec.table_spec.setting_in_stack = True
+                    spec.table_spec.stacked_table_spec = _StackedSpec()
+
+        def ceiling(max_ids: int, world: int, num_sc: int) -> int:
+            return 1 << 30
+
+        sc._jte_spec = SimpleNamespace(
+            TableSpec=lambda **kw: SimpleNamespace(setting_in_stack=None, **kw),
+            FeatureSpec=lambda **kw: SimpleNamespace(**kw),
+            SGDOptimizerSpec=lambda **kw: None,
+        )
+        sc._jte_stacking = SimpleNamespace(stack_tables=stack_tables)
+        sc._jte_embedding = SimpleNamespace(
+            pybind_input_preprocessing=SimpleNamespace(
+                compute_theoretical_max_coo_buffer_size=ceiling
+            )
+        )
+        with mock.patch.dict(os.environ, env):
+            if not env:
+                os.environ.pop(self._ENV, None)
+            specs = sc._feature_specs({"a": 64, "b": 128, "c": 32}, {})
+        out: Dict[str, Tuple[int, int, int]] = {}
+        for spec in specs.values():
+            ts = spec.table_spec
+            out[ts.name] = (
+                ts.max_ids_per_partition,
+                ts.max_unique_ids_per_partition,
+                ts.stacked_table_spec.suggested_coo_buffer_size_per_device,
+            )
+        return out
+
+    def test_unset_keeps_the_global_limits(self) -> None:
+        # The buffer is the global limit's floor, 8192 per SparseCore.
+        self.assertEqual(
+            {s: (8192, 2048, 8192 * _NUM_SC) for s in ("big@0", "big@1", "small@0")},
+            self._specs({}),
+        )
+
+    def test_set_caps_each_table_by_its_per_host_ids_and_the_overrides(self) -> None:
+        # Per host: big 4 x (64 + 128) / 8 = 96 ids, small 4 x 32 / 8 = 16; plus
+        # the 8-id padding. "small=8" lowers small further. The buffers drop
+        # from the global floor to the stack's needed size (ids per device plus
+        # 8 per SparseCore partition).
+        for value, small in (("", 24), ("small=8", 8)):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    {
+                        "big@0": (104, 104, 288),
+                        "big@1": (104, 104, 288),
+                        "small@0": (small, small, 272),
+                    },
+                    self._specs({self._ENV: value}),
+                )
+
+    def test_rejects_a_malformed_entry(self) -> None:
+        for value in ("small", "small=x", "small=-1", "small=0", "small=8,other=1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self._specs({self._ENV: value})
+
+
 class _Variables(NamedTuple):
     table: Any
 
@@ -913,6 +1052,7 @@ class PrefetchTest(unittest.TestCase):
     def setUp(self) -> None:
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
         sc._local_devices, sc._num_sc, sc._limits = 2, _NUM_SC, (8, 8)
+        sc._stack_limits = {}
         sc._exchange_fill, sc._lookups = 0.0, 0
         sc._prefetcher, sc._prefetched, sc._prefetch_end = None, [], None
         sc._prefetch_lock = threading.Lock()
@@ -940,10 +1080,11 @@ class PrefetchTest(unittest.TestCase):
             )
 
         sc._host_inputs = host_inputs
+        sc._host_plans = {tuple(sorted(self._SIZES.items())): ("specs", "exchange")}
         sc._programs = {
-            tuple(sorted(self._SIZES.items())): (
+            (tuple(sorted(self._SIZES.items())), ()): (
                 "specs",
-                lambda csr, ev_w, slots: {"f": csr},
+                lambda csr, ev_w, slots, bags, weights: {"f": csr},
                 None,
                 "exchange",
             )
@@ -1055,7 +1196,7 @@ class PrefetchTest(unittest.TestCase):
         self.assertEqual(2, len(self.sc._host_processes))
 
     def test_prefetch_waits_for_a_lookup_to_build_the_program(self) -> None:
-        self.sc._programs = {}
+        self.sc._host_plans = {}
 
         self.sc.prefetch({"f": self.ids[:8]})
 
@@ -1115,7 +1256,7 @@ class BackwardFailureTest(unittest.TestCase):
         overflowed.set_exception(
             RuntimeError("a device sends 9 unique rows to one owner")
         )
-        sc._step_inputs = ({"f": (4, 4)}, overflowed)
+        sc._step_inputs = ({"f": (4, 4)}, overflowed, {})
         return sc
 
     def test_an_overflow_does_not_leave_the_step_behind(self) -> None:
@@ -1192,11 +1333,11 @@ class OverlapCompanionTest(unittest.TestCase):
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
         exchange: Future[_ExchangeInputs] = Future()
         exchange.set_result(_ExchangeInputs(dest={}, send_rows={}, fill=0.5))
-        sc._step_inputs = (self._SIZES, exchange)
+        sc._step_inputs = (self._SIZES, exchange, {})
         sc._overlap_done, sc._expected, sc._rounding_counter = False, expected, 0
         sc._exchange_fill, sc._world, sc._uvm_stacks = 0.0, 1, []
         sc._lr = lambda: 0.1
-        sc._merged_bwd = {tuple(sorted(self._SIZES.items())): None}
+        sc._merged_bwd = {(tuple(sorted(self._SIZES.items())), ()): None}
         sc._feature_table = {"f0": "t", "f1": "t"}
         sc._tables = {"t": cast(Any, SimpleNamespace(embedding_dim=8))}
         sc.ev_w, sc.momentum = {}, {}

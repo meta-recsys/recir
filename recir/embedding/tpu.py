@@ -56,7 +56,6 @@ from the cached KJT).
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import jax
@@ -86,17 +85,25 @@ from recir.embedding.backend import (
     TablePlan,
     TableSharding,
 )
+from recir.embedding.sparsecore_break import (
+    add_grad_anchor,
+    bf16_activations,
+    bf16_gradients,
+    global_mesh,
+    GRAD_ANCHOR,
+    install_dispatch,
+    max_ids_per_partition,
+    plant_stand_ins,
+)
 from recir.embedding.sparsecore_rowwise import (  # @dep=//recir/embedding:sparsecore_host_child
     SparseCoreRowwiseTables,
     SparseCoreTable,
 )
-from recir.lowering import companion as companion_lib
 from recir.ops.eager_dispatch import (
     dispatch_output_sources,
     install_graph_break_dispatch,
     mark_input,
     mark_output_with_bwd,
-    mark_output_with_device_bwd,
     observe_dispatch_outputs,
 )
 from recir.training.optim import OptimConfig, warmup_lr
@@ -116,7 +123,6 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 _PREFIX: str = "seq_sparse_input_break"
 _SPARSECORE_PREFIX: str = "seq_sparsecore_lookup"
-_SPARSECORE_ANCHOR: str = "_sparsecore_grad_anchor"
 
 
 SHARDED_TABLE_PREFIX: str = "_sharded_tables"
@@ -234,10 +240,10 @@ class TPUSparseArch(nn.Module):
                     f"table {tc.name!r} is pooled ({pooling}) but its TablePlan "
                     f"selects {sharding.value}; pooling needs ROWWISE sharding"
                 )
-            if pooling != "none" and kernel is ComputeKernel.SPARSECORE:
+            if pooling not in ("none", "sum") and kernel is ComputeKernel.SPARSECORE:
                 raise ValueError(
                     f"table {tc.name!r} is pooled ({pooling}); SparseCore tables "
-                    "are unpooled"
+                    "pool by sum only"
                 )
             self._table_pooling[tc.name] = pooling
             dtype = data_type_to_dtype(tc.data_type)
@@ -325,17 +331,10 @@ class TPUSparseArch(nn.Module):
             key=lambda name: self._table_sharding[name] is TableSharding.REPLICATED,
         )
         if self._sparsecore_tables:
-            # Gives the SparseCore activations a gradient path, so their backward
-            # markers are traced; always zero and receives zero gradient. Kept out
-            # of the optimizers and the checkpoint, which then match a build
-            # without SparseCore tables.
-            self._sparsecore_grad_anchor = nn.Parameter(torch.zeros(()))
+            add_grad_anchor(self)
             self._register_state_dict_hook(_sparsecore_state_dict_hook)
             self._register_load_state_dict_pre_hook(
                 _sparsecore_load_state_dict_pre_hook, with_module=True
-            )
-            self.register_load_state_dict_post_hook(
-                _sparsecore_load_state_dict_post_hook
             )
 
     @property
@@ -347,15 +346,15 @@ class TPUSparseArch(nn.Module):
         return self._table_sharding[table] is not TableSharding.REPLICATED
 
     def init_sparsecore(
-        self, lr: Callable[[], float], eps: float, grad_scale: float
+        self,
+        lr: Callable[[], float],
+        eps: float,
+        grad_scale: float,
+        weight_decay: float,
     ) -> None:
         """Create the SparseCore tables; after any seeding of the host weights."""
-        from recir.lowering.xla_lower import _get_global_devices, _gspmd_mesh
-
-        devices = _get_global_devices()
-        mesh, axis, hybrid = _gspmd_mesh(devices, len(devices))
-        assert not hybrid
-        limit = int(os.environ.get("RECIR_SPARSECORE_MAX_IDS_PER_PARTITION", "12288"))
+        mesh, axis = global_mesh()
+        limit = max_ids_per_partition()
         self.sparsecore = SparseCoreRowwiseTables(
             self._sparsecore_tables,
             mesh=mesh,
@@ -365,6 +364,7 @@ class TPUSparseArch(nn.Module):
             max_ids_per_partition=limit,
             max_unique_ids_per_partition=limit,
             grad_scale=grad_scale,
+            weight_decay=weight_decay,
         )
         self.sparsecore.initialize(
             {
@@ -433,6 +433,14 @@ class TPUSparseArch(nn.Module):
             is ComputeKernel.SPARSECORE
         ]
 
+    def sparsecore_pooled_keys(self, keys: List[str]) -> List[str]:
+        """The features of ``sparsecore_keys(keys)`` whose tables are pooled."""
+        return [
+            k
+            for k in self.sparsecore_keys(keys)
+            if self._table_pooling[self._feature_to_table[k]] != "none"
+        ]
+
     def _mark_sparsecore_lookup(
         self, values: torch.Tensor, lengths: torch.Tensor, keys: List[str]
     ) -> Dict[str, torch.Tensor]:
@@ -442,29 +450,23 @@ class TPUSparseArch(nn.Module):
         sc_keys = self.sparsecore_keys(keys)
         if not sc_keys:
             return {}
-        prefix = _sparsecore_prefix(self._break_override_id)
-        v_in = mark_input(values, prefix, 0)
-        l_in = mark_input(lengths, prefix, 1)
-        anchor = (
-            (v_in.to(torch.float32).sum() * 0)
-            + (l_in.to(torch.float32).sum() * 0)
-            + self._sparsecore_grad_anchor * 0
-        )
         n_chips = values.shape[0] // sum(self._feature_seqlens[k] for k in keys)
+        bags = lengths.shape[0] // len(keys)
+        pooled = set(self.sparsecore_pooled_keys(keys))
         dims = {t.name: t.embedding_dim for t in self._sparsecore_tables}
-        out: Dict[str, torch.Tensor] = {}
-        for idx, key in enumerate(sc_keys):
-            dim = dims[self._feature_to_table[key]]
-            stand_in = (
-                values.new_zeros(
-                    (n_chips * self._feature_seqlens[key], dim), dtype=torch.float32
+        stand_ins = plant_stand_ins(
+            getattr(self, GRAD_ANCHOR),
+            _sparsecore_prefix(self._break_override_id),
+            [values, lengths],
+            [
+                (
+                    bags if k in pooled else n_chips * self._feature_seqlens[k],
+                    dims[self._feature_to_table[k]],
                 )
-                + anchor
-            )
-            out[key] = mark_output_with_device_bwd(
-                stand_in, prefix, idx, deps=[v_in, l_in]
-            )
-        return out
+                for k in sc_keys
+            ],
+        )
+        return dict(zip(sc_keys, stand_ins))
 
     def _forward_presliced(
         self,
@@ -509,6 +511,8 @@ class TPUSparseArch(nn.Module):
             if self._table_kernel[table_name] is ComputeKernel.SPARSECORE:
                 assert sparsecore_acts is not None
                 emb = torch.ops.recir.shard_batch0(sparsecore_acts[key])
+                if self._table_pooling[table_name] != "none":
+                    k_lengths = torch.ones_like(k_lengths)
                 result[key] = JaggedTensor(values=emb, lengths=k_lengths)
             elif self._table_sharding[table_name] is TableSharding.ROWWISE:
                 if self._table_pooling[table_name] == "none":
@@ -628,107 +632,6 @@ def _sparsecore_prefix(override_id: int) -> str:
     return f"{_SPARSECORE_PREFIX}_{override_id}"
 
 
-def _bf16_gradients(gm: torch.fx.GraphModule, bwd_prefix: str) -> None:
-    """Hand the SparseCore backward a bf16 gradient where the traced one is a bf16
-    gradient cast up to f32: the model casts the f32 lookup output to bf16, so
-    autograd casts that cast's gradient back. The exchange sums in f32, so the
-    update is the same, and the gradients are written, stacked and sorted at half
-    the bytes."""
-    casts = (
-        torch.ops.aten._to_copy.default,
-        torch.ops.prims.convert_element_type.default,
-    )
-    for marker in list(gm.graph.nodes):
-        if not (
-            marker.op == "call_function"
-            and marker.target is torch.ops.recir.mark_boundary.default
-            and isinstance(marker.args[1], str)
-            and marker.args[1].startswith(bwd_prefix)
-        ):
-            continue
-        cast = marker.args[0]
-        if not (
-            isinstance(cast, torch.fx.Node)
-            and cast.op == "call_function"
-            and cast.target in casts
-            and len(cast.users) == 1
-        ):
-            continue
-        source = cast.args[0]
-        out_val, in_val = cast.meta.get("val"), getattr(source, "meta", {}).get("val")
-        if not (
-            isinstance(out_val, torch.Tensor)
-            and isinstance(in_val, torch.Tensor)
-            and out_val.dtype == torch.float32
-            and in_val.dtype == torch.bfloat16
-            and out_val.shape == in_val.shape
-        ):
-            continue
-        marker.replace_input_with(cast, source)
-        marker.meta["val"] = in_val
-        marker.meta.pop("tensor_meta", None)
-        gm.graph.erase_node(cast)
-    gm.recompile()
-
-
-def _bf16_activations(gm: torch.fx.GraphModule, out_prefix: str) -> List[int]:
-    """Cast a SparseCore lookup output to bf16 before its graph-break marker where
-    the model's only use of it is that cast (through sharding annotations), so the
-    lookup returns bf16 rows: they are expanded to positions and passed on at half
-    the bytes, with the same values. Returns the outputs' indices."""
-    casts = (
-        torch.ops.aten._to_copy.default,
-        torch.ops.prims.convert_element_type.default,
-    )
-    indices = []
-    for marker in list(gm.graph.nodes):
-        if not (
-            marker.op == "call_function"
-            and marker.target is torch.ops.recir.mark_boundary.default
-            and isinstance(marker.args[1], str)
-            and marker.args[1].startswith(out_prefix)
-        ):
-            continue
-        chain, node = [], marker
-        while len(node.users) == 1:
-            user = next(iter(node.users))
-            if user.target is not torch.ops.recir.shard_batch0.default:
-                break
-            chain.append(user)
-            node = user
-        cast = next(iter(node.users)) if len(node.users) == 1 else None
-        if not (
-            cast is not None
-            and cast.op == "call_function"
-            and cast.target in casts
-            and cast.args[0] is node
-        ):
-            continue
-        out_val, in_val = cast.meta.get("val"), node.meta.get("val")
-        if not (
-            isinstance(out_val, torch.Tensor)
-            and isinstance(in_val, torch.Tensor)
-            and out_val.dtype == torch.bfloat16
-            and in_val.dtype == torch.float32
-            and out_val.shape == in_val.shape
-        ):
-            continue
-        with gm.graph.inserting_before(marker):
-            early = gm.graph.call_function(
-                cast.target, (marker.args[0], *cast.args[1:]), dict(cast.kwargs)
-            )
-        early.meta = dict(cast.meta)
-        cast.replace_all_uses_with(node)
-        gm.graph.erase_node(cast)
-        marker.replace_input_with(marker.args[0], early)
-        for n in [marker, *chain]:
-            n.meta["val"] = n.meta["val"].to(torch.bfloat16)
-            n.meta.pop("tensor_meta", None)
-        indices.append(int(marker.args[1][len(out_prefix) :]))
-    gm.recompile()
-    return sorted(indices)
-
-
 def _sparsecore_state_dict_hook(
     module: "TPUSparseArch",
     state_dict: Dict[str, Any],
@@ -738,7 +641,6 @@ def _sparsecore_state_dict_hook(
     """SparseCore tables as ROWWISE ones are saved: this host's id-order rows
     under ``_sharded_tables.<table>``. Their momentum goes with the embedding
     optimizer's (``recir.training.tpu_checkpoint``)."""
-    state_dict.pop(prefix + _SPARSECORE_ANCHOR, None)
     sparsecore = module.sparsecore
     if sparsecore is None:
         return
@@ -768,11 +670,6 @@ def _sparsecore_load_state_dict_pre_hook(
         sparsecore.import_table(
             t.name, "weights", state_dict.pop(key).detach().cpu().numpy()
         )
-
-
-def _sparsecore_load_state_dict_post_hook(module: nn.Module, incompatible: Any) -> None:
-    for key in [k for k in incompatible.missing_keys if k.endswith(_SPARSECORE_ANCHOR)]:
-        incompatible.missing_keys.remove(key)
 
 
 def _scheduled_lr(model: nn.Module, cfg: OptimConfig) -> Callable[[], float]:
@@ -942,26 +839,8 @@ class TPUSparseArchDispatcher:
             if not sc_keys:
                 continue
             assert sparsecore is not None, "init_sparsecore() did not run"
-            bwd_prefix = f"{_sparsecore_prefix(oid)}::bwd::"
-            grad_indices = sorted(
-                int(n.args[1][len(bwd_prefix) :])
-                for n in gm.graph.nodes
-                if n.op == "call_function"
-                and n.target is torch.ops.recir.mark_boundary.default
-                and isinstance(n.args[1], str)
-                and n.args[1].startswith(bwd_prefix)
-            )
-            # A forward-only graph (an eval step compiled with the train step)
-            # delivers no gradients and must not clear the train step's set.
-            if grad_indices:
-                if len(grad_indices) < len(sc_keys):
-                    logger.warning(
-                        "[tpu] SparseCore features without a gradient (unused by the loss): %s",
-                        [k for i, k in enumerate(sc_keys) if i not in grad_indices],
-                    )
-                sparsecore.expect_gradients(grad_indices)
-            _bf16_gradients(gm, bwd_prefix)
-            bf16 = _bf16_activations(gm, f"{_sparsecore_prefix(oid)}::output::")
+            bf16_gradients(gm, f"{_sparsecore_prefix(oid)}::bwd::")
+            bf16 = bf16_activations(gm, f"{_sparsecore_prefix(oid)}::output::")
             sparsecore.bf16_outputs([sc_keys[i] for i in bf16])
 
             def _host_ids(
@@ -972,26 +851,28 @@ class TPUSparseArchDispatcher:
                 ids_2d, _ = _slice_per_feature(values, lengths, keys, seqlens)
                 return {k: ids_2d[keys.index(k)].reshape(-1).numpy() for k in sc_keys}
 
+            pooled_keys = arch.sparsecore_pooled_keys(keys)
+
             def _sparsecore_fwd(
                 values: torch.Tensor,
                 lengths: torch.Tensor,
                 sparsecore: SparseCoreRowwiseTables = sparsecore,
                 host_ids: Callable[..., Dict[str, np.ndarray]] = _host_ids,
+                pooled: List[str] = pooled_keys,
             ) -> List[Any]:
-                return sparsecore.lookup(host_ids(values, lengths))
+                per_key = lengths.reshape(len(keys), -1)
+                bags = {k: per_key[keys.index(k)].numpy() for k in pooled}
+                return sparsecore.lookup(host_ids(values, lengths), bags)
 
-            dispatch_id = install_graph_break_dispatch(
+            dispatch_id = install_dispatch(
                 gm,
                 _sparsecore_prefix(oid),
+                sparsecore,
                 _sparsecore_fwd,
+                sc_keys,
                 num_state_tensors=len(flat_state),
                 num_ranks=self._num_ranks,
-                bwd_fn=sparsecore.backward,
-                device_resident=True,
-                overlap_backward=sparsecore.overlap_backward,
             )
-            if sparsecore.overlap_backward and dispatch_id is not None:
-                companion_lib.register(dispatch_id, sparsecore.overlap_companion)
             self._prefetch_lookups(gm, dispatch_id, sparsecore, _host_ids)
         return gm, flat_state
 
@@ -1183,7 +1064,7 @@ class TPUEmbeddingBackend(EmbeddingBackend):
         dense = {
             n: p
             for n, p in model.named_parameters()
-            if table_name_from_param(n) is None and not n.endswith(_SPARSECORE_ANCHOR)
+            if table_name_from_param(n) is None and not n.endswith(GRAD_ANCHOR)
         }
         dense.update(self._params_by_optimizer(model, TableOptimizer.DENSE))
         return dense
@@ -1283,6 +1164,7 @@ class TPUEmbeddingBackend(EmbeddingBackend):
                 lr=_scheduled_lr(model, sparse_config),
                 eps=sparse_config.eps,
                 grad_scale=self._sparse_grad_scale,
+                weight_decay=sparse_config.weight_decay,
             )
             new_ec.sparse_optimizer_args = (
                 sparse_config,
