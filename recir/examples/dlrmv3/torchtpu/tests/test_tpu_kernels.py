@@ -9,6 +9,7 @@ import unittest
 import torch
 from parameterized import parameterized
 from recir.examples.dlrmv3.torchtpu import tpu_kernels
+from recir.ops import jagged_ops
 
 # Row lengths with an empty row and a row longer than MAX_LEN (truncated).
 LENGTHS = [3, 0, 7, 1, 5]
@@ -32,7 +33,7 @@ class FbgemmParityTest(unittest.TestCase):
         values = torch.randn(self.total, DIM)
         offsets = [_offsets(LENGTHS, dtype)]
 
-        actual = tpu_kernels.jagged_to_padded_dense_forward(
+        actual = jagged_ops.jagged_to_padded_dense_forward(
             values, offsets, [MAX_LEN], -1.0
         )
 
@@ -45,7 +46,7 @@ class FbgemmParityTest(unittest.TestCase):
         values = torch.randn(0, DIM)
         offsets = [_offsets([0, 0])]
 
-        actual = tpu_kernels.jagged_to_padded_dense_forward(values, offsets, [MAX_LEN])
+        actual = jagged_ops.jagged_to_padded_dense_forward(values, offsets, [MAX_LEN])
 
         torch.testing.assert_close(actual, torch.zeros(2, MAX_LEN, DIM))
 
@@ -53,7 +54,7 @@ class FbgemmParityTest(unittest.TestCase):
         dense = torch.randn(len(LENGTHS), MAX_LEN, DIM)
         offsets = [_offsets(LENGTHS)]
 
-        actual = tpu_kernels.dense_to_jagged_forward(dense, offsets, self.total)
+        actual = jagged_ops.dense_to_jagged_forward(dense, offsets, self.total)
 
         expected = torch.ops.fbgemm.dense_to_jagged_forward(dense, offsets, self.total)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -62,7 +63,7 @@ class FbgemmParityTest(unittest.TestCase):
         dense = torch.randn(len(LENGTHS), MAX_LEN, DIM)
         offsets = [_offsets(LENGTHS)]
 
-        actual = tpu_kernels.dense_to_jagged_forward(dense, offsets)
+        actual = jagged_ops.dense_to_jagged_forward(dense, offsets)
 
         self.assertEqual(actual.shape, (self.total, DIM))
 
@@ -129,7 +130,7 @@ class FbgemmParityTest(unittest.TestCase):
     def test_unsupported_shapes_raise(self) -> None:
         offsets = _offsets(LENGTHS)
         with self.assertRaises(NotImplementedError):
-            tpu_kernels.jagged_to_padded_dense_forward(
+            jagged_ops.jagged_to_padded_dense_forward(
                 torch.randn(self.total, DIM), [offsets, offsets], [MAX_LEN, MAX_LEN]
             )
         with self.assertRaises(NotImplementedError):
@@ -177,44 +178,6 @@ class ConcatSplitTest(unittest.TestCase):
         torch.testing.assert_close(split_r, right, rtol=0, atol=0)
         (split_grad,) = torch.autograd.grad((split_l, split_r), merged, (exp_l, exp_r))
         torch.testing.assert_close(split_grad, grad, rtol=0, atol=0)
-
-
-class RecirKernelsTest(unittest.TestCase):
-    """The TorchTPU kernels of recir's concat and split match recir's own."""
-
-    LEFT = [3, 0, 7, 0, 2]
-    RIGHT = [1, 2, 0, 0, 4]
-
-    def setUp(self) -> None:
-        torch.manual_seed(0)
-        self.left = torch.randn(sum(self.LEFT), DIM)
-        self.right = torch.randn(sum(self.RIGHT), DIM)
-        self.off_l, self.off_r = _offsets(self.LEFT), _offsets(self.RIGHT)
-
-    @parameterized.expand(
-        [("both", True, True), ("no_left", False, True), ("no_right", True, False)]
-    )
-    def test_concat(self, _: str, has_left: bool, has_right: bool) -> None:
-        left = self.left if has_left else self.left[:0]
-        right = self.right if has_right else self.right[:0]
-        n = self.left.shape[0] + self.right.shape[0] + 3
-
-        actual = tpu_kernels.concat_2d_jagged(left, self.off_l, right, self.off_r, n)
-
-        expected = torch.ops.recir.concat_2d_jagged(
-            left, self.off_l, right, self.off_r, n
-        )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    def test_split(self) -> None:
-        values = torch.randn(self.left.shape[0] + self.right.shape[0] + 3, DIM)
-        a, b = self.left.shape[0] + 2, self.right.shape[0] + 1
-
-        actual = tpu_kernels.split_2d_jagged(values, self.off_l, self.off_r, a, b)
-
-        expected = torch.ops.recir.split_2d_jagged(values, self.off_l, self.off_r, a, b)
-        for x, y in zip(actual, expected):
-            torch.testing.assert_close(x, y, rtol=0, atol=0)
 
 
 class RegisterTest(unittest.TestCase):
