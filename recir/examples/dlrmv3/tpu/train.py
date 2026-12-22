@@ -198,14 +198,18 @@ class DLRMv3TPUModule(RecirGSPMDCompiledModuleBase):
         self._fused_opt.zero_grad()
 
 
-def _attention_scope(backend: str) -> Callable[[], ContextManager[None]]:
+def _attention_scope(
+    backend: str, uvqk_columns: bool = False
+) -> Callable[[], ContextManager[None]]:
     if backend == "baseline":
         return contextlib.nullcontext
     # Registers the kernels' torchax lowerings, so it runs before any torchax
     # environment exists.
     from recir.fb.examples.dlrmv3.attention import attention_backend
 
-    return functools.partial(attention_backend, backend, jax.device_count())
+    return functools.partial(
+        attention_backend, backend, jax.device_count(), uvqk_columns
+    )
 
 
 def _trace_scope(
@@ -213,7 +217,11 @@ def _trace_scope(
 ) -> Callable[[], ContextManager[None]]:
     """What the step is traced under: the attention backend's rebinding, plus
     recir's packed jagged concat/split unless ``jagged_ops`` is ``gr``."""
-    attention = _attention_scope(attention_backend)
+    # The Pallas attention reads Q, K and V in place from the uvqk projection.
+    attention = _attention_scope(
+        attention_backend,
+        uvqk_columns=jagged_ops == "recir" and attention_backend == "pallas_jagged",
+    )
     if jagged_ops == "gr":
         return attention
 
