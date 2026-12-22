@@ -41,6 +41,7 @@ from recir.embedding.backend import (
     TablePlan,
     TableSharding,
 )
+from recir.embedding.sparsecore_break import _expect_gradients
 from recir.embedding.sparsecore_rowwise import SparseCoreRowwiseTables
 from recir.embedding.tpu import (
     TPUEmbeddingBackend,
@@ -666,3 +667,36 @@ class PrefetchLookupsTest(unittest.TestCase):
                 lambda *_: {},
             )
         )
+
+
+def _break_graph(prefix: str, outputs: int, grads: List[int]) -> torch.fx.GraphModule:
+    """A graph with break ``prefix``'s output markers and the backward markers
+    of ``grads``."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    for i in range(outputs):
+        graph.call_function(
+            torch.ops.recir.mark_boundary.default, args=(x, f"{prefix}::output::{i}")
+        )
+    for i in grads:
+        graph.call_function(
+            torch.ops.recir.mark_boundary.default, args=(x, f"{prefix}::bwd::{i}")
+        )
+    graph.output(x)
+    return torch.fx.GraphModule(nn.Module(), graph)
+
+
+class ExpectGradientsTest(unittest.TestCase):
+    def test_expects_the_outputs_with_a_backward_and_names_the_rest(self) -> None:
+        sparsecore = mock.Mock()
+        with self.assertLogs("recir.embedding.sparsecore_break", "WARNING") as logs:
+            _expect_gradients(
+                _break_graph("sc", 3, [2, 0]), "sc", sparsecore, ["a", "b", "c"]
+            )
+        sparsecore.expect_gradients.assert_called_once_with([0, 2])
+        self.assertIn("['b']", logs.output[0])
+
+    def test_a_graph_without_the_backward_keeps_the_expectation(self) -> None:
+        sparsecore = mock.Mock()
+        _expect_gradients(_break_graph("sc", 2, []), "sc", sparsecore, ["a", "b"])
+        sparsecore.expect_gradients.assert_not_called()
