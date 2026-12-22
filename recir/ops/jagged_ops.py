@@ -22,94 +22,147 @@ The ops are each other's backward:
 from typing import Any, List, Optional, Sequence
 
 import torch
-# Pure-torch jagged<->dense gathers (eager-CPU fallback for the custom ops
-# below). Self-contained so this module is a leaf -- fbgemm_fallback routes
-# to these custom ops rather than importing a shared impl, so no BUCK cycle.
+
+# The ops' implementation on every backend (CompositeExplicitAutograd), also
+# the TorchTPU trainers' fbgemm jagged kernels. Rows move with gathers only:
+# TPU scatters serialize on colliding writes. Per-row values come from
+# ``_segment_broadcast``, not from ``torch.searchsorted`` or a per-row lookup
+# into a per-segment table, which TorchTPU lowers to one gather per row.
+# Self-contained so this module is a leaf -- fbgemm_fallback routes to these
+# custom ops rather than importing a shared impl, so no BUCK cycle.
 
 
-def _jagged_to_padded_dense_impl(
+def _segment_broadcast(
+    per_segment: torch.Tensor, starts: torch.Tensor, n: int
+) -> torch.Tensor:
+    """``[n]`` int32: ``per_segment[s]`` at every position of segment ``s``, the
+    segments starting at the non-decreasing ``starts``; positions past the last
+    start take the last value. Each value's jump from its predecessor is added at
+    its start and the sum taken: one scatter of len(starts) elements and a cumsum."""
+    values = per_segment.int()
+    jumps = values - torch.cat([values.new_zeros(1), values[:-1]])
+    delta = values.new_zeros(n + 1).index_add(0, starts.clamp(max=n), jumps)
+    return delta[:n].cumsum(0, dtype=torch.int32)
+
+
+def _one_offsets(offsets: Sequence[torch.Tensor]) -> torch.Tensor:
+    if len(offsets) != 1:
+        raise NotImplementedError(
+            f"only one jagged dimension is supported, got {len(offsets)}"
+        )
+    return offsets[0].long()
+
+
+def jagged_to_padded_dense_forward(
     values: torch.Tensor,
-    offsets: List[torch.Tensor],
+    offsets: Sequence[torch.Tensor],
     max_lengths: Sequence[int],
     padding_value: float = 0.0,
 ) -> torch.Tensor:
-    seq_offsets = offsets[0]
-    max_len = max_lengths[0]
-    B = seq_offsets.shape[0] - 1
-
-    # Fully-padded fast path
-    if values.shape[0] == B * max_len:
-        if values.dim() == 1:
-            return values.reshape(B, max_len)
-        return values.reshape(B, max_len, *values.shape[1:])
-
-    starts = seq_offsets[:-1]  # (B,)
-    lengths = seq_offsets[1:] - seq_offsets[:-1]  # (B,)
-    col_range = torch.arange(max_len, device=values.device)  # (N,)
-    mask = col_range.unsqueeze(0) < lengths.unsqueeze(1)  # (B, N)
-
-    flat_indices = starts.unsqueeze(1) + col_range.unsqueeze(0)  # (B, N)
-    flat_indices = flat_indices.clamp(0, max(values.shape[0] - 1, 0))
-
-    if values.dim() == 1:
-        gathered = values[flat_indices.reshape(-1)].reshape(B, max_len)
-        result = torch.where(mask, gathered, torch.full_like(gathered, padding_value))
-    else:
-        flat_idx = flat_indices.reshape(-1)
-        gathered = values[flat_idx].reshape(B, max_len, *values.shape[1:])
-        mask_exp = mask.reshape(B, max_len, *([1] * (values.dim() - 1)))
-        mask_exp = mask_exp.expand_as(gathered)
-        result = torch.where(
-            mask_exp, gathered, torch.full_like(gathered, padding_value)
-        )
-    return result
+    """``[B, max_len, ...]``: row ``b`` of the jagged ``values``, padded."""
+    off = _one_offsets(offsets)
+    (max_len,) = max_lengths
+    batch = off.shape[0] - 1
+    inner = values.shape[1:]
+    if values.shape[0] == 0:
+        return values.new_full((batch, max_len, *inner), padding_value)
+    starts = off[:-1]
+    pos = torch.arange(max_len, device=off.device)
+    mask = pos[None, :] < (off[1:] - starts)[:, None]
+    positions = torch.where(mask, starts[:, None] + pos[None, :], 0)
+    gathered = values[positions]
+    mask = mask.reshape(*mask.shape, *([1] * len(inner)))
+    return torch.where(mask, gathered, values.new_full((), padding_value))
 
 
-def _dense_to_jagged_forward_impl(
+def dense_to_jagged_forward(
     dense: torch.Tensor,
-    offsets: List[torch.Tensor],
+    offsets: Sequence[torch.Tensor],
     total_L: Optional[int] = None,
 ) -> torch.Tensor:
-    """Forward-only variant: returns just the jagged values tensor."""
-    seq_offsets = offsets[0]  # (B+1,)
-    B = dense.shape[0]
-    N = dense.shape[1]
-
+    """``[total_L, ...]``: the first ``len(b)`` rows of each ``dense[b]``. Jagged
+    positions past ``max_len`` are zeros, as in fbgemm."""
+    off = _one_offsets(offsets)
     if total_L is None:
-        total_L = int(seq_offsets[-1].item())
+        total_L = int(off[-1].item())
+    batch, max_len = dense.shape[:2]
+    inner = dense.shape[2:]
+    if batch * max_len == 0:
+        return dense.new_zeros((total_L, *inner))
+    starts = off[:-1]
+    rows = torch.arange(total_L, device=off.device, dtype=torch.int32)
+    seg_base = torch.arange(batch, device=off.device) * max_len - starts
+    src = rows + _segment_broadcast(seg_base, starts, total_L)
+    limit = _segment_broadcast(starts + max_len, starts, total_L)
+    valid = (rows < limit) & (rows < off[-1])
+    gathered = dense.reshape(batch * max_len, *inner)[src.clamp(0, batch * max_len - 1)]
+    valid = valid.reshape(-1, *([1] * len(inner)))
+    return torch.where(valid, gathered, dense.new_zeros(()))
 
-    device = dense.device
-    if total_L == 0:
-        out_shape = (0,) if dense.dim() == 2 else (0, dense.shape[2])
-        return torch.zeros(out_shape, dtype=dense.dtype, device=device)
 
-    # Fully-padded fast path
-    if total_L == B * N:
-        if dense.dim() == 2:
-            return dense.reshape(total_L)
-        return dense.reshape(total_L, dense.shape[2])
+def concat_2d_jagged(
+    values_left: torch.Tensor,
+    offsets_left: torch.Tensor,
+    values_right: torch.Tensor,
+    offsets_right: torch.Tensor,
+    output_size: Optional[int] = None,
+) -> torch.Tensor:
+    """Sequence b is left b then right b, read with one gather from the two value
+    tensors stacked. Rows past the sequences, up to ``output_size``, are zeros;
+    an empty side reads as zeros whatever its offsets, as split's backward
+    passes it."""
+    n_left, n_right = values_left.shape[0], values_right.shape[0]
+    n = n_left + n_right if output_size is None else output_size
+    batch = offsets_left.shape[0] - 1
+    off_l, off_r = offsets_left.int(), offsets_right.int()
+    starts = (off_l + off_r)[:batch]
+    rows = torch.arange(n, device=values_left.device, dtype=torch.int32)
+    # Left row off_l[b] + i sits at output starts[b] + i, and right row
+    # off_r[b] + j at starts[b] + len_left[b] + j = off_r[b] + off_l[b + 1] + j.
+    right_off = _segment_broadcast(off_r[:batch], starts, n)
+    left_end = _segment_broadcast(off_l[1:], starts, n)
+    is_left = rows < right_off + left_end
+    src = torch.where(is_left, rows - right_off, n_left + rows - left_end)
+    valid = rows < off_l[-1] + off_r[-1]
+    if n_left == 0:
+        valid = valid & ~is_left
+    if n_right == 0:
+        valid = valid & is_left
+    stacked = torch.cat([values_left, values_right])
+    if stacked.shape[0] == 0:
+        return values_left.new_zeros((n, *values_left.shape[1:]))
+    out = stacked[src.clamp(0, stacked.shape[0] - 1)]
+    valid = valid.reshape(-1, *([1] * (out.dim() - 1)))
+    return torch.where(valid, out, out.new_zeros(()))
 
-    lengths = seq_offsets[1:] - seq_offsets[:-1]  # (B,)
 
-    j = torch.arange(total_L, device=device)  # (total_L,)
-    markers = torch.zeros(total_L, dtype=torch.int64, device=device)
-    boundaries = seq_offsets[1:-1]  # (B-1,) interior segment starts
-    in_range = (boundaries < total_L).to(torch.int64)  # (B-1,)
-    bidx = boundaries.clamp(0, max(total_L - 1, 0)).to(torch.int64)  # (B-1,)
-    markers = markers.scatter_add(0, bidx, in_range)  # tiny scatter: B-1 updates
-    seg = torch.cumsum(markers, 0).clamp(0, B - 1)  # (total_L,) segment id
-    intra = j - seq_offsets[seg]  # (total_L,) offset within segment
-    valid = (j < seq_offsets[B]) & (intra >= 0) & (intra < lengths[seg])
-    flat_src = (seg * N + intra).clamp(0, max(B * N - 1, 0))  # (total_L,)
+def split_2d_jagged(
+    values: torch.Tensor,
+    offsets_left: torch.Tensor,
+    offsets_right: torch.Tensor,
+    seq_len_a: int,
+    seq_len_b: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The inverse of :func:`concat_2d_jagged`: ``seq_len_a`` left and
+    ``seq_len_b`` right rows, zeros past the sequences."""
+    batch = offsets_left.shape[0] - 1
+    off_l, off_r = offsets_left.int(), offsets_right.int()
+    inner = values.shape[1:]
 
-    zero = torch.zeros((), dtype=dense.dtype, device=device)
-    if dense.dim() == 2:
-        gathered = dense.reshape(B * N)[flat_src]
-        return torch.where(valid, gathered, zero)
-    else:
-        D = dense.shape[2]
-        gathered = dense.reshape(B * N, D)[flat_src]
-        return torch.where(valid.unsqueeze(1), gathered, zero)
+    def side(
+        n: int, starts: torch.Tensor, shift: torch.Tensor, total: torch.Tensor
+    ) -> torch.Tensor:
+        if values.shape[0] == 0:
+            return values.new_zeros((n, *inner))
+        rows = torch.arange(n, device=values.device, dtype=torch.int32)
+        src = rows + _segment_broadcast(shift, starts, n)
+        out = values[src.clamp(0, values.shape[0] - 1)]
+        valid = (rows < total).reshape(-1, *([1] * len(inner)))
+        return torch.where(valid, out, out.new_zeros(()))
+
+    left = side(seq_len_a, off_l[:batch], off_r[:batch], off_l[-1])
+    right = side(seq_len_b, off_r[:batch], off_l[1:], off_r[-1])
+    return left, right
 
 
 _LIB = torch.library.Library("recir", "FRAGMENT")
@@ -145,30 +198,19 @@ _LIB.define(_REPLACE_LAST_N_JAGGED_SCHEMA)
 _LIB.define(_REPLACE_LAST_N_JAGGED_BACKWARD_SCHEMA)
 
 
-def _dense_to_jagged_cpu(
+def _dense_to_jagged_kernel(
     dense: torch.Tensor,
     offsets: List[torch.Tensor],
     total_L: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """CPU fallback: use the existing fbgemm_fallback implementation."""
-    result = _dense_to_jagged_forward_impl(dense, offsets, total_L)
-    return result, offsets[0]
+    return dense_to_jagged_forward(dense, offsets, total_L), offsets[0]
 
 
-def _jagged_to_padded_dense_cpu(
-    values: torch.Tensor,
-    offsets: List[torch.Tensor],
-    max_lengths: List[int],
-    padding_value: float = 0.0,
-) -> torch.Tensor:
-    """CPU fallback: use the existing fbgemm_fallback implementation."""
-    return _jagged_to_padded_dense_impl(values, offsets, max_lengths, padding_value)
-
-
-# Register CPU implementations
-_LIB.impl("dense_to_jagged", _dense_to_jagged_cpu, "CompositeExplicitAutograd")
+_LIB.impl("dense_to_jagged", _dense_to_jagged_kernel, "CompositeExplicitAutograd")
 _LIB.impl(
-    "jagged_to_padded_dense", _jagged_to_padded_dense_cpu, "CompositeExplicitAutograd"
+    "jagged_to_padded_dense",
+    jagged_to_padded_dense_forward,
+    "CompositeExplicitAutograd",
 )
 
 
@@ -223,94 +265,8 @@ def _jagged_to_padded_dense_fake(
     return out
 
 
-def _concat_2d_jagged_with_output_size_cpu(
-    values_left: torch.Tensor,
-    offsets_left: torch.Tensor,
-    values_right: torch.Tensor,
-    offsets_right: torch.Tensor,
-    output_size: int,
-) -> torch.Tensor:
-    """CPU fallback: per-sample interleave concat via searchsorted+index_select.
-
-    Self-contained to avoid a dependency cycle with dispatchers that route
-    into this op.
-    """
-    n = offsets_left.shape[0] - 1
-    la = offsets_left[1:] - offsets_left[:-1]
-    comb = offsets_left + offsets_right  # cumulative combined offsets
-    p = torch.arange(output_size, device=values_left.device)
-    b = torch.clamp(torch.searchsorted(comb[1:], p, right=True), 0, n - 1)
-    intra = p - comb[b]
-    is_left = intra < la[b]
-    valid = p < comb[-1]
-    safe_left = torch.cat(
-        [values_left, values_left.new_zeros((1,) + values_left.shape[1:])], dim=0
-    )
-    safe_right = torch.cat(
-        [values_right, values_right.new_zeros((1,) + values_right.shape[1:])],
-        dim=0,
-    )
-    src_left = offsets_left[b] + intra
-    src_right = offsets_right[b] + intra - la[b]
-    src_left = torch.where(valid & is_left, src_left, values_left.shape[0])
-    src_right = torch.where(valid & ~is_left, src_right, values_right.shape[0])
-    # An empty side reads as zeros whatever its offsets.
-    if values_left.shape[0] == 0:
-        src_left = torch.zeros_like(src_left)
-    if values_right.shape[0] == 0:
-        src_right = torch.zeros_like(src_right)
-    return safe_left.index_select(0, src_left) + safe_right.index_select(0, src_right)
-
-
-def _concat_2d_jagged_cpu(
-    values_left: torch.Tensor,
-    offsets_left: torch.Tensor,
-    values_right: torch.Tensor,
-    offsets_right: torch.Tensor,
-    output_size: Optional[int] = None,
-) -> torch.Tensor:
-    if output_size is None:
-        output_size = values_left.shape[0] + values_right.shape[0]
-    return _concat_2d_jagged_with_output_size_cpu(
-        values_left,
-        offsets_left,
-        values_right,
-        offsets_right,
-        output_size,
-    )
-
-
-def _split_2d_jagged_cpu(
-    values: torch.Tensor,
-    offsets_left: torch.Tensor,
-    offsets_right: torch.Tensor,
-    seq_len_a: int,
-    seq_len_b: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """CPU fallback: inverse interleave split via searchsorted+index_select.
-
-    Self-contained to avoid a dependency cycle with the dispatcher that routes
-    into this op.
-    """
-    n = offsets_left.shape[0] - 1
-    safe_values = torch.cat([values, values.new_zeros((1,) + values.shape[1:])], dim=0)
-    zero_index = values.shape[0]
-    pa = torch.arange(seq_len_a, device=values.device)
-    valid_left = pa < offsets_left[-1]
-    ba = torch.clamp(torch.searchsorted(offsets_left[1:], pa, right=True), 0, n - 1)
-    left_index = torch.where(valid_left, pa + offsets_right[ba], zero_index)
-    left = safe_values.index_select(0, left_index)
-    pb = torch.arange(seq_len_b, device=values.device)
-    valid_right = pb < offsets_right[-1]
-    bb = torch.clamp(torch.searchsorted(offsets_right[1:], pb, right=True), 0, n - 1)
-    right_index = torch.where(valid_right, pb + offsets_left[bb + 1], zero_index)
-    right = safe_values.index_select(0, right_index)
-    return left, right
-
-
-# Register CPU implementations
-_LIB.impl("concat_2d_jagged", _concat_2d_jagged_cpu, "CompositeExplicitAutograd")
-_LIB.impl("split_2d_jagged", _split_2d_jagged_cpu, "CompositeExplicitAutograd")
+_LIB.impl("concat_2d_jagged", concat_2d_jagged, "CompositeExplicitAutograd")
+_LIB.impl("split_2d_jagged", split_2d_jagged, "CompositeExplicitAutograd")
 
 
 # Fake tensor implementations

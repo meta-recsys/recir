@@ -46,7 +46,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Tuple
 
 # TorchTPU's launch environment has to be set before its runtime loads, so torch
 # must not autoload it.
@@ -106,6 +106,7 @@ from recir.training.compile import (
 from recir.training.compiled_module import RecirCompiledModuleBase
 from recir.training.optim import prime_optimizer_state
 from recir.training.setup import setup_dense_optimizer_and_warmup
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -117,17 +118,128 @@ StepResult = Tuple[torch.Tensor, Dict[str, torch.Tensor]]
 
 @functools.cache
 def _sc() -> Any:
-    """recir's SparseCore pieces (``recir.embedding.torchtpu_sparsecore``,
-    ``sparsecore_train``) on torchrec's SparseCore modules
-    (``torchrec.experimental.torch_tpu``), which are not in Buck: imported on
-    first use, so ``--sparse_backend host`` runs without them."""
+    """recir's SparseCore collection (``recir.embedding.torchtpu_sparsecore``)
+    and torchrec's SparseCore modules (``torchrec.experimental.torch_tpu``),
+    which are not in Buck: imported on first use, so ``--sparse_backend host``
+    runs without them."""
     return argparse.Namespace(
         embeddings=importlib.import_module("recir.embedding.torchtpu_sparsecore"),
-        trainer=importlib.import_module(
-            "recir.examples.dlrmv3.torchtpu.sparsecore_train"
+        dataloader=importlib.import_module(
+            "torchrec.experimental.torch_tpu.datasets.dataloader"
         ),
         utils=importlib.import_module("torchrec.experimental.torch_tpu.modules.utils"),
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class _AlignedFeatureLayout(FeatureLayout):
+    """A layout whose batch rows are a multiple of ``row_multiple``: torchrec's
+    SparseCore preprocessing splits a device's rows evenly over its SparseCores."""
+
+    row_multiple: int = 1
+
+    def dummy_rows(self, real_rows: int) -> int:
+        base = super().dummy_rows(real_rows)
+        rem = (real_rows + base) % self.row_multiple
+        return base + (self.row_multiple - rem) % self.row_multiple
+
+
+def _sc_kjt_for_batch(
+    batch: TokenBudgetBatch, module: DLRMv3TorchTPUTrainModule
+) -> KeyedJaggedTensor:
+    """The batch's ids as one CPU KJT for SparseCore preprocessing, without the
+    token-budget dummy rows."""
+    real_rows = module._real_rows
+    total_rows = int(batch.uih_lengths.shape[0])
+    if (
+        real_rows is not None
+        and 0 < real_rows < total_rows
+        and total_rows == module.layout.rows(real_rows)
+    ):
+        real_lens = batch.uih_lengths[:real_rows]
+        real_tokens = int(real_lens.sum().item())
+        uih, cand = module._kjts(
+            batch.uih_seq[:real_tokens],
+            real_lens,
+            batch.ctx[:real_rows],
+            batch.cand[:real_rows],
+        )
+        return KeyedJaggedTensor.concat([uih, cand])
+    return KeyedJaggedTensor.concat(
+        list(module._kjts(batch.uih_seq, batch.uih_lengths, batch.ctx, batch.cand))
+    )
+
+
+def _preprocess_sc_batch(
+    batch: TokenBudgetBatch, module: DLRMv3TorchTPUTrainModule, sc_ec: Any
+) -> Any:
+    """A CPU batch with its ids preprocessed for the SparseCores, as torchrec's
+    ``SparseCoreBatch``."""
+    sc_inputs = sc_ec.preprocessor(_sc_kjt_for_batch(batch, module))
+    for t in sc_inputs.table_tensors.values():
+        t.lengths = {}
+    return _sc().dataloader.SparseCoreBatch(
+        dense_features=batch, sparse_features=sc_inputs, labels=None
+    )
+
+
+def _sync_torchrec_metrics(
+    metrics: MetricsLogger,
+    mode: str,
+    losses: Optional[torch.Tensor],
+    task_names: List[str],
+) -> Dict[str, float]:
+    """Sync and compute torchrec's metrics without torchmetrics' frozen-dataclass
+    wrap, and log them to TensorBoard."""
+    computed: Dict[str, float] = {}
+    for metric in metrics.all_metrics[mode]:
+        with metric.sync_context(
+            dist_sync_fn=metric.dist_sync_fn,
+            should_sync=metric._to_sync,
+            should_unsync=metric._should_unsync,
+        ):
+            reports = (
+                metric.local_compute()
+                if (metric._my_rank == 0 or metric._compute_on_all_ranks)
+                else []
+            )
+            for report in reports:
+                vals = report.value.detach().cpu().clone()
+                for i, task_name in enumerate(metrics.task_names):
+                    key = f"metric/{report.metric_prefix}{report.name}/{task_name}"
+                    computed[key] = float(vals[i].item())
+    if metrics.tb_logger is not None:
+        step = metrics.global_step[mode]
+        for k, v in computed.items():
+            metrics.tb_logger.add_scalar(f"{mode}/{k}", v, global_step=step)
+        if losses is not None:
+            for i, name in enumerate(task_names):
+                metrics.tb_logger.add_scalar(
+                    f"{mode}/losses/{name}",
+                    float(losses[i].detach().cpu().item()),
+                    global_step=step,
+                )
+    return computed
+
+
+def _sc_prefetch(
+    loader: Iterable[TokenBudgetBatch],
+    module: DLRMv3TorchTPUTrainModule,
+    sc_ec: Any,
+    device: torch.device,
+    max_steps: Optional[int],
+) -> Generator[Any, None, None]:
+    """``loader``'s batches with their ids preprocessed on a background thread
+    (torchrec's ``PrefetchDataLoader``), as ``SparseCoreBatch``es on ``device``."""
+    tuples = ((b, None, _sc_kjt_for_batch(b, module)) for b in loader)
+    dataloader = _sc().dataloader
+    with dataloader.PrefetchDataLoader(
+        tuples, sc_ec.preprocessor, device, max_steps=max_steps, queue_size=3
+    ) as prefetched:
+        for dense, _, sc_inputs in prefetched:
+            yield dataloader.SparseCoreBatch(
+                dense_features=dense, sparse_features=sc_inputs, labels=None
+            )
 
 
 class DLRMv3TorchTPUTrainModule(DlrmV3TrainModule):
@@ -350,7 +462,7 @@ class TorchTPUTrainer:
                     "No SparseCores detected; set NUM_SC_PER_DEVICE or run on TPU"
                 )
             # torchrec's SparseCore preprocessing splits rows evenly over them.
-            self.layout = _sc().trainer._AlignedFeatureLayout(
+            self.layout = _AlignedFeatureLayout(
                 **dataclasses.asdict(self.layout), row_multiple=num_sc
             )
         self.task_names: List[str] = [t.task_name for t in self.hstu.multitask_configs]
@@ -466,7 +578,7 @@ class TorchTPUTrainer:
         )
         sc_mod.update_preprocessing_parameters(
             [
-                _sc().trainer._sc_kjt_for_batch(b, self.module)
+                _sc_kjt_for_batch(b, self.module)
                 for b in (trace_batch, *calibration_batches)
             ]
         )
@@ -496,10 +608,8 @@ class TorchTPUTrainer:
         )
         self.module.train()
         prime_optimizer_state(dense_opt)
-        sc_trace = (
-            _sc()
-            .trainer.preprocess_sc_batch(trace_batch, self.module, sc_mod)
-            .to(self.device)
+        sc_trace = _preprocess_sc_batch(trace_batch, self.module, sc_mod).to(
+            self.device
         )
         os.environ.setdefault("TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", "0")
         runners = compile_step(
@@ -550,9 +660,7 @@ def _log_metrics(
 ) -> Dict[str, float]:
     """Sync and compute ``mode``'s metrics (and log them to TensorBoard)."""
     if trainer.sparsecore:
-        return _sc().trainer.log_torchtpu_metrics(
-            metrics, mode, losses, trainer.task_names
-        )
+        return _sync_torchrec_metrics(metrics, mode, losses, trainer.task_names)
     results = log_metrics(metrics, mode, losses, trainer.task_names)
     return {k: float(v) for k, v in results.items()}
 
@@ -622,12 +730,8 @@ def _evaluate(
 ) -> None:
     num_batches = trainer.cfg.num_eval_batches
     metrics.reset(mode="eval")
-    prefetch = _sc().trainer.DLRMv3PrefetchLoader(
-        loader,
-        trainer.module,
-        step_fn.sc_module,
-        trainer.device,
-        max_steps=num_batches,
+    prefetch = _sc_prefetch(
+        loader, trainer.module, step_fn.sc_module, trainer.device, num_batches
     )
     for i, batch in enumerate(prefetch):
         named = {k: v.cpu() for k, v in step_fn.evaluate(batch).items()}
@@ -650,12 +754,8 @@ def _train_batches(
     """One epoch of batches in the form ``step_fn`` takes."""
     train_dl.sampler.set_epoch(epoch)
     if isinstance(step_fn, SparseCoreStep):
-        return _sc().trainer.DLRMv3PrefetchLoader(
-            train_dl,
-            trainer.module,
-            step_fn.sc_module,
-            trainer.device,
-            max_steps=remaining,
+        return _sc_prefetch(
+            train_dl, trainer.module, step_fn.sc_module, trainer.device, remaining
         )
     return (batch.to(trainer.device) for batch in train_dl)
 
