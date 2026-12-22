@@ -3657,16 +3657,40 @@ def _causal_masked(x, first: int, rows: int, keys: int, first_target, band=None)
         valid = _causal_stage_mask(first, rows, keys, first_target, band=band)
         return jnp.where(valid[None, :, :], x, 0)
     before = jax.lax.broadcasted_iota(jnp.int32, (1, first), 1) < first_target
-    diagonal = _causal_stage_mask(
-        first, rows, keys - first, first_target, key_first=first
-    )
     return jnp.concatenate(
         (
             jnp.where(before[None, :, :], x[:, :, :first], 0),
-            jnp.where(diagonal[None, :, :], x[:, :, first:], 0),
+            _diagonal_masked(
+                x[:, :, first:], first, rows, slice(first, keys), first_target
+            ),
         ),
         axis=-1,
     )
+
+
+def _strip_keys(first: int, keys: int) -> list[tuple[bool, slice]]:
+    """A query strip's keys in parts, as (history, keys). A key before the
+    strip's first row precedes every query of the strip, so it is visible
+    exactly when it precedes the first target: scored against keys zeroed
+    from the first target on, its weight and score gradient are then exactly
+    0 where it is masked, so only the strip's diagonal keys need the mask."""
+    if first == 0:
+        return [(False, slice(0, keys))]
+    return [(True, slice(0, first)), (False, slice(first, keys))]
+
+
+def _diagonal_masked(x, first: int, rows: int, keys: slice, first_target, band=None):
+    """``x``, keys ``keys`` of an ``[H, rows, ...]`` strip, masked as
+    ``_causal_stage_mask``."""
+    valid = _causal_stage_mask(
+        first,
+        rows,
+        keys.stop - keys.start,
+        first_target,
+        key_first=keys.start,
+        band=band,
+    )
+    return jnp.where(valid[None, :, :], x, 0)
 
 
 def _strip_rows(single_block: bool) -> int:
@@ -3833,44 +3857,52 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
 
     def _strip(tiles, first, rows, keys):
         """One query strip of one sequence."""
-        q_tile, k_tile, v_tile, do_tile, band, first_target, dk_acc, dv_acc, grads = (
-            tiles
-        )
+        q_tile, k_tile, v_tile, do_tile, histories, first_target, band = tiles[:7]
+        dk_acc, dv_acc, grads = tiles[7:]
         dq_ref = grads[2]
         q_strip = q_tile[:, first : first + rows, :]
         do_strip = do_tile[:, first : first + rows, :]
-        k_keys, v_keys = k_tile[:, :keys, :], v_tile[:, :keys, :]
-        scores = jax.lax.dot(
-            q_strip,
-            k_keys,
-            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-            preferred_element_type=jnp.float32,
-        )
-        if tanh_silu:
-            h, t, weights = _tanh_silu_scores(scores, 0.5 * alpha)
-        else:
-            scaled_scores = scores * alpha
-            weights = jax.nn.silu(scaled_scores) * inv_n
-        weights = _causal_masked(weights, first, rows, keys, first_target, band=band)
+        k_keys = k_tile[:, :keys, :]
+        weights, ds = [], []
+        for history, part in _strip_keys(first, keys):
+            # History keys come from K and V zeroed from the first target on:
+            # their weights, dP and so dS are then exactly 0 there.
+            part_k, part_v = histories if history else (k_tile, v_tile)
+            scores = jax.lax.dot(
+                q_strip,
+                part_k[:, part, :],
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            dp = jax.lax.dot(
+                do_strip,
+                part_v[:, part, :],
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            if tanh_silu:
+                h, t, part_weights = _tanh_silu_scores(scores, 0.5 * alpha)
+                part_ds = _tanh_silu_ds(dp, h, t)
+            else:
+                scaled_scores = scores * alpha
+                part_weights = jax.nn.silu(scaled_scores) * inv_n
+                part_ds = dp * _silu_grad(scaled_scores) * inv_n
+            if not history or band is not None:
+                part_weights = _diagonal_masked(
+                    part_weights, first, rows, part, first_target, band=band
+                )
+                part_ds = _diagonal_masked(
+                    part_ds, first, rows, part, first_target, band=band
+                )
+            weights.append(cast(Any, part_weights).astype(do_tile.dtype))
+            ds.append(cast(Any, part_ds).astype(q_tile.dtype))
         dv_acc[:, :keys, :] += jax.lax.dot(
-            cast(Any, weights).astype(do_tile.dtype),
+            jnp.concatenate(weights, axis=-1),
             do_strip,
             dimension_numbers=(((1,), (1,)), ((0,), (0,))),
             preferred_element_type=jnp.float32,
         )
-        dp = jax.lax.dot(
-            do_strip,
-            v_keys,
-            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-            preferred_element_type=jnp.float32,
-        )
-        if tanh_silu:
-            ds = _tanh_silu_ds(dp, h, t)
-        else:
-            ds = dp * _silu_grad(scaled_scores) * inv_n
-        ds = cast(
-            Any, _causal_masked(ds, first, rows, keys, first_target, band=band)
-        ).astype(q_tile.dtype)
+        ds = jnp.concatenate(ds, axis=-1)
         dk_acc[:, :keys, :] += jax.lax.dot(
             ds,
             q_strip,
@@ -3900,22 +3932,17 @@ def _jagged_bwd_single_block_kernel(  # noqa: C901
             k_tile = _split_heads(_stage_rows(k_stage_ref, start, end), num_heads)
             v_tile = _split_heads(v_stage_ref[...], num_heads)
             do_tile = _split_heads(_stage_rows(do_stage_ref, start, end), num_heads)
+            histories = tuple(
+                _split_heads(_stage_rows(ref, start, first_target), num_heads)
+                for ref in (k_stage_ref, v_stage_ref)
+            )
             dk_acc, dv_acc = dk_acc_ref.at[index], dv_acc_ref.at[index]
             dk_acc[...] = jnp.zeros(dk_acc.shape, dk_acc.dtype)
             dv_acc[...] = jnp.zeros(dv_acc.shape, dv_acc.dtype)
             band = _band(start, first_target)
             tiles.append(
-                (
-                    q_tile,
-                    k_tile,
-                    v_tile,
-                    do_tile,
-                    band,
-                    first_target,
-                    dk_acc,
-                    dv_acc,
-                    grads,
-                )
+                (q_tile, k_tile, v_tile, do_tile, histories, first_target, band)
+                + (dk_acc, dv_acc, grads)
             )
         # Strip by strip (``_interleave`` was slower here); a sequence's strips
         # add to its dK and dV in strip order.
