@@ -933,6 +933,9 @@ class SparseCoreRowwiseTables:
             input limits.
         grad_scale: multiplies the gradients before the update, as the tpu
             backend's sparse optimizer's ``grad_scale`` does.
+        weight_decay: row-wise Adagrad's L2 weight decay, on the rows with a
+            nonzero gradient (FBGEMM ``EXACT_ROWWISE_ADAGRAD``); recir's ring-shift
+            ``TensorLRRowWiseAdagrad`` decays every row.
     """
 
     def __init__(
@@ -945,6 +948,7 @@ class SparseCoreRowwiseTables:
         max_ids_per_partition: int,
         max_unique_ids_per_partition: int,
         grad_scale: float = 1.0,
+        weight_decay: float = 0.0,
     ) -> None:
         jte_embedding, jte_spec, jte_stacking, jte_utils = _jte()
         self._jte_embedding = jte_embedding
@@ -955,6 +959,7 @@ class SparseCoreRowwiseTables:
         self._eps = eps
         self._lr = lr
         self._grad_scale = grad_scale
+        self._weight_decay = weight_decay
         self._limits = (max_ids_per_partition, max_unique_ids_per_partition)
         # Per stack, with RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE (see
         # `_table_limits`); stacks not in it use `_limits`.
@@ -1946,6 +1951,7 @@ class SparseCoreRowwiseTables:
                 self._eps,
                 rounding_key,
                 table_rows=table_rows,
+                weight_decay=self._weight_decay,
             )
 
         fp16_stacks = {
