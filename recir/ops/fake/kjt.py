@@ -21,10 +21,9 @@ Strategy:
      fresh ``SymInt``-sized output tensors via ``new_dynamic_size()``.
      EBC uses a companion variant that also returns per-feature offsets and
      optional weights. Fixed-stride offset sizes stay shape-derived.
-  2. Replace collection forwards with versions that call the custom op for the
-     KJT split, then call ``nn.Embedding`` or ``embedding_bag`` per feature.
-     These lookup nodes remain visible in the traced graph so HybridParallel
-     can shard them row-wise.
+  2. Split by producer-supplied sizes when available for EC. Otherwise use
+     the custom ops. Native forwards look up each feature separately; TBE
+     supplies grouped lookups in the same feature order.
 
 Usage:
     from recir.ops.fake.kjt import patch_ebc_for_tracing, patch_ec_for_tracing
@@ -42,7 +41,7 @@ EBC contract:
 
 import logging
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -93,6 +92,8 @@ def _register_kjt_split_op() -> None:
         # runtime value from the actual offsets so serving requests with a
         # different batch size split correctly.
         runtime_stride = (offsets.numel() - 1) // num_keys
+        if runtime_stride == 0:
+            return [values.new_empty((0,)) for _ in range(num_keys)]
         per_key_offsets = offsets[::runtime_stride]
         # Citrine C6: batch the data-dependent boundaries into one D2H sync.
         host_offsets: List[int] = (
@@ -258,21 +259,48 @@ def _split_backward(
 def _traceable_ec_forward(
     self: EmbeddingCollection,
     features: KeyedJaggedTensor,
+    *,
+    lookup: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]] | None = None,
 ) -> Dict[str, JaggedTensor]:
-    """Replacement for ``EmbeddingCollection.forward`` that avoids ``to_dict``.
+    """Run native or grouped lookups in EC's table-major feature order."""
+    features = maybe_td_to_kjt(features, None)
+    rows = _split_ec(features)
+    inputs = [rows[key] for keys in self._feature_names for key in keys]
+    ids = [values for values, _ in inputs]
+    if lookup is None:
+        tables = (
+            table
+            for table, keys in zip(
+                self.embeddings.values(), self._feature_names, strict=True
+            )
+            for _ in keys
+        )
+        results = [table(input=x) for table, x in zip(tables, ids, strict=True)]
+    else:
+        results = lookup(ids)
+    names = (n for table in self.embedding_names_by_table() for n in table)
+    return {
+        name: JaggedTensor(
+            values=result.float(),
+            lengths=lengths,
+            weights=values if self.need_indices() else None,
+        )
+        for name, (values, lengths), result in zip(names, inputs, results, strict=True)
+    }
 
-    Mirrors the original's iteration order and output contract:
-    table-major over ``self.embeddings``, per-table iterating over
-    ``_feature_names[i]`` and ``_embedding_names_by_table[i]`` in lockstep.
-    Output dict is keyed by ``embedding_name`` (same as the original).
 
-    KJT split goes through ``recir_torchrec::kjt_split_per_feature`` (with
-    a SymInt fake kernel); per-feature ``nn.Embedding`` calls produce
-    ``aten.embedding`` nodes visible to the tracer.
-    """
+def _split_ec(
+    features: KeyedJaggedTensor,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     assert not features.variable_stride_per_key(), (
         "variable_stride_per_key KJTs are not supported by the traceable EC forward"
     )
+    # Preserve producer-supplied size relationships such as DLRMv3's token budget.
+    if features.length_per_key_or_none() is not None:
+        return {
+            key: (jt.values(), jt.lengths())
+            for key, jt in features.to_dict(compute_offsets=False).items()
+        }
     keys: List[str] = features.keys()
     num_keys: int = len(keys)
     flat_lengths: torch.Tensor = features.lengths()
@@ -296,20 +324,7 @@ def _traceable_ec_forward(
         )
     )
 
-    key_to_idx: Dict[str, int] = {k: i for i, k in enumerate(keys)}
-
-    out: Dict[str, JaggedTensor] = {}
-    for table_idx, emb_module in enumerate(self.embeddings.values()):
-        feature_names: List[str] = self._feature_names[table_idx]
-        embedding_names: List[str] = self._embedding_names_by_table[table_idx]
-        for j, emb_name in enumerate(embedding_names):
-            feat_name = feature_names[j]
-            kjt_idx = key_to_idx[feat_name]
-            indices = per_key_indices[kjt_idx]
-            lookup = emb_module(indices)
-            feat_lengths = per_key_lengths[kjt_idx]
-            out[emb_name] = JaggedTensor(values=lookup, lengths=feat_lengths)
-    return out
+    return {key: (per_key_indices[i], per_key_lengths[i]) for i, key in enumerate(keys)}
 
 
 # Per key: its IDs, its bag offsets and, for a weighted collection, its weights.

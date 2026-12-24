@@ -36,7 +36,9 @@ from recir.region_transforms.sparse_collectives import (
     route_table_wise_jagged,
     route_table_wise_rows,
 )
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.tensor import DeviceMesh
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 
 # Placeholder dim used for example inputs to ``make_fx(tracing_mode="symbolic")``
@@ -454,9 +456,21 @@ def _trace_and_inline_subgraph(
     """Trace *decomp_fn* via ``make_fx(symbolic)``, inline the sub-graph
     into *gm* before *target_node*, and replace *target_node* with the
     inlined output."""
-    subgraph_gm = make_fx(decomp_fn, tracing_mode="symbolic")(*example_inputs)
+    # Equal example sizes do not imply equal runtime sizes. In particular,
+    # the ID count must not share a symbol with the number of table rows.
+    with FakeTensorMode(
+        shape_env=ShapeEnv(duck_shape=False), allow_fallback_kernels=False
+    ):
+        subgraph_gm = make_fx(decomp_fn, tracing_mode="symbolic")(*example_inputs)
     placeholders = [n for n in subgraph_gm.graph.nodes if n.op == "placeholder"]
     val_map: Dict[fx.Node, fx.Node] = dict(zip(placeholders, input_nodes))
+    # Tracing reshape with contiguous examples emits a view, but the outer
+    # graph can supply a strided input (e.g. an expanded embedding gradient).
+    for node in subgraph_gm.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.view.default
+    ):
+        if node.args[0] in val_map:
+            node.target = torch.ops.aten.reshape.default
 
     pre_existing = set(gm.graph.nodes)
     with gm.graph.inserting_before(target_node):
@@ -507,16 +521,6 @@ _EMBEDDING_BAG_OPS: Tuple[torch._ops.OpOverload, ...] = (
 )
 
 
-def _is_mpzch_remap(node: fx.Node) -> bool:
-    """Whether ``node`` calls ``recir::mpzch_remap``, matched by name so the
-    native transform does not depend on the op's TorchRec library."""
-    target = node.target
-    return (
-        isinstance(target, torch._ops.OpOverload)
-        and target.name() == "recir::mpzch_remap"
-    )
-
-
 def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
     # This transform does not rebuild MPZCH modules for each rank's rows, and
     # on several ranks each rank would remap its own IDs on its own state.
@@ -531,14 +535,13 @@ def _raise_on_mpzch_remaps(gm: fx.GraphModule) -> None:
         )
 
 
-def _embedding_bag_mode(node: fx.Node, *, allow_weights: bool = False) -> int:
-    """Validate the shared native/TBE pooling contract and return its mode.
-    Only the TBE transform pools weighted lookups."""
+def _embedding_bag_mode(node: fx.Node) -> int:
+    """Validate the native pooling contract and return its mode."""
     has_weights = _node_argument(node, 6, "per_sample_weights", None) is not None
     unsupported = (
         (_node_argument(node, 3, "scale_grad_by_freq", False), "frequency scaling"),
         (_node_argument(node, 5, "sparse", False), "sparse gradients"),
-        (has_weights and not allow_weights, "weights"),
+        (has_weights, "weights"),
         (
             not _node_argument(node, 7, "include_last_offset", False),
             "offsets without a final offset",

@@ -27,24 +27,17 @@ from torch.distributed.tensor import DeviceMesh
 
 def route_row_wise_indices_grouped(
     *route_inputs: torch.Tensor,
-    feature_count: int,
     num_embeddings: tuple[int, ...],
     group_name: str,
     world_size: int,
-    use_index_dedup: bool,
     segments_per_feature: int,
 ) -> tuple[
     tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]
 ]:
     """Route a TBE feature group with one counts and one indices all-to-all."""
-    expected_input_count = feature_count + (2 if use_index_dedup else 0)
-    if len(route_inputs) != expected_input_count:
-        raise ValueError(
-            "Sparse routing inputs do not match features and hash metadata."
-        )
+    feature_count = len(num_embeddings)
     feature_indices = route_inputs[:feature_count]
-    if feature_count != len(num_embeddings):
-        raise ValueError("Feature and table cardinality counts must match.")
+    dedup = route_inputs[feature_count:]
 
     feature_lengths = torch.stack(
         tuple(
@@ -61,9 +54,9 @@ def route_row_wise_indices_grouped(
     packed_indices = torch.cat(
         tuple(indices.reshape(-1) for indices in feature_indices)
     )
-    if use_index_dedup:
-        hash_size_cumsum = route_inputs[feature_count]
-        hash_size_offset = route_inputs[feature_count + 1]
+    reverse: tuple[torch.Tensor, ...] = ()
+    if dedup:
+        hash_size_cumsum, hash_size_offset = dedup
         dedup_lengths, unique_indices, reverse_indices = (
             torch.ops.recir.dedup_sparse_features(
                 packed_lengths,
@@ -73,14 +66,8 @@ def route_row_wise_indices_grouped(
             )
         )
         packed_lengths = dedup_lengths.reshape(packed_lengths.shape)
-        reverse_indices = reverse_indices.reshape(packed_indices.shape)
+        reverse = (reverse_indices.reshape(packed_indices.shape),)
         packed_indices = unique_indices
-    else:
-        reverse_indices = torch.arange(
-            packed_indices.shape[0],
-            dtype=torch.int64,
-            device=packed_indices.device,
-        )
     block_sizes = torch.stack(
         tuple(
             packed_indices.new_full((), row_wise_block_rows(rows, world_size))
@@ -158,7 +145,7 @@ def route_row_wise_indices_grouped(
             received_lengths,
             feature_major_lengths,
             cpu_splits,
-            reverse_indices,
+            *reverse,
         ),
         (
             bucketized_lengths,
@@ -166,7 +153,7 @@ def route_row_wise_indices_grouped(
             bucketized_indices,
             bucketize_permute,
             unbucketize_permute,
-            reverse_indices,
+            *reverse,
         ),
         (
             pending_received_indices,
@@ -566,18 +553,18 @@ def return_row_wise_embeddings_grouped(
 def route_row_wise_gradients_grouped(
     gradients: torch.Tensor,
     bucketize_permute: torch.Tensor,
-    reverse_indices: torch.Tensor,
     receive_recat: torch.Tensor,
     received_lengths: torch.Tensor,
     cpu_splits: torch.Tensor,
+    reverse_indices: torch.Tensor | None = None,
+    *,
     group_name: str,
     world_size: int,
-    use_index_dedup: bool,
 ) -> torch.Tensor:
     """Route packed feature gradients using grouped forward metadata."""
     input_splits, output_splits = split_lists(cpu_splits, world_size)
     embedding_dim = gradients.shape[1]
-    if use_index_dedup:
+    if reverse_indices is not None:
         unique_gradients = gradients.new_zeros(
             (bucketize_permute.shape[0], embedding_dim)
         )

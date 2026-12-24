@@ -266,6 +266,8 @@ class LocalTBEGroup(torch.nn.Module):
         cache_algorithm: CacheAlgorithm | str | None = None,
     ) -> None:
         super().__init__()
+        if learning_rate_tensor is not None:
+            self.validate_learning_rate_tensor(learning_rate_tensor)
         resolved_pooling_mode = _pooling_mode(pooling_mode)
         if pooling_mode != "none" and segments_per_feature != 1:
             raise ValueError(
@@ -353,13 +355,6 @@ class LocalTBEGroup(torch.nn.Module):
                 table_names=list(self.table_names),
             )
         )
-        if learning_rate_tensor is not None:
-            if learning_rate_tensor.device.type != "cpu":
-                raise ValueError("TBE learning-rate tensor must be on CPU.")
-            if learning_rate_tensor.dtype != torch.float32:
-                raise ValueError("TBE learning-rate tensor must use torch.float32.")
-            if learning_rate_tensor.dim() != 0:
-                raise ValueError("TBE learning-rate tensor must be zero-dimensional.")
         runtime_learning_rate = (
             self.tbe.learning_rate_tensor
             if learning_rate_tensor is None
@@ -382,6 +377,16 @@ class LocalTBEGroup(torch.nn.Module):
         self._recir_handle: int = register_tbe_group(self)
         self._cache_dirty: bool = False
         self._register_cache_state_dict_hooks()
+
+    @staticmethod
+    def validate_learning_rate_tensor(lr: torch.Tensor) -> None:
+        """Check a runtime learning rate before allocating or sharding tables."""
+        if lr.device.type != "cpu":
+            raise ValueError("TBE learning-rate tensor must be on CPU.")
+        if lr.dtype != torch.float32:
+            raise ValueError("TBE learning-rate tensor must use torch.float32.")
+        if lr.dim() != 0:
+            raise ValueError("TBE learning-rate tensor must be zero-dimensional.")
 
     def _caches_rows(self) -> bool:
         return bool(self.tbe.get_buffer("lxu_cache_weights").numel())

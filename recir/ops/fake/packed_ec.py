@@ -16,16 +16,14 @@ rows it trains on.
 
 A traced input KJT must carry its per-key sizes (``length_per_key``): each
 feature's reverse indices are split by them, so they keep the sizes of the
-caller's IDs. A region transform re-traces its forward root on inputs rebuilt
-through pytree, which drops a KJT's per-key sizes. The TBE transform's
-``forward_root_fqn`` must therefore name the module that builds the KJT, or one
-above it.
+caller's IDs.
 """
 
 from __future__ import annotations
 
 import logging
 import types
+from collections.abc import Callable, Sequence
 from functools import partial
 from typing import cast
 
@@ -42,28 +40,45 @@ logger: logging.Logger = logging.getLogger(__name__)
 _PACKED_PATCHED: str = "_recir_packed_patched"
 
 
+def packed_output_dtype(collection: EmbeddingCollection) -> torch.dtype | None:
+    """Return the packed dtype only while the original RecIR forward is bound."""
+    forward = collection.forward
+    if type(forward) is not types.MethodType or forward.__self__ is not collection:
+        return None
+    fn = forward.__func__
+    if (
+        type(fn) is not partial
+        or fn.func is not _packed_ec_forward
+        or fn.args
+        or fn.keywords.keys() != {"output_dtype"}
+    ):
+        return None
+    dtype = fn.keywords["output_dtype"]
+    return dtype if isinstance(dtype, torch.dtype) else None
+
+
 def _packed_ec_forward(
-    self: EmbeddingCollection,
+    collection: EmbeddingCollection,
     features: KeyedJaggedTensor,
     *,
     output_dtype: torch.dtype,
+    lookup: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]] | None = None,
 ) -> dict[str, JaggedTensor]:
+    """``lookup`` maps unique IDs to uncast rows in table registration order."""
     # Without per-key sizes, each feature's IDs, and so its reverse indices, get
     # sizes untied from the input's.
     if is_fake(features.values()) and features._length_per_key is None:
         raise ValueError(
-            "A traced packed EC needs its input KJT's per-key sizes "
-            "(`length_per_key`). Under the TBE transform, set `forward_root_fqn` "
-            "to the module that builds the KJT or one above it: the region "
-            "re-trace rebuilds the root's input KJTs through pytree, which drops "
-            "them."
+            "A traced packed EC needs its input KJT's per-key sizes (`length_per_key`)."
         )
     jt_dict = features.to_dict()
     tables = []
+    unique_ids = []
+    embeddings = collection.embeddings.values()
     # Every table is deduplicated before the first lookup: the TBE transform
     # groups the tables' lookups and needs all of a group's IDs before its first.
-    for table_index, embedding in enumerate(self.embeddings.values()):
-        jts = [jt_dict[name] for name in self._feature_names[table_index]]
+    for table_index, embedding in enumerate(embeddings):
+        jts = [jt_dict[name] for name in collection._feature_names[table_index]]
         ids = torch.cat([jt.values() for jt in jts])
         rows = cast(nn.Embedding, embedding).num_embeddings
         # One feature spanning the table: hash sizes [0, rows], offsets [0, 1].
@@ -80,18 +95,24 @@ def _packed_ec_forward(
         # Split by the KJT's own per-key sizes, so each feature's reverse indices
         # keep the size symbol its IDs have.
         reverse_per_feature = reverse.split([jt.values().shape[0] for jt in jts])
-        tables.append((embedding, jts, unique, reverse_per_feature))
+        unique_ids.append(unique)
+        tables.append((jts, reverse_per_feature))
+    results = (
+        lookup(unique_ids)
+        if lookup is not None
+        else (embedding(ids) for embedding, ids in zip(embeddings, unique_ids))
+    )
     out: dict[str, JaggedTensor] = {}
-    for names, (embedding, jts, unique, reverse_per_feature) in zip(
-        self._embedding_names_by_table, tables
+    for names, (jts, reverse_per_feature), result in zip(
+        collection._embedding_names_by_table, tables, results, strict=True
     ):
-        packed = embedding(unique).to(output_dtype)
+        packed = result.to(output_dtype)
         for name, jt, reverse in zip(names, jts, reverse_per_feature):
             out[name] = JaggedTensor.from_packed_values(
                 packed,
                 reverse,
                 lengths=jt.lengths(),
-                weights=jt.values() if self._need_indices else None,
+                weights=jt.values() if collection._need_indices else None,
             )
     return out
 
@@ -103,8 +124,7 @@ def patch_ec_for_packed_tracing(model: nn.Module, output_dtype: torch.dtype) -> 
 
     ``recir::dedup_sparse_features`` deduplicates each table's IDs; its fake
     kernel gives the unique count an unbacked size. A traced input KJT must carry
-    its per-key sizes, which constrains the TBE transform's forward root (see the
-    module docstring).
+    its per-key sizes to split the reverse indices.
 
     The packed forward replaces a ``patch_ec_for_tracing`` forward and is kept
     by a later ``patch_ec_for_tracing``; a collection is packed at most once.

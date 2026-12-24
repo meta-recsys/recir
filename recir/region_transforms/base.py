@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Any, Optional, Sequence
 
 import torch
@@ -22,8 +24,9 @@ class RegionTransform:
 
     Subclasses override one or more optional hooks:
 
-    * :meth:`prepare_after_shard` - mutate rank-local module or optimizer state
-      after parameter sharding and before the inner/outer graph traces.
+    * :meth:`validate_optimizers` - check the sparse training transform's
+      optimizer contract before parameter sharding.
+    * :meth:`prepare_after_shard` - optionally scope local bindings to the joint trace.
     * :meth:`transform_inputs` — Python pre-step that wraps the forward
       with input-side ops (e.g. padding).
     * :meth:`transform_graph` — In-place rewrite of the inner-traced
@@ -37,17 +40,21 @@ class RegionTransform:
       ``_local_scalar_dense`` which crash under fake-mode dispatch).
     """
 
+    def validate_optimizers(self, optimizers: Sequence[torch.optim.Optimizer]) -> None:
+        """Check optimizer ownership before sharding can replace parameters."""
+        return
+
     def prepare_after_shard(
         self,
         module: nn.Module,
         optimizers: Sequence[torch.optim.Optimizer],
-    ) -> None:
-        """Prepare rank-local state after sharding and before graph tracing.
+    ) -> AbstractContextManager[Callable[[fx.GraphModule], None]] | None:
+        """Prepare local state, optionally returning a scope for the joint trace.
 
-        Implementations may migrate optimizer ownership, but must not change
-        the module call topology captured during region discovery.
+        Enter the scope before tracing any forward regions. Its callback checks
+        the joint graph before the scope commits the bindings.
         """
-        return
+        return None
 
     def transform_inputs(
         self,

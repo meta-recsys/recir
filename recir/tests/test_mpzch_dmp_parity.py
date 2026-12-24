@@ -32,6 +32,7 @@ from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
 from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
 from recir.compiler.runtime import COMPILED_OBJECT_KEY
 from recir.ops.fake.managed_collision import patch_mc_ebc_for_tracing
+from recir.region_transforms import core
 from recir.training.compile import (
     compile_hdp_step,
     RecirCompileSpec,
@@ -282,7 +283,12 @@ def _train_recir(
         foreach=True,
     )
     clock = _Clock()
-    with patch.object(hash_mc_evictions, "time", clock):
+    with (
+        patch.object(hash_mc_evictions, "time", clock),
+        patch.object(
+            core, "make_fx", side_effect=AssertionError("Unexpected inner trace")
+        ),
+    ):
         runner = compile_hdp_step(
             model,
             dense_opt,

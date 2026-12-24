@@ -98,16 +98,14 @@ class RecirMode(Enum):
 
 @dataclass(frozen=True)
 class TBESparseConfig:
-    """Configuration for TBE-backed sparse embedding lowering."""
+    """Capture each supported TorchRec collection once with the training step.
+
+    Unsupported collection forwards fail before sharding. A failed joint trace
+    restores bindings but does not undo sharding; retry on a fresh model.
+    """
 
     use_index_dedup: bool = True
     use_separate_process_group: bool = False
-    # Called module re-traced around the embedding lookups ("" = whole model);
-    # None keeps the default, the deepest module that owns every TBE table. The
-    # re-trace rebuilds the root's input KJTs through pytree, which drops their
-    # `length_per_key`; a packed EC (`recir.ops.fake.packed_ec`) needs it, so
-    # name the module that builds the KJT, or one above it.
-    forward_root_fqn: Optional[str] = None
 
 
 @dataclass
@@ -484,7 +482,6 @@ def compile_hdp_step(
                 process_group=spec.tbe_process_group,
                 embedding_plan=spec.embedding_plan,
                 use_index_dedup=tbe_sparse_config.use_index_dedup,
-                forward_root_fqn=tbe_sparse_config.forward_root_fqn,
             )
 
         sparse_transform_factory = _tbe_sparse_transform_factory
