@@ -13,7 +13,7 @@ import logging
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import partial, wraps
+from functools import wraps
 from typing import (
     Any,
     Callable,
@@ -51,23 +51,17 @@ from recir.compiler.tracing import (
     _get_trace_ctx,
     _GraphSpec,
     _local_compile,
-    _make_hybrid_sparse_transform,
     _make_trace_input_transform,
-    _prepare_transforms_after_shard,
-    _relative_parametrize_kwargs,
+    _prepare_data_parallel_trace,
     _tag_batch_inputs,
     _to_caller_flattened_graph_module,
     _trace_graphs,
     _trace_record,
+    _trace_sharded_step,
     _TraceContext,
     _TraceResult,
 )
-from recir.distributed.data_parallel import (
-    collectives_insertion,
-    DataParallelStyle,
-    gradients_tagging,
-    parametrize_params,
-)
+from recir.distributed.data_parallel import gradients_tagging
 from recir.distributed.parallel_mode import (
     DataParallel,
     GSPMDParallel,
@@ -81,10 +75,9 @@ from recir.observability.stages import AssemblyStage
 from recir.ops.decompositions import DEDUP_TARGETS
 from recir.passes.pass_registry import default_registry as default_pass_registry
 from recir.pipeline import build_pipeline, PipelineConfig
-from recir.region_transforms import RegatherTransform, RegionTransform
+from recir.region_transforms import RegionTransform
 from torch import fx
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -178,13 +171,8 @@ def _compile_and_transform(
     _tensor_attr_holders: Sequence[Any] = (),
     **kwargs: Any,
 ) -> _CompiledResult:
-    if region_transforms:
-        for transform in region_transforms:
-            bind = getattr(transform, "bind_signature", None)
-            if bind is not None:
-                bind(func)
-
     if isinstance(parallel_mode, GSPMDParallel):
+        _bind_transform_signatures(region_transforms or (), func)
         result = _compile_gspmd(
             func,
             parallel_mode,
@@ -778,7 +766,7 @@ def _compile_via_backend(
     )
 
 
-def _compile_data_parallel_v2(  # noqa: C901 -- legacy orchestration kept cohesive
+def _compile_data_parallel_v2(
     func: Callable[..., Any],
     parallel_mode: Union[DataParallel, HybridParallel],
     *args: Any,
@@ -786,194 +774,21 @@ def _compile_data_parallel_v2(  # noqa: C901 -- legacy orchestration kept cohesi
     _tensor_attr_holders: Sequence[Any] = (),
     **kwargs: Any,
 ) -> _CompiledResult:
-    """Compile with autograd-based collective insertion (no DTensor partition).
-
-    Handles both ``DataParallel`` (dense-only) and ``HybridParallel``
-    (dense + embedding sharding) v2 paths.
-
-    Caller-supplied ``region_transforms`` (e.g. activation checkpointing via
-    :class:`RecomputeTransform`) are appended to the path-internal transforms
-    (``RegatherTransform`` for FULLY_SHARD, ``SparseEmbeddingTransform`` for
-    HybridParallel).  All transforms share a single discovery +
-    ``_apply_region_transforms`` pass.
-    """
-    # Extract mesh and DP style from the parallel mode.
-    if isinstance(parallel_mode, HybridParallel):
-        mesh = parallel_mode.mesh
-        dp_style = parallel_mode.dense_style
-    else:
-        mesh = parallel_mode.device_mesh
-        dp_style = parallel_mode.parallel_style
-    world_size: int = parallel_mode.num_ranks
-
-    # 1. Pre-extract mod and ALL Optimizer instances (need originals
-    #    for pre-trace sharding; multi-opt setups partition params into
-    #    sparse + dense buckets and pass two opts).
-    mod: Optional[nn.Module] = None
-    opts: List[torch.optim.Optimizer] = []
-    for arg in pytree.arg_tree_leaves(*args, **kwargs):
-        if isinstance(arg, nn.Module):
-            mod = arg
-        if isinstance(arg, torch.optim.Optimizer):
-            opts.append(arg)
-    assert mod is not None
-    _mod: nn.Module = mod
-
-    # 2. Resolve embedding param FQNs from the plan (HybridParallel only).
-    embedding_param_fqns: Optional[set[str]] = None
-    if isinstance(parallel_mode, HybridParallel):
-        fqns = parallel_mode.embedding_plan.param_fqns
-        embedding_param_fqns = fqns if fqns else None
-
-    # 3. Build transforms list (RegatherTransform for FULLY_SHARD + caller
-    #    region_transforms).  Embedding params are excluded from the regather
-    #    so that the post-compile sparse-embedding rewrite owns them.
-    transforms: list[RegionTransform] = []
-    regather_transform: Optional[RegatherTransform] = None
-    if dp_style == DataParallelStyle.FULLY_SHARD:
-        regather_transform = RegatherTransform(
-            skip_param_fqns=embedding_param_fqns,
-            forward_root_fqns=(
-                parallel_mode.dense_fsdp_module_fqns
-                if isinstance(parallel_mode, HybridParallel)
-                else None
-            ),
-        )
-        transforms.append(regather_transform)
-    if isinstance(parallel_mode, HybridParallel) and embedding_param_fqns:
-        transforms.append(
-            _make_hybrid_sparse_transform(parallel_mode, embedding_param_fqns, _mod)
-        )
-    # Internal transforms whose ``finalize_compiled_graph`` must be invoked
-    # by this path (the caller-supplied ``region_transforms`` are finalized
-    # by ``_compile_and_transform``).
-    internal_transforms: list[RegionTransform] = list(transforms)
-    _bind_transform_signatures(internal_transforms, func)
-    if region_transforms:
-        transforms.extend(region_transforms)
-
-    # 4. Extract params_and_buffers.  Critical for correctness: shard_params
-    #    mutates _mod by FQN, and embedding indices into this dict must map
-    #    to placeholder positions in the traced graph (which uses the
-    #    post-shard params ordering).
-    params_and_buffers: Dict[str, Any] = {
-        **dict(_mod.named_parameters(remove_duplicate=False)),
-        **dict(_mod.named_buffers(remove_duplicate=False)),
-    }
-    parameter_fqns = set(dict(_mod.named_parameters(remove_duplicate=False)))
-
-    # 5. Set up external fake mode for tracing.
-    #    HybridParallel only: a ShapeEnv is attached so custom ops with
-    #    data-dependent output shapes (``recir_torchrec::kjt_split_per_feature``,
-    #    ``recir_preproc::mot_preprocessor_forward``) can mint fresh SymInts via
-    #    ``torch.library.get_ctx().new_dynamic_size()`` from their fake kernels.
-    #    Without a ShapeEnv those calls raise ``DynamicOutputShapeException``.
-    fake_mode: FakeTensorMode = FakeTensorMode(
-        allow_non_fake_inputs=True,
-        shape_env=ShapeEnv() if isinstance(parallel_mode, HybridParallel) else None,
-    )
-
-    # Convert every input through the shared FakeTensorMode and resize it when
-    # one process owns multiple devices. HybridParallel currently has one
-    # process per GPU, so its ratio is 1: no resize occurs, but this call still
-    # keeps input_batch_dim symbolic for candidate/jagged inputs.
-    input_transform = _make_trace_input_transform(
-        parallel_mode.input_batch_dim,
-        ratio=1 / (world_size // parallel_mode.num_processes),
-        fake_mode=fake_mode,
-        dynamic_batch_dim=isinstance(parallel_mode, HybridParallel),
-    )
-    args = pytree.tree_map_only(torch.Tensor, input_transform, args)
-    kwargs = pytree.tree_map_only(torch.Tensor, input_transform, kwargs)
-    discovery = _discover_for_region_transforms(
-        transforms, func, args, kwargs, mod=_mod, fake_mode=fake_mode
-    )
-
-    # 6. Shard params on the module and optimizer states.
-    #    shard_params mutates both the dict and the module in-place.
-    #    It also updates each opt's state + param_groups so that
-    #    parameter -> state mappings remain valid after sparse Parameter
-    #    identity swaps.
-    sharded_parameter_fqns = parallel_mode.shard_params(_mod, params_and_buffers, opts)
-    dense_sharded_param_fqns: Optional[set[str]] = None
-    replicated_param_fqns: set[str] = set()
-    if (
-        isinstance(parallel_mode, (DataParallel, HybridParallel))
-        and dp_style == DataParallelStyle.FULLY_SHARD
-    ):
-        dense_sharded_param_fqns = (parameter_fqns & sharded_parameter_fqns) - set(
-            embedding_param_fqns or ()
-        )
-        replicated_param_fqns = parameter_fqns - sharded_parameter_fqns
-        if regather_transform is not None:
-            regather_transform.skip_param_fqns.update(replicated_param_fqns)
-    _prepare_transforms_after_shard(transforms, _mod, opts)
-
-    # 7. Apply region transforms AFTER sharding, with parametrization.
-    #    The traced forward includes allgather ops from collectives_insertion
-    #    so each per-parameter region encompasses allgather + chain + compute.
-    #    Embedding params (if any) are excluded from collectives — they use
-    #    AllToAll (inserted in step 9), not allgather.
-    collectives_fn = collectives_insertion(dp_style, mesh)
-    parametrize_kwargs: Dict[str, Any] = {}
-    if dense_sharded_param_fqns is not None:
-        parametrize_kwargs["include_param_fqns"] = dense_sharded_param_fqns
-    elif embedding_param_fqns:
-        parametrize_kwargs["exclude_param_fqns"] = embedding_param_fqns
-    with ExitStack() as region_stack:
-        _enter_region_transform_contexts(
-            region_stack,
-            transforms,
-            discovery,
-            fake_mode,
-            parametrize_cm_factory=lambda root_fqn, root_mod: partial(
-                parametrize_params,
-                root_mod,
-                collectives_fn,
-                **_relative_parametrize_kwargs(root_fqn, parametrize_kwargs),
-            ),
-        )
-
-        # 8. Set up parametrize fns and trace via _local_compile.
-        #    Region transform context managers scope the rewritten forwards
-        #    to this block — originals are restored when the ExitStack exits.
-        #
-        #    Whether the OUTER trace must parametrize the dense params with
-        #    ``collectives_fn`` depends on the dense style, NOT merely on
-        #    whether region transforms exist:
-        #      * FULLY_SHARD always adds ``RegatherTransform``, which bakes the
-        #        dense allgather collectives into its ``gm_fwd``; re-applying
-        #        ``collectives_fn`` here would double-allgather, so pass [].
-        #      * REPLICATE has NO dense region transform (HybridParallel only
-        #        adds the embedding-scoped ``SparseEmbeddingTransform``), so the
-        #        dense-grad all_reduce must be inserted by parametrizing dense
-        #        params in the outer trace. Embedding params are excluded so
-        #        they keep their all_to_all path (``None`` when no embeddings).
-        if dp_style == DataParallelStyle.FULLY_SHARD:
-            _outer_parametrize_fns: List[Callable[[torch.Tensor], torch.Tensor]] = []
-            _outer_exclude_fqns: Optional[set[str]] = None
-        else:
-            _outer_parametrize_fns = [collectives_fn]
-            _outer_exclude_fqns = embedding_param_fqns
-        if replicated_param_fqns:
-            region_stack.enter_context(
-                parametrize_params(
-                    _mod,
-                    collectives_insertion(DataParallelStyle.REPLICATE, mesh),
-                    include_param_fqns=replicated_param_fqns,
-                )
-            )
-        local_result = _local_compile(
+    """Use the same sharding and joint trace as the explicit backend path."""
+    prepared = _prepare_data_parallel_trace(
+        _GraphSpec(
             func,
-            *args,
-            fake_mode=fake_mode,
-            _parametrize_fns=_outer_parametrize_fns,
-            _exclude_param_fqns=_outer_exclude_fqns,
-            _tensor_attr_holders=_tensor_attr_holders,
-            **kwargs,
+            args,
+            parallel_mode,
+            kwargs=kwargs,
+            region_transforms=region_transforms or (),
+            tensor_attr_holders=_tensor_attr_holders,
         )
-
-    # 9. Finalize.
+    )
+    sharded = parallel_mode.shard_params(
+        prepared.mod, prepared.params_and_buffers, prepared.optimizers
+    )
+    local_result = _trace_sharded_step(prepared, sharded)
     result = _finalize_graph(
         local_result.gm,
         local_result.mod,
@@ -982,7 +797,7 @@ def _compile_data_parallel_v2(  # noqa: C901 -- legacy orchestration kept cohesi
         local_result.named_states,
         parallel_mode.input_batch_dim,
     )
-    result.internal_transforms = internal_transforms
+    result.internal_transforms = prepared.internal_transforms
     return result
 
 

@@ -348,6 +348,19 @@ class PatchEcForTracingTest(unittest.TestCase):
                 f"lengths mismatch for feature {key}",
             )
 
+    def test_unpooled_outputs_keep_indices_and_fp32_values(self) -> None:
+        ec = EmbeddingCollection(
+            tables=[EmbeddingConfig(name="t", num_embeddings=16, embedding_dim=4)],
+            need_indices=True,
+        ).half()
+        features = _make_kjt(keys=["t"], per_key_lengths=[[2, 0, 1]], vocab_size=16)
+        expected = ec(features)["t"]
+        patch_ec_for_tracing(ec)
+        actual = ec(features)["t"]
+        torch.testing.assert_close(actual.values(), expected.values())
+        torch.testing.assert_close(actual.weights(), features.values())
+        torch.testing.assert_close(actual.lengths(), features.lengths())
+
     def test_patch_is_idempotent(self) -> None:
         """Calling patch_ec_for_tracing twice does not double-patch."""
         ec = _make_ec(table_to_features={"t": ["f"]})

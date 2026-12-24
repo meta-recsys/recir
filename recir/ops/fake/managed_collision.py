@@ -18,8 +18,8 @@ opt-in random numbers and reserved slots follow TorchRec at run time.
 
 ``patch_mc_ebc_for_tracing`` makes MC-EBCs traceable as ``recir.ops.fake.kjt``
 makes EBCs traceable: it remaps every MPZCH table's IDs with the op, then looks
-them up as the EBC does. The TBE transform replaces those remaps with its
-groups' own, which run ``remap_rows`` on the modules that
+them up as the EBC does. TBE training binds the collection directly to its
+local groups, which call ``remap_rows`` on the modules that
 ``localize_mpzch_table`` rebuilds for each rank's rows.
 """
 
@@ -187,9 +187,14 @@ def mpzch_table_fqns(module: nn.Module) -> list[str]:
 
 @torch.no_grad()
 def localize_mpzch_table(
-    module: nn.Module, fqn: str, rows: range, device: torch.device, world_size: int
+    mc_ebc: ManagedCollisionEmbeddingBagCollection,
+    table: str,
+    fqn: str,
+    rows: range,
+    device: torch.device,
+    world_size: int,
 ) -> LocalMPZCHTable:
-    """Rebuild the MPZCH module of table ``fqn`` under ``module`` for ``rows``,
+    """Rebuild the MPZCH module of table ``fqn`` under ``mc_ebc`` for ``rows``,
     one rank's row block of the table on ``world_size`` ranks, as DMP's sharded
     MC-EBC rebuilds it: the module offsets its rows by the block's first row,
     lives on ``device`` and starts from the block's slice of this rank's
@@ -200,7 +205,6 @@ def localize_mpzch_table(
     it, which needs ``input_hash_size=0`` and a bucket count that the ranks
     divide, and unless the table has an ``init_fn`` to reset evicted rows with.
     """
-    ((mc_ebc, table),) = [(m, t) for f, m, t in _mpzch_tables(module) if f == fqn]
     modules = mc_ebc._managed_collision_collection._managed_collision_modules
     old = cast(HashZchManagedCollisionModule, modules[table])
     # With an input hash size, TorchRec buckets IDs by blocks of that range.

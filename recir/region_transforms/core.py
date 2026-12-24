@@ -169,8 +169,6 @@ def _build_leaf_apply(orig_fn: Any) -> Any:
         def _bound_apply(*a: Any, **kw: Any) -> Any:
             return orig_fn(klass, *a, **kw)
 
-        _bound_apply._recir_preserved_autograd_leaf = True  # type: ignore[attr-defined]
-
         # Tensor args unwrap to their tracked proxy; SymInt/SymFloat/SymBool
         # args unwrap via fetch_sym_proxy (a raw symbolic SymInt has no constant
         # and cannot be embedded by the tracer's create_arg); else pass through.

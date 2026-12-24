@@ -214,15 +214,14 @@ def _tag_batch_inputs(
             node.meta["is_frozen_parameter"] = False
 
 
-@dataclass
-class _RegionDiscovery:
-    """Result of `_discover_for_region_transforms`.
+_CalledModules = OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]]
 
-    Holds the called-module map (used to find forward roots) built by running
-    the train step under FakeTensorMode hooks.
-    """
 
-    called_modules: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]]
+def _needs_forward(transform: RegionTransform) -> bool:
+    return (
+        type(transform).transform_inputs is not RegionTransform.transform_inputs
+        or type(transform).transform_graph is not RegionTransform.transform_graph
+    )
 
 
 def _discover_for_region_transforms(
@@ -233,13 +232,9 @@ def _discover_for_region_transforms(
     *,
     mod: nn.Module | None = None,
     fake_mode: FakeTensorMode | None = None,
-) -> _RegionDiscovery | None:
-    """Run `_discover_called_modules` to find the forward roots.
-
-    Returns ``None`` (no-op) when ``transforms`` is empty.  When ``mod`` is
-    not provided the first :class:`nn.Module` in ``args``/``kwargs`` is used.
-    """
-    if not transforms:
+) -> _CalledModules | None:
+    """Discover roots only for transforms that operate on the forward."""
+    if not any(_needs_forward(t) for t in transforms):
         return None
     if mod is None:
         for arg in pytree.arg_tree_leaves(*args, **kwargs):
@@ -275,7 +270,7 @@ def _discover_for_region_transforms(
             *args,
             **kwargs,
         )
-    return _RegionDiscovery(called_modules=called_modules)
+    return called_modules
 
 
 def _relative_parametrize_kwargs(
@@ -293,45 +288,39 @@ def _relative_parametrize_kwargs(
 def _enter_region_transform_contexts(
     region_stack: ExitStack,
     transforms: Sequence[RegionTransform],
-    discovery: _RegionDiscovery | None,
+    discovery: _CalledModules | None,
     fake_mode: FakeTensorMode,
     *,
+    embedding_param_fqns: set[str] | None = None,
     parametrize_cm_factory: (
         Callable[[str, nn.Module], Callable[[], Any]] | None
     ) = None,
 ) -> None:
-    """Enter `_apply_region_transforms` once per forward root on `region_stack`.
-
-    No-op when ``discovery`` is None or ``transforms`` is empty.
-    ``parametrize_cm_factory(root_fqn, root_mod)`` returns a context-manager factory
-    used during the per-root trace inside ``_apply_region_transforms``;
-    pass ``None`` when no parametrization is needed (e.g. GSPMD path).
-    """
-    if discovery is None or not transforms:
+    """Trace only transforms that need a forward region."""
+    if discovery is None:
         return
-    default_roots = {
-        fqn: (root_mod, root_fake_args, root_fake_kwargs)
-        for fqn, root_mod, root_fake_args, root_fake_kwargs in _find_forward_roots(
-            discovery.called_modules
-        )
-    }
+    default_roots = [fqn for fqn, *_ in _find_forward_roots(discovery)]
     transforms_by_root: OrderedDict[str, list[RegionTransform]] = OrderedDict()
-    root_data = dict(default_roots)
     for transform in transforms:
-        selected = transform.select_forward_root_fqns(discovery.called_modules)
-        root_fqns = default_roots.keys() if selected is None else selected
+        if not _needs_forward(transform):
+            continue
+        if isinstance(transform, RegatherTransform) and embedding_param_fqns:
+            # Capture registered local TBE state after the sharding plan was
+            # built. Regather must not checkpoint a stateful lookup.
+            transform.skip_param_fqns.update(embedding_param_fqns)
+        selected = transform.select_forward_root_fqns(discovery)
+        root_fqns = default_roots if selected is None else selected
         for fqn in root_fqns:
-            if fqn not in discovery.called_modules:
+            if fqn not in discovery:
                 raise ValueError(
                     f"Region transform selected an uncalled module FQN: {fqn!r}."
                 )
-            root_data[fqn] = discovery.called_modules[fqn]
             transforms_by_root.setdefault(fqn, []).append(transform)
 
     for fqn in sorted(
         transforms_by_root, key=lambda name: name.count("."), reverse=True
     ):
-        root_mod, root_fake_args, root_fake_kwargs = root_data[fqn]
+        root_mod, root_fake_args, root_fake_kwargs = discovery[fqn]
         cm_factories = (
             [parametrize_cm_factory(fqn, root_mod)]
             if parametrize_cm_factory is not None
@@ -341,7 +330,7 @@ def _enter_region_transform_contexts(
             _apply_region_transforms(
                 root_mod,
                 root_fake_args,
-                discovery.called_modules,
+                discovery,
                 transforms_by_root[fqn],
                 fake_mode,
                 _parametrize_cm_factories=cm_factories,
@@ -380,25 +369,11 @@ def _make_hybrid_sparse_transform(
     parallel_mode: HybridParallel,
     embedding_param_fqns: set[str],
     mod: nn.Module,
-    forward_only: bool = False,
+    optimizers: Sequence[torch.optim.Optimizer],
 ) -> RegionTransform:
-    if forward_only:
-        # Eval / inference has no embedding backward or optimizer state. Reuse
-        # the tables already installed on the module by the training transform
-        # (for example, TBE table views) and rewrite only their forward lookups.
-        return SparseEmbeddingTransform(
-            embedding_param_fqns=embedding_param_fqns,
-            mesh=parallel_mode.mesh,
-            mod=mod,
-            embedding_plan=parallel_mode.embedding_plan,
-            forward_only=True,
-        )
-
-    # The configurable factory owns the training transform: it may create
-    # optimizer-backed table state and rewrite both embedding forward and
-    # backward. It must not be invoked for the forward-only branch above.
+    # Eval reuses the installed weights without creating optimizer-backed state.
     training_transform_factory = parallel_mode.sparse_transform_factory
-    if training_transform_factory is not None:
+    if optimizers and training_transform_factory is not None:
         transform = training_transform_factory(
             embedding_param_fqns, parallel_mode.mesh, mod
         )
@@ -407,23 +382,15 @@ def _make_hybrid_sparse_transform(
                 "HybridParallel sparse_transform_factory must return a "
                 f"RegionTransform, got {type(transform).__name__}."
             )
+        transform.validate_optimizers(optimizers)
         return transform
     return SparseEmbeddingTransform(
         embedding_param_fqns=embedding_param_fqns,
         mesh=parallel_mode.mesh,
         mod=mod,
         embedding_plan=parallel_mode.embedding_plan,
-        forward_only=False,
+        forward_only=not optimizers,
     )
-
-
-def _prepare_transforms_after_shard(
-    transforms: Sequence[RegionTransform],
-    mod: nn.Module,
-    opts: Sequence[torch.optim.Optimizer],
-) -> None:
-    for transform in transforms:
-        transform.prepare_after_shard(mod, opts)
 
 
 def _bind_transform_signatures(
@@ -508,7 +475,7 @@ class _PreparedDataParallelTrace:
     params_and_buffers: dict[str, Any]
     parameter_fqns: set[str]
     fake_mode: FakeTensorMode
-    discovery: _RegionDiscovery | None
+    discovery: _CalledModules | None
     trace_args: tuple[Any, ...]
     trace_kwargs: dict[str, Any]
 
@@ -549,9 +516,7 @@ def _prepare_data_parallel_trace(
     internal_transforms: list[RegionTransform] = []
     regather_transform: RegatherTransform | None = None
     if dp_style == DataParallelStyle.FULLY_SHARD:
-        regather_skip = RegatherTransform.skip_fqns_for_recompute(
-            mod, transforms, base_skip=embedding_param_fqns
-        )
+        regather_skip = RegatherTransform.skip_fqns_for_recompute(mod, transforms)
         regather_transform = RegatherTransform(
             skip_param_fqns=regather_skip or None,
             forward_root_fqns=(
@@ -567,25 +532,28 @@ def _prepare_data_parallel_trace(
                 parallel_mode,
                 embedding_param_fqns,
                 mod,
-                forward_only=not optimizers,
+                optimizers,
             )
         )
     transforms = [*internal_transforms, *transforms]
     _bind_transform_signatures(transforms, spec.fn)
 
-    params_and_buffers: dict[str, Any] = {
-        **dict(mod.named_parameters(remove_duplicate=False)),
-        **dict(mod.named_buffers(remove_duplicate=False)),
-    }
-    parameter_fqns = set(dict(mod.named_parameters(remove_duplicate=False)))
+    params_and_buffers: dict[str, Any] = dict(
+        mod.named_parameters(remove_duplicate=False)
+    )
+    parameter_fqns = set(params_and_buffers)
+    params_and_buffers.update(mod.named_buffers(remove_duplicate=False))
     embedding_param_indices = (
         parallel_mode._compute_embedding_param_indices(params_and_buffers)
         if isinstance(parallel_mode, HybridParallel)
         else None
     )
 
+    # The input transform opts batch axes into symbolic shapes. Parameters and
+    # optimizer state are fixed even when all embedding tables are replicated.
     fake_mode = FakeTensorMode(
         allow_non_fake_inputs=True,
+        static_shapes=True,
         shape_env=ShapeEnv() if isinstance(parallel_mode, HybridParallel) else None,
     )
     input_transform = _make_trace_input_transform(
@@ -625,11 +593,11 @@ def _prepare_data_parallel_trace(
     )
 
 
-def _finish_data_parallel_trace(
+def _trace_sharded_step(
     prepared: _PreparedDataParallelTrace,
     actually_sharded_fqns: set[str],
-) -> _TraceResult:
-    """Trace one prepared graph after the shared module sharding is complete."""
+) -> _LocalCompiledResult:
+    """Capture a sharded DP or hybrid step before backend-specific finalization."""
     dense_sharded_param_fqns: set[str] | None = None
     replicated_param_fqns: set[str] = set()
     if prepared.dp_style == DataParallelStyle.FULLY_SHARD:
@@ -639,9 +607,6 @@ def _finish_data_parallel_trace(
         replicated_param_fqns = prepared.parameter_fqns - actually_sharded_fqns
         if prepared.regather_transform is not None:
             prepared.regather_transform.skip_param_fqns.update(replicated_param_fqns)
-    _prepare_transforms_after_shard(
-        prepared.transforms, prepared.mod, prepared.optimizers
-    )
 
     collectives_fn = collectives_insertion(prepared.dp_style, prepared.mesh)
     parametrize_kwargs: dict[str, Any] = {}
@@ -651,11 +616,17 @@ def _finish_data_parallel_trace(
         parametrize_kwargs["exclude_param_fqns"] = prepared.embedding_param_fqns
 
     with ExitStack() as region_stack:
+        validators = []
+        for transform in prepared.transforms:
+            scope = transform.prepare_after_shard(prepared.mod, prepared.optimizers)
+            if scope is not None:
+                validators.append(region_stack.enter_context(scope))
         _enter_region_transform_contexts(
             region_stack,
             prepared.transforms,
             prepared.discovery,
             prepared.fake_mode,
+            embedding_param_fqns=prepared.embedding_param_fqns,
             parametrize_cm_factory=lambda root_fqn, root_mod: partial(
                 parametrize_params,
                 root_mod,
@@ -687,8 +658,17 @@ def _finish_data_parallel_trace(
             _tensor_attr_holders=prepared.spec.tensor_attr_holders,
             **prepared.trace_kwargs,
         )
+        for validate in validators:
+            validate(local_result.gm)
+    return local_result
+
+
+def _finish_data_parallel_trace(
+    prepared: _PreparedDataParallelTrace,
+    actually_sharded_fqns: set[str],
+) -> _TraceResult:
     return _finalize_trace_result(
-        local_result,
+        _trace_sharded_step(prepared, actually_sharded_fqns),
         traced=prepared.spec.fn,
         input_batch_dim=prepared.spec.resolved_input_batch_dim,
         embedding_param_indices=prepared.embedding_param_indices,
@@ -722,12 +702,7 @@ def _trace_without_pre_sharding(spec: _GraphSpec) -> _TraceResult:
         fake_mode=fake_mode,
     )
     with ExitStack() as region_stack:
-        _enter_region_transform_contexts(
-            region_stack,
-            transforms,
-            discovery,
-            fake_mode,
-        )
+        _enter_region_transform_contexts(region_stack, transforms, discovery, fake_mode)
         local_result = _local_compile(
             spec.fn,
             *trace_args,
@@ -844,10 +819,9 @@ def trace(
                 from per-process to per-device shape via the
                 ``1/(world_size // num_processes)`` batch transform.
                 ``shard_params`` runs BEFORE tracing so the gm captures
-                sharded parameter shapes.  For :class:`HybridParallel`, the
-                embedding parameters are excluded from collectives at trace
-                time and rewritten post-trace by
-                :func:`compile_from_gm` via :func:`rewrite_sparse_embeddings`.
+                sharded parameter shapes. For :class:`HybridParallel`,
+                the sparse transform owns embedding parameters. It can bind
+                local lookup groups before tracing and route them afterwards.
               * :class:`GSPMDParallel`: expand per-process batch tensors to
                 the global batch (HuggingFace-style modeling code bakes
                 ``inputs_embeds.shape[0]`` as a Python int; without this

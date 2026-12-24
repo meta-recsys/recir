@@ -94,13 +94,23 @@ def _compile_fx_with_fresh_shape_env(
         StatelessSymbolicContext,
     )
 
-    fake_mode = FakeTensorMode(shape_env=_shape_env_for_subgraph(gm))
+    shape_env = _shape_env_for_subgraph(gm)
+    fake_mode = FakeTensorMode(shape_env=shape_env)
     fake_inputs = []
     placeholders = (node for node in gm.graph.nodes if node.op == "placeholder")
     for index, (placeholder, example_input) in enumerate(
         zip(placeholders, example_inputs)
     ):
         graph_input = placeholder.meta.get("val")
+        source = LocalSource(f"partial_lower_input_{index}")
+        if isinstance(graph_input, torch.SymInt):
+            # A size computed by the parent graph arrives as a Python int.
+            fake_inputs.append(
+                shape_env.create_unspecified_symint_and_symbol(
+                    example_input, source, DimDynamic.DYNAMIC
+                )
+            )
+            continue
         if not (
             isinstance(graph_input, torch.Tensor)
             and isinstance(example_input, torch.Tensor)
@@ -128,7 +138,7 @@ def _compile_fx_with_fresh_shape_env(
             fake_mode.from_tensor(
                 example_input,
                 static_shapes=False,
-                source=LocalSource(f"partial_lower_input_{index}"),
+                source=source,
                 symbolic_context=symbolic_context,
             )
         )

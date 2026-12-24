@@ -209,12 +209,7 @@ class GPUTrainer:
         ):
             raise ValueError("FBGEMM TBE supports only --sparse_optim rowwise_adagrad")
         self.tbe_config: Optional[TBESparseConfig] = (
-            # Re-trace the whole module around the lookups: its inputs are plain
-            # tensors, while the EmbeddingCollection takes a KJT whose static
-            # per-key sizes would not survive the re-trace's pytree round trip.
-            TBESparseConfig(use_separate_process_group=True, forward_root_fqn="")
-            if self.use_tbe
-            else None
+            TBESparseConfig(use_separate_process_group=True) if self.use_tbe else None
         )
         self._tbe_pg: Optional[dist.ProcessGroup] = create_tbe_process_group(
             self.tbe_config, self.world_size

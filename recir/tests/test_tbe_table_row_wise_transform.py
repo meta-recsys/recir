@@ -8,19 +8,16 @@
 
 """The TBE transform end to end on four gloo ranks, CPU.
 
-Each rank keeps its row block of every table, runs the transform's inner
-rewrite, joint trace and routing, and executes one training step. Outputs and
-updated rows are checked against TorchRec's EBCs trained with row-wise Adagrad
-on the global batch. Each process group's members must issue the same
-collectives.
+Each rank keeps its row block of every table and executes one routed joint
+training step. Outputs and updated rows are checked against TorchRec's EBCs
+trained with row-wise Adagrad on the global batch. Each process group's
+members must issue the same collectives.
 """
 
 import os
 import tempfile
 import unittest
-from collections import OrderedDict
 from datetime import timedelta
-from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -184,19 +181,16 @@ def _batch(
     return *inputs, torch.randn(batch, width, generator=generator)
 
 
-def _shard(model: nn.Module, plan: EmbeddingShardingPlan, rank: int) -> dict[str, int]:
-    """Keep ``rank``'s row block of every table; return each table's rows."""
-    rows = {}
+def _shard(model: nn.Module, plan: EmbeddingShardingPlan, rank: int) -> None:
+    """Keep this rank's row block of every table."""
     for fqn, parameter in list(model.named_parameters()):
         first_row, block_rows = row_block(
             parameter.shape[0], plan.row_ranks(fqn, _WORLD_SIZE), rank
         )
-        rows[fqn] = parameter.shape[0]
         parent = model.get_submodule(fqn.rsplit(".", 1)[0])
         parent.weight = nn.Parameter(
             parameter.detach()[first_row : first_row + block_rows].clone()
         )
-    return rows
 
 
 class TableRowWiseTransformTest(MultiProcessTestBase):
@@ -241,46 +235,34 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
         model = _Model(tables, weighted_tables)
         reference.load_state_dict(model.state_dict())
         plan = _plan(model, tables | weighted_tables)
-        num_rows = _shard(model, plan, rank)
         test.assertEqual(patch_ebc_for_tracing(model), 1 + bool(weighted_tables))
-        fqns = tuple(name for name, _ in model.named_parameters())
-        weights = tuple(parameter for _, parameter in model.named_parameters())
-        *inputs, coefficients = _batch(rank, sizes, step, tables, weighted_tables)
-
-        def forward(*args: torch.Tensor) -> torch.Tensor:
-            return torch.func.functional_call(
-                model, dict(zip(fqns, args[: len(fqns)])), args[len(fqns) :]
-            )
-
-        def train_step(*args: torch.Tensor) -> torch.Tensor:
-            output = gm(*args[:-1])
-            (output * args[-1]).sum().backward()
-            return output.detach()
-
-        gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
-            *weights, *inputs
-        )
         transform = TBESparseEmbeddingTransform(
-            set(fqns),
+            set(dict(model.named_parameters())),
             DeviceMesh("cpu", torch.arange(_WORLD_SIZE)),
             model,
             embedding_plan=plan,
-            num_embeddings_map=num_rows,
             stochastic_rounding=False,
         )
-        transform.prepare_after_shard(model, ())
-        called: OrderedDict[str, tuple[nn.Module, tuple[Any, ...], dict[str, Any]]] = (
-            OrderedDict({"": (model, (), {})})
-        )
-        transform.select_forward_root_fqns(called)
-        with patch(
-            "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
-            return_value=False,
+        _shard(model, plan, rank)
+        opt = RowWiseAdagrad(model.parameters(), lr=0.1, eps=1.0e-8)
+        *inputs, coefficients = _batch(rank, sizes, step, tables, weighted_tables)
+
+        def train_step(*args: torch.Tensor) -> torch.Tensor:
+            output = model(*args[:-1])
+            (output * args[-1]).sum().backward()
+            return output.detach()
+
+        with (
+            patch(
+                "fbgemm_gpu.config.feature_list.FeatureGate.is_enabled",
+                return_value=False,
+            ),
+            transform.prepare_after_shard(model, [opt]) as validate,
         ):
-            transform.transform_graph(gm, called)
             joint = make_fx(
                 train_step, tracing_mode="fake", _allow_non_fake_inputs=True
-            )(*weights, *inputs, coefficients)
+            )(*inputs, coefficients)
+            validate(joint)
         transform.finalize_compiled_graph(joint)
 
         # Every rank, on a placeholder where it holds no rows, issues the same
@@ -304,7 +286,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
                     collectives,
                     f"step {step}: ranks {rank} and {member} of group {ranks}",
                 )
-        output = joint(*weights, *inputs, coefficients)
+        output = joint(*inputs, coefficients)
 
         optimizer = RowWiseAdagrad(reference.parameters(), lr=0.1, eps=1.0e-8)
         optimizer.zero_grad()
@@ -350,18 +332,30 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
             mesh = DeviceMesh("cpu", sub_ranks)
             if rank in sub_ranks:
                 plan = EmbeddingShardingPlan(
-                    sharding_map={"t.weight": EmbeddingShardingType.TABLE_ROW_WISE},
-                    table_row_wise_group_map={"t.weight": 0},
+                    sharding_map={
+                        "embedding_bags.t.weight": EmbeddingShardingType.TABLE_ROW_WISE
+                    },
+                    table_row_wise_group_map={"embedding_bags.t.weight": 0},
                     table_row_wise_group_size=_LOCAL_SIZE,
                 )
                 with unittest.TestCase().assertRaisesRegex(
                     NotImplementedError, "span all world ranks"
                 ):
                     TBESparseEmbeddingTransform(
-                        {"t.weight"},
+                        {"embedding_bags.t.weight"},
                         mesh,
+                        _ebc(
+                            {
+                                "t": (
+                                    8,
+                                    PoolingType.SUM,
+                                    EmbeddingShardingType.TABLE_ROW_WISE,
+                                    0,
+                                )
+                            },
+                            False,
+                        ),
                         embedding_plan=plan,
-                        num_embeddings_map={"t.weight": 8},
                     )
             dist.barrier()
         finally:
@@ -377,19 +371,7 @@ class TableRowWiseTransformTest(MultiProcessTestBase):
             )
 
     @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
-    def test_step_matches_torchrec_on_the_global_batch(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            self._run_multi_process_test(
-                callable=self._run,
-                world_size=_WORLD_SIZE,
-                store_path=os.path.join(directory, "store"),
-                tables=_TWO_NODE_TABLES,
-                weighted_tables={},
-                two_nodes=True,
-            )
-
-    @unittest.skipIf(not dist.is_available(), "torch.distributed is unavailable")
-    def test_weighted_step_matches_torchrec_on_the_global_batch(self) -> None:
+    def test_mixed_step_matches_torchrec_on_the_global_batch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             self._run_multi_process_test(
                 callable=self._run,

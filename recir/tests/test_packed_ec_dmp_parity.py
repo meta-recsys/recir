@@ -19,12 +19,14 @@ as XSM's trainer config sets it."""
 import random
 from copy import deepcopy
 from typing import cast
+from unittest.mock import patch
 
 import torch
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
-from recir.compiler.runtime import sync_device_state_to_torch
+from recir.compiler.runtime import COMPILED_OBJECT_KEY, sync_device_state_to_torch
 from recir.distributed.sharding_plan import EmbeddingShardingPlan, EmbeddingShardingType
 from recir.ops.fake.packed_ec import patch_ec_for_packed_tracing
+from recir.region_transforms import core
 from recir.tests.tbe_test_utils import (
     assert_close,
     dense_sgd,
@@ -159,30 +161,37 @@ class _PackedEcDmpParityTest(DTensorTestBase):
             recir_model.dense.parameters(), lr=_LEARNING_RATE, foreach=True
         )
         sparse_optimizer = TracingRowWiseAdagrad(list(recir_model.ec.parameters()))
-        train_step = compile_hdp_step(
-            recir_model,
-            dense_optimizer,
-            sparse_optimizer,
-            _batch(self.rank, 0, device),
-            RecirCompileSpec(
-                mode=RecirMode.HDP_GPU,
-                device=device,
-                world_size=self.world_size,
-                rank=self.rank,
-                embedding_plan=EmbeddingShardingPlan(
-                    sharding_map={
-                        fqn: EmbeddingShardingType.ROW_WISE for fqn in table_fqns
-                    }
-                ),
-                dense_style="replicate",
-                use_legacy_compile=True,
-                # The model builds the KJT, so it is the forward root that a
-                # packed EC needs.
-                tbe_sparse_config=TBESparseConfig(
-                    use_index_dedup=True, forward_root_fqn=""
-                ),
+        spec = RecirCompileSpec(
+            mode=RecirMode.HDP_GPU,
+            device=device,
+            world_size=self.world_size,
+            rank=self.rank,
+            embedding_plan=EmbeddingShardingPlan(
+                sharding_map={fqn: EmbeddingShardingType.ROW_WISE for fqn in table_fqns}
             ),
-            flatten_batch=flatten_batch,
+            dense_style="replicate",
+            use_legacy_compile=True,
+            tbe_sparse_config=TBESparseConfig(),
+        )
+        with patch.object(core, "make_fx", wraps=core.make_fx) as inner:
+            train_step = compile_hdp_step(
+                recir_model,
+                dense_optimizer,
+                sparse_optimizer,
+                _batch(self.rank, 0, device),
+                spec,
+                flatten_batch=flatten_batch,
+            )
+        inner.assert_not_called()
+        graph = train_step.__dict__[COMPILED_OBJECT_KEY].gm.graph
+        self.assertEqual(
+            len(
+                graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.recir.dedup_sparse_features.default,
+                )
+            ),
+            len(_TABLES),
         )
 
         set_gradient_division(False)

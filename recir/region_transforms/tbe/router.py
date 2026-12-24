@@ -9,18 +9,23 @@
 from __future__ import annotations
 
 import operator
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import cast
+from itertools import accumulate
+from typing import Any, cast
 
 import torch
+import torch.distributed._functional_collectives as funcol
 import torch.fx as fx
+from recir.embedding.tbe.local import LocalTBEGroup
 from recir.pipeline import mark_pipeline_region
 from recir.pipeline_strategies import PipelineRegion
 from recir.region_transforms.tbe.collectives import (
     _lengths_from_offsets,
     _received_feature_counts,
+    _table_row_wise_group_names,
     return_row_block_pooled_embeddings,
     return_row_wise_embeddings_grouped,
     route_row_block_pooled_gradients,
@@ -34,40 +39,115 @@ from recir.region_transforms.tbe.fx_utils import (
     _refresh_value,
 )
 from recir.utils.graph import node_argument, set_node_argument
-
-
-@dataclass(frozen=True)
-class _FeatureSite:
-    fqn: str
-    global_rows: int
-    embedding_dim: int
+from torch.distributed import ProcessGroup
+from torch.distributed.tensor import DeviceMesh
 
 
 @dataclass(frozen=True)
 class _CompiledGroup:
-    sites: tuple[_FeatureSite, ...]
+    # Global table sizes in feature order, including shared tables once per use.
+    num_embeddings: tuple[int, ...]
     device: torch.device
-    hash_size_cumsum: tuple[int, ...]
-    hash_size_offset: tuple[int, ...]
+    dedup: tuple[tuple[int, ...], tuple[int, ...]] | None
     is_pooled: bool
     # The ranks holding the group's rows, each a `row_block` of every table.
     ranks: range
     # For a group of MPZCH tables, each feature's bucket count.
     mpzch_buckets: tuple[int, ...] | None = None
 
+    @classmethod
+    def from_tables(
+        cls,
+        group: LocalTBEGroup,
+        rows: Sequence[int],
+        ranks: range,
+        device: torch.device,
+        *,
+        dedup: bool,
+    ) -> _CompiledGroup:
+        tables = group.feature_table_map
+        pooled = group.pooling_mode != "none"
+        hashes = None
+        if dedup and not pooled:
+            # Shared features use the same table base and end feature offset.
+            bases = tuple(accumulate(rows, initial=0))
+            counts = Counter(tables)
+            ends = tuple(accumulate(counts[i] for i in range(len(rows))))
+            hashes = (
+                (*(bases[i] for i in tables), bases[-1]),
+                (0, *(ends[i] for i in tables)),
+            )
+        return cls(
+            tuple(rows[i] for i in tables),
+            device,
+            hashes,
+            pooled,
+            ranks,
+            group.mpzch_buckets,
+        )
 
-@dataclass(frozen=True)
+
+def _inline_route(
+    gm: fx.GraphModule,
+    entry: fx.Node,
+    route: Callable[..., object],
+    inputs: Sequence[fx.Node],
+) -> tuple[Any, ...]:
+    (output, start_boundary, continue_boundary), route_nodes = _inline_before(
+        gm, entry, route, inputs
+    )
+    start = _dependency_closure(start_boundary, route_nodes)
+    preprocess = _dependency_closure(inputs, set(gm.graph.nodes) - route_nodes)
+    mark_pipeline_region(
+        {n for n in preprocess if n.op not in ("placeholder", "get_attr")},
+        PipelineRegion.PREPROCESS,
+    )
+    mark_pipeline_region(start, PipelineRegion.ROUTE_START)
+    mark_pipeline_region(
+        _dependency_closure(continue_boundary, route_nodes) - start,
+        PipelineRegion.ROUTE_CONTINUE,
+    )
+    return output
+
+
 class TBEGroupRouter:
-    """Rewrites compiled ``recir::tbe_forward`` / ``tbe_backward_update`` nodes
-    in a multi-rank joint graph to route indices, weights, embeddings, and
-    gradients around each rank-local TBE group."""
+    """Route forward and backward in joint-graph execution order."""
 
-    world_size: int
-    rank: int
-    group_name: str
-    segments_per_feature: int
-    use_index_dedup: bool
-    stage_group_names: Callable[[int], tuple[str | None, str | None]]
+    def __init__(
+        self,
+        mesh: DeviceMesh,
+        process_group: ProcessGroup | None,
+        segments_per_feature: int,
+        local_size: int | None,
+    ) -> None:
+        self.world_size = mesh.size()
+        if process_group is not None and process_group.size() != self.world_size:
+            raise ValueError(
+                "TBE process group size must match the embedding device mesh size."
+            )
+        self.group_name = funcol._resolve_group_name(
+            process_group if process_group is not None else (mesh, 0)
+        )
+        self.node_groups = (
+            None
+            if local_size is None
+            else _table_row_wise_group_names(
+                mesh, process_group, local_size, self.group_name
+            )
+        )
+        coordinate = mesh.get_coordinate()
+        if coordinate is None:
+            raise RuntimeError("Current rank is not part of the TBE device mesh.")
+        self.rank = coordinate[0]
+        self.segments_per_feature = segments_per_feature
+
+    def _stage_group_names(self, local_size: int) -> tuple[str | None, str | None]:
+        if local_size == self.world_size:
+            return self.group_name, None
+        if local_size == 1:
+            return None, self.group_name
+        assert self.node_groups is not None
+        return self.node_groups
 
     @staticmethod
     def _tbe_forward_io(forward: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node]:
@@ -85,121 +165,81 @@ class TBEGroupRouter:
         )
         if forward_output is None:
             raise RuntimeError("Expected tensor output from recir::tbe_forward.")
-        if not isinstance(packed_indices, fx.Node) or not isinstance(
-            packed_offsets, fx.Node
-        ):
-            raise RuntimeError("Expected TBE indices and offsets nodes.")
-        return packed_indices, packed_offsets, forward_output
+        return (
+            cast(fx.Node, packed_indices),
+            cast(fx.Node, packed_offsets),
+            forward_output,
+        )
 
     @staticmethod
-    def _tbe_backward_and_gradient(
-        gm: fx.GraphModule,
-        forward: fx.Node,
-    ) -> tuple[fx.Node, fx.Node]:
-        backward = next(
-            (
-                node
-                for node in gm.graph.nodes
-                if node.op == "call_function"
-                and node.target == torch.ops.recir.tbe_backward_update.default
-                and node_argument(node, "handle") == node_argument(forward, "handle")
-            ),
-            None,
-        )
-        if backward is None:
-            raise RuntimeError("Could not find fused TBE backward for forward group.")
-        grad_output = node_argument(backward, "grad_output")
-        if not isinstance(grad_output, fx.Node):
-            raise RuntimeError("TBE backward gradient must be an FX node.")
-        return backward, grad_output
+    def _grad_output(backward: fx.Node) -> fx.Node:
+        return cast(fx.Node, node_argument(backward, "grad_output"))
 
     def route_group(
         self,
         gm: fx.GraphModule,
         forward: fx.Node,
+        backward: fx.Node,
         group: _CompiledGroup,
         group_index: int,
     ) -> None:
         if group.is_pooled:
-            self._route_pooled_group(gm, forward, group)
-            return
-        packed_indices, packed_offsets, forward_output = self._tbe_forward_io(forward)
+            self._route_pooled_group(gm, forward, backward, group)
+        else:
+            self._route_unpooled_group(gm, forward, backward, group, group_index)
+
+    @staticmethod
+    def _unpooled_inputs(
+        gm: fx.GraphModule,
+        forward: fx.Node,
+        packed_indices: fx.Node,
+        group: _CompiledGroup,
+        group_index: int,
+    ) -> list[fx.Node]:
         if packed_indices.target != torch.ops.aten.cat.default:
             raise RuntimeError("Expected LocalTBEGroup to pack indices with aten.cat.")
-        raw_features = packed_indices.args[0]
-        if not isinstance(raw_features, (list, tuple)) or len(raw_features) != len(
-            group.sites
-        ):
+        raw_features = cast(Sequence[fx.Node], packed_indices.args[0])
+        if len(raw_features) != len(group.num_embeddings):
             raise RuntimeError(
                 "TBE packed feature count does not match transform metadata."
             )
-        if any(not isinstance(raw, fx.Node) for raw in raw_features):
-            raise RuntimeError("TBE feature indices must be FX nodes.")
-        feature_nodes = tuple(cast(fx.Node, raw) for raw in raw_features)
-        feature_count = len(group.sites)
-        route_input_nodes = feature_nodes
-        if self.use_index_dedup:
-            # Citrine C3: materialize static metadata directly on its runtime device.
-            hash_size_cumsum = torch.tensor(
-                group.hash_size_cumsum,
-                dtype=torch.int64,
-                device=group.device,
-            )
-            hash_size_offset = torch.tensor(
-                group.hash_size_offset,
-                dtype=torch.int64,
-                device=group.device,
-            )
-            hash_size_cumsum_name = f"_recir_dedup_hash_size_cumsum_{group_index}"
-            hash_size_offset_name = f"_recir_dedup_hash_size_offset_{group_index}"
-            gm.register_buffer(
-                hash_size_cumsum_name,
-                hash_size_cumsum,
-                persistent=False,
-            )
-            gm.register_buffer(
-                hash_size_offset_name,
-                hash_size_offset,
-                persistent=False,
-            )
-            with gm.graph.inserting_before(forward):
-                hash_size_cumsum_node = gm.graph.get_attr(hash_size_cumsum_name)
-                hash_size_offset_node = gm.graph.get_attr(hash_size_offset_name)
-            hash_size_cumsum_node.meta["val"] = hash_size_cumsum
-            hash_size_offset_node.meta["val"] = hash_size_offset
-            route_input_nodes = (
-                *route_input_nodes,
-                hash_size_cumsum_node,
-                hash_size_offset_node,
-            )
-        route_output, route_nodes = _inline_before(
+        route_input_nodes = list(raw_features)
+        if group.dedup is not None:
+            for suffix, sizes in zip(("cumsum", "offset"), group.dedup, strict=True):
+                # Citrine C3: materialize static metadata on its runtime device.
+                tensor = torch.tensor(sizes, dtype=torch.int64, device=group.device)
+                name = f"_recir_dedup_hash_size_{suffix}_{group_index}"
+                gm.register_buffer(name, tensor, persistent=False)
+                with gm.graph.inserting_before(forward):
+                    node = gm.graph.get_attr(name)
+                node.meta["val"] = tensor
+                route_input_nodes.append(node)
+        return route_input_nodes
+
+    def _route_unpooled_group(
+        self,
+        gm: fx.GraphModule,
+        forward: fx.Node,
+        backward: fx.Node,
+        group: _CompiledGroup,
+        group_index: int,
+    ) -> None:
+        packed_indices, _, forward_output = self._tbe_forward_io(forward)
+        route_input_nodes = self._unpooled_inputs(
+            gm, forward, packed_indices, group, group_index
+        )
+        output = _inline_route(
             gm,
             forward,
             partial(
                 route_row_wise_indices_grouped,
-                feature_count=feature_count,
-                num_embeddings=tuple(site.global_rows for site in group.sites),
+                num_embeddings=group.num_embeddings,
                 group_name=self.group_name,
                 world_size=self.world_size,
-                use_index_dedup=self.use_index_dedup,
                 segments_per_feature=self.segments_per_feature,
             ),
             route_input_nodes,
         )
-        output, start_boundary, continue_boundary = route_output
-        start_nodes = _dependency_closure(start_boundary, route_nodes)
-        continue_nodes = (
-            _dependency_closure(continue_boundary, route_nodes) - start_nodes
-        )
-        graph_nodes = set(gm.graph.nodes)
-        preprocess_nodes = {
-            node
-            for node in _dependency_closure(feature_nodes, graph_nodes - route_nodes)
-            if node.op not in ("placeholder", "get_attr")
-        }
-        mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
-        mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
-        mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
         (
             received_indices,
             offsets,
@@ -209,17 +249,10 @@ class TBEGroupRouter:
             received_lengths,
             feature_major_lengths,
             cpu_splits,
-            reverse_indices,
+            *reverse,
         ) = output
 
-        lookup_nodes = self._replace_forward_inputs(
-            gm,
-            forward,
-            packed_indices,
-            packed_offsets,
-            received_indices,
-            offsets,
-        )
+        self._replace_forward_inputs(forward, received_indices, offsets)
 
         split_node = next(
             (
@@ -232,15 +265,7 @@ class TBEGroupRouter:
         )
         if split_node is None:
             raise RuntimeError("Expected grouped TBE output to use split_with_sizes.")
-        original_lengths: list[fx.Node] = []
-        with gm.graph.inserting_before(split_node):
-            for feature in feature_nodes:
-                original_lengths.append(
-                    gm.graph.call_function(
-                        torch.ops.aten.sym_size.int, args=(feature, 0)
-                    )
-                )
-        returned_output, returned_nodes = _inline_before(
+        returned_output, lookup_nodes = _inline_before(
             gm,
             split_node,
             partial(
@@ -255,33 +280,44 @@ class TBEGroupRouter:
                 cpu_splits,
             ),
         )
-        lookup_nodes.update(returned_nodes)
-        if self.use_index_dedup:
+        if reverse:
+            (reverse_indices,) = reverse
             with gm.graph.inserting_before(split_node):
                 returned_output = gm.graph.call_function(
                     torch.ops.aten.index_select.default,
                     args=(returned_output, 0, reverse_indices),
                 )
+            _refresh_value(returned_output)
             lookup_nodes.add(returned_output)
-        split_node.args = (returned_output, original_lengths)
-        lookup_nodes.add(split_node)
+        # Keep the original per-feature sizes and their symbolic metadata.
+        split_node.replace_input_with(forward_output, returned_output)
+        lookup_nodes.update((forward, split_node))
         mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
 
-        self._route_group_backward(
+        packed_grad, _ = _inline_before(
             gm,
-            forward,
-            group,
-            bucketize_permute,
-            reverse_indices,
-            receive_recat,
-            received_lengths,
-            cpu_splits,
+            backward,
+            partial(
+                route_row_wise_gradients_grouped,
+                group_name=self.group_name,
+                world_size=self.world_size,
+            ),
+            (
+                self._grad_output(backward),
+                bucketize_permute,
+                receive_recat,
+                received_lengths,
+                cpu_splits,
+                *reverse,
+            ),
         )
+        set_node_argument(backward, "grad_output", packed_grad)
 
     def _route_pooled_group(
         self,
         gm: fx.GraphModule,
         forward: fx.Node,
+        backward: fx.Node,
         group: _CompiledGroup,
     ) -> None:
         """Route a pooled group at its own lookup, the same way on every rank:
@@ -306,20 +342,18 @@ class TBEGroupRouter:
         source_lengths, _ = _inline_before(
             gm, entry_node, _lengths_from_offsets, (packed_offsets,)
         )
-        if not isinstance(source_lengths, fx.Node):
-            raise RuntimeError("Expected pooled lengths to be an FX node.")
         # The unpooled dedup path reconstructs one output row per original ID.
         # Pooled routing must preserve per-bag membership instead, so it routes
         # every ID until a bag-aware reverse mapping is available.
         route_inputs = [route_ids, source_lengths]
         if isinstance(packed_weights, fx.Node):
             route_inputs.append(packed_weights)
-        route_output, route_nodes = _inline_before(
+        output = _inline_route(
             gm,
             entry_node,
             partial(
                 route_row_block_pooled_indices,
-                num_embeddings=tuple(site.global_rows for site in group.sites),
+                num_embeddings=group.num_embeddings,
                 ranks=group.ranks,
                 group_name=self.group_name,
                 world_size=self.world_size,
@@ -327,20 +361,6 @@ class TBEGroupRouter:
             ),
             route_inputs,
         )
-        output, start_boundary, continue_boundary = route_output
-        start_nodes = _dependency_closure(start_boundary, route_nodes)
-        continue_nodes = (
-            _dependency_closure(continue_boundary, route_nodes) - start_nodes
-        )
-        graph_nodes = set(gm.graph.nodes)
-        preprocess_nodes = {
-            node
-            for node in _dependency_closure(route_inputs, graph_nodes - route_nodes)
-            if node.op not in ("placeholder", "get_attr")
-        }
-        mark_pipeline_region(preprocess_nodes, PipelineRegion.PREPROCESS)
-        mark_pipeline_region(start_nodes, PipelineRegion.ROUTE_START)
-        mark_pipeline_region(continue_nodes, PipelineRegion.ROUTE_CONTINUE)
         (
             received_indices,
             local_offsets,
@@ -348,48 +368,30 @@ class TBEGroupRouter:
             feature_ids_received,
             *received_weights,
         ) = output
-        if entry_node is forward:
-            lookup_nodes = self._replace_forward_inputs(
-                gm,
-                forward,
-                packed_indices,
-                packed_offsets,
-                received_indices,
-                local_offsets,
-                *received_weights,
-            )
-        else:
-            if not isinstance(feature_ids_received, fx.Node):
-                raise RuntimeError("Expected routed MPZCH feature counts node.")
-            lookup_nodes = self._remap_received_ids(
+        if entry_node is not forward:
+            self._remap_received_ids(
                 gm, entry_node, received_indices, feature_ids_received
             )
-            lookup_nodes |= self._replace_forward_inputs(
-                gm,
-                forward,
-                packed_indices,
-                packed_offsets,
-                packed_indices,
-                local_offsets,
-            )
-        lookup_nodes.update(
-            self._return_pooled_group_output(
-                gm,
-                forward_output,
-                source_lengths,
-                received_bags,
-                group,
-            )
+            received_indices = entry_node
+        self._replace_forward_inputs(
+            forward,
+            received_indices,
+            local_offsets,
+            *received_weights,
+        )
+        lookup_nodes = self._return_pooled_group_output(
+            gm, forward_output, source_lengths, received_bags, group
         )
         # MPZCH remaps mutate state and reset evicted rows, so leave their
         # lookup nodes unassigned to stay in the final compute stage after the
         # previous batch's update rather than entering semi-sync's earlier
         # read-only lookup stage.
         if entry_node is forward:
+            lookup_nodes.add(forward)
             mark_pipeline_region(lookup_nodes, PipelineRegion.EMBEDDING_LOOKUP)
         self._route_pooled_group_backward(
             gm,
-            forward,
+            backward,
             forward_output,
             received_bags,
             group,
@@ -401,11 +403,9 @@ class TBEGroupRouter:
         remap: fx.Node,
         received_indices: fx.Node,
         feature_ids_received: fx.Node,
-    ) -> set[fx.Node]:
-        """Make an MPZCH group's ``remap`` take the raw IDs this rank received
-        and each feature's count of them. Returns the nodes that run with the
-        lookup, after the previous batch's update."""
-        counts, count_nodes = _inline_before(
+    ) -> None:
+        """Remap only the IDs routed to this rank, after its previous update."""
+        counts, _ = _inline_before(
             gm,
             remap,
             _received_feature_counts,
@@ -414,7 +414,6 @@ class TBEGroupRouter:
         set_node_argument(remap, "raw_indices", received_indices)
         set_node_argument(remap, "feature_id_counts", list(counts))
         _refresh_value(remap)
-        return count_nodes | {remap}
 
     def _return_pooled_group_output(
         self,
@@ -424,18 +423,14 @@ class TBEGroupRouter:
         received_bags: fx.Node,
         group: _CompiledGroup,
     ) -> set[fx.Node]:
-        intra_group_name, cross_group_name = self.stage_group_names(len(group.ranks))
-        node_positions = {node: index for index, node in enumerate(gm.graph.nodes)}
-        first_output_user = min(
-            forward_output.users,
-            key=node_positions.__getitem__,
-        )
+        intra_group_name, cross_group_name = self._stage_group_names(len(group.ranks))
+        first_output_user = min(forward_output.users)
         returned_output, new_nodes = _inline_before(
             gm,
             first_output_user,
             partial(
                 return_row_block_pooled_embeddings,
-                feature_count=len(group.sites),
+                feature_count=len(group.num_embeddings),
                 ranks=group.ranks,
                 intra_group_name=intra_group_name,
                 cross_group_name=cross_group_name,
@@ -444,8 +439,6 @@ class TBEGroupRouter:
             ),
             (forward_output, source_lengths, received_bags),
         )
-        if not isinstance(returned_output, fx.Node):
-            raise RuntimeError("Expected pooled routing to return an FX node.")
         for user in tuple(forward_output.users):
             if user not in new_nodes:
                 user.replace_input_with(forward_output, returned_output)
@@ -453,46 +446,27 @@ class TBEGroupRouter:
 
     @staticmethod
     def _replace_forward_inputs(
-        gm: fx.GraphModule,
         forward: fx.Node,
-        old_indices: fx.Node,
-        old_offsets: fx.Node,
         new_indices: fx.Node,
         new_offsets: fx.Node,
         new_weights: fx.Node | None = None,
-    ) -> set[fx.Node]:
+    ) -> None:
         set_node_argument(forward, "indices", new_indices)
         set_node_argument(forward, "offsets", new_offsets)
         if new_weights is not None:
             set_node_argument(forward, "per_sample_weights", new_weights)
         _refresh_value(forward)
-        lookup_nodes = {forward}
-        for node in tuple(gm.graph.nodes):
-            if (
-                node.op == "call_function"
-                and node.target == torch.ops.fbgemm.bounds_check_indices.default
-                and len(node.args) > 2
-                and node.args[1] is old_indices
-                and node.args[2] is old_offsets
-            ):
-                bounds_args = list(node.args)
-                bounds_args[1] = new_indices
-                bounds_args[2] = new_offsets
-                node.args = tuple(bounds_args)
-                forward.prepend(node)
-                lookup_nodes.add(node)
-        return lookup_nodes
 
     def _route_pooled_group_backward(
         self,
         gm: fx.GraphModule,
-        forward: fx.Node,
+        backward: fx.Node,
         forward_output: fx.Node,
         received_bags: fx.Node,
         group: _CompiledGroup,
     ) -> None:
-        backward, grad_output = self._tbe_backward_and_gradient(gm, forward)
-        intra_group_name, cross_group_name = self.stage_group_names(len(group.ranks))
+        grad_output = self._grad_output(backward)
+        intra_group_name, cross_group_name = self._stage_group_names(len(group.ranks))
         routed_grad, _ = _inline_before(
             gm,
             backward,
@@ -507,35 +481,3 @@ class TBEGroupRouter:
             (grad_output, forward_output, received_bags),
         )
         set_node_argument(backward, "grad_output", routed_grad)
-
-    def _route_group_backward(
-        self,
-        gm: fx.GraphModule,
-        forward: fx.Node,
-        group: _CompiledGroup,
-        bucketize_permute: fx.Node,
-        reverse_indices: fx.Node,
-        receive_recat: fx.Node,
-        received_lengths: fx.Node,
-        cpu_splits: fx.Node,
-    ) -> None:
-        backward, grad_output = self._tbe_backward_and_gradient(gm, forward)
-        packed_grad, _ = _inline_before(
-            gm,
-            backward,
-            partial(
-                route_row_wise_gradients_grouped,
-                group_name=self.group_name,
-                world_size=self.world_size,
-                use_index_dedup=self.use_index_dedup,
-            ),
-            (
-                grad_output,
-                bucketize_permute,
-                reverse_indices,
-                receive_recat,
-                received_lengths,
-                cpu_splits,
-            ),
-        )
-        set_node_argument(backward, "grad_output", packed_grad)

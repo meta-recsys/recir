@@ -354,11 +354,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         pipeline=PipelineConfig.none(),
         embedding_plan=plan,
         use_legacy_compile=args.legacy,
-        tbe_sparse_config=(
-            TBESparseConfig(use_separate_process_group=False, forward_root_fqn="")
-            if args.tbe
-            else None
-        ),
+        tbe_sparse_config=TBESparseConfig() if args.tbe else None,
     )
     trace_batch = batches[0].to(device)
     runner = (

@@ -51,6 +51,7 @@ from unittest import mock
 import torch
 from recir.lowering.lowering_utils import create_subgraph_module, segment_and_lower
 from recir.lowering.partial_lower import (
+    _compile_fx_with_fresh_shape_env,
     _prune_control_deps_to_frontier,
     _shape_env_for_subgraph,
     _StreamSyncOrderingGraphPass,
@@ -277,6 +278,18 @@ class SegmentAndLowerAttributesTest(unittest.TestCase):
             lowered(torch.ones(2))
 
         self.assertEqual(seen, [False])
+
+    def test_parent_size_remains_symbolic_at_subgraph_boundary(self) -> None:
+        graph = torch.fx.Graph()
+        rows = graph.placeholder("rows")
+        rows.meta["val"] = ShapeEnv().create_unbacked_symint()
+        graph.output((rows,))
+        gm = torch.fx.GraphModule({}, graph)
+        with mock.patch("torch._inductor.compile_fx.compile_fx") as compile_fx:
+            _compile_fx_with_fresh_shape_env(gm, (130,))
+        (size,) = compile_fx.call_args.args[1]
+        self.assertIsInstance(size, torch.SymInt)
+        self.assertIsNone(size.node.maybe_as_int())
 
     def test_shape_env_accepts_metadata_from_multiple_fake_modes(self) -> None:
         graph = torch.fx.Graph()

@@ -275,6 +275,29 @@ class SparseEmbeddingBagGraphContractTest(unittest.TestCase):
             embedding_plan=embedding_plan,
         )
 
+    def test_eval_bag_sizes_are_independent_of_table_shape(self) -> None:
+        graph, weight, indices, offsets, grad = self._graph_inputs()
+        graph.erase_node(grad)
+        pooled = graph.call_function(
+            torch.ops.aten._embedding_bag.default,
+            args=(weight, indices, offsets, False, 0, False, None, True, -1),
+        )
+        graph.output(graph.call_function(operator.getitem, args=(pooled, 0)))
+        gm = fx.GraphModule(nn.Module(), graph)
+        SparseEmbeddingTransform(
+            embedding_param_fqns={"emb.weight"},
+            mesh=_mock_mesh(world_size=1),
+            forward_only=True,
+        ).finalize_compiled_graph(gm)
+
+        table = weight.meta["val"]
+        for ids, bounds in [([1, 2], [0, 1, 2]), ([4, 5, 6, 7], [0, 2, 2, 4])]:
+            values, starts = torch.tensor(ids), torch.tensor(bounds)
+            expected = nn.functional.embedding_bag(
+                values, table, starts, mode="sum", include_last_offset=True
+            )
+            torch.testing.assert_close(gm(table, values, starts), expected)
+
     def test_table_wise_requires_pre_shard_module(self) -> None:
         plan = EmbeddingShardingPlan(
             sharding_map={"emb.weight": EmbeddingShardingType.TABLE_WISE},

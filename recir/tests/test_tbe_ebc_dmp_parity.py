@@ -275,3 +275,8 @@ class EbcDmpParityTwoGpuTest(_EbcDmpParityTest):
     @with_comms
     def test_weighted_training_matches_dmp(self) -> None:
         self._run_training(weighted=True, data_type=DataType.FP32)
+
+    @skip_if_lt_x_gpu(2)
+    @with_comms
+    def test_fp16_tables_match_dmp(self) -> None:
+        self._run_training(weighted=False, data_type=DataType.FP16)
