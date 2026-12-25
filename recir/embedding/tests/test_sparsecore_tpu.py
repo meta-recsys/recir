@@ -41,6 +41,7 @@ from recir.embedding.backend import (
     TablePlan,
     TableSharding,
 )
+from recir.embedding.sparsecore_break import _expect_gradients
 from recir.embedding.sparsecore_rowwise import SparseCoreRowwiseTables
 from recir.embedding.tpu import (
     TPUEmbeddingBackend,
@@ -62,7 +63,7 @@ from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.optim.warmup import WarmupPolicy, WarmupStage
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
-_LR, _EPS, _D, _CHIPS = 0.05, 0.001, 4, 8
+_LR, _EPS, _WD, _D, _CHIPS = 0.05, 0.001, 1e-8, 4, 8
 _KEYS = ["f0", "f1", "f2"]
 _SEQ = {"f0": 3, "f1": 2, "f2": 1}
 _SPARSECORE_PLAN = TablePlan(
@@ -454,7 +455,9 @@ class SparseCoreInGraphTest(unittest.TestCase):
                 model,
                 tables,
                 # pyrefly: ignore[bad-argument-type]
-                SimpleNamespace(lr=_LR, eps=_EPS, lr_warmup_schedule=schedule),
+                SimpleNamespace(
+                    lr=_LR, eps=_EPS, weight_decay=_WD, lr_warmup_schedule=schedule
+                ),
                 torch.device("cpu"),
                 _CHIPS,
             )
@@ -471,6 +474,11 @@ class SparseCoreInGraphTest(unittest.TestCase):
         _, _, init_kwargs = self._setup_all_on_sparsecore(None, grad_scale=0.5)
 
         self.assertEqual(0.5, init_kwargs["grad_scale"])
+
+    def test_sparsecore_trains_with_the_sparse_weight_decay(self) -> None:
+        _, _, init_kwargs = self._setup_all_on_sparsecore(None)
+
+        self.assertEqual(_WD, init_kwargs["weight_decay"])
 
     def test_sparsecore_lr_follows_the_warmup_from_the_restored_iteration(
         self,
@@ -659,3 +667,36 @@ class PrefetchLookupsTest(unittest.TestCase):
                 lambda *_: {},
             )
         )
+
+
+def _break_graph(prefix: str, outputs: int, grads: List[int]) -> torch.fx.GraphModule:
+    """A graph with break ``prefix``'s output markers and the backward markers
+    of ``grads``."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    for i in range(outputs):
+        graph.call_function(
+            torch.ops.recir.mark_boundary.default, args=(x, f"{prefix}::output::{i}")
+        )
+    for i in grads:
+        graph.call_function(
+            torch.ops.recir.mark_boundary.default, args=(x, f"{prefix}::bwd::{i}")
+        )
+    graph.output(x)
+    return torch.fx.GraphModule(nn.Module(), graph)
+
+
+class ExpectGradientsTest(unittest.TestCase):
+    def test_expects_the_outputs_with_a_backward_and_names_the_rest(self) -> None:
+        sparsecore = mock.Mock()
+        with self.assertLogs("recir.embedding.sparsecore_break", "WARNING") as logs:
+            _expect_gradients(
+                _break_graph("sc", 3, [2, 0]), "sc", sparsecore, ["a", "b", "c"]
+            )
+        sparsecore.expect_gradients.assert_called_once_with([0, 2])
+        self.assertIn("['b']", logs.output[0])
+
+    def test_a_graph_without_the_backward_keeps_the_expectation(self) -> None:
+        sparsecore = mock.Mock()
+        _expect_gradients(_break_graph("sc", 2, []), "sc", sparsecore, ["a", "b"])
+        sparsecore.expect_gradients.assert_not_called()

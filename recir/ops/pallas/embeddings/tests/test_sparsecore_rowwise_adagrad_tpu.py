@@ -4,9 +4,10 @@
 # LICENSE file in the root directory of this source tree.
 
 """The SparseCore row-wise Adagrad kernel on a window of the table (``table_rows``)
-updates the same rows as on the whole table, bit for bit; and a row's update, FP16
+updates the same rows as on the whole table, bit for bit; a row's update, FP16
 rounding included, does not depend on the other rows of the call (an update split
-into two calls gives the same table). Needs a SparseCore: skips elsewhere."""
+into two calls gives the same table); and its L2 weight decay matches FBGEMM's
+update. Needs a SparseCore: skips elsewhere."""
 
 import unittest
 
@@ -85,3 +86,68 @@ class SplitAdagradTest(unittest.TestCase):
         self.assertGreater(np.unique(rows[rows >= 0]).size, 16 * 64)
         np.testing.assert_array_equal(np.asarray(split[0]), np.asarray(whole[0]))
         np.testing.assert_array_equal(np.asarray(split[1]), np.asarray(whole[1]))
+
+
+def _reference_adagrad(
+    rows: np.ndarray,
+    grads: np.ndarray,
+    table: np.ndarray,
+    momentum: np.ndarray,
+    lr: float,
+    eps: float,
+    wd: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """FBGEMM EXACT_ROWWISE_ADAGRAD with L2 weight decay, in float64; a row whose
+    summed gradient is all zero keeps its weights and momentum."""
+    table, momentum = table.astype(np.float64), momentum.astype(np.float64)
+    for r in np.unique(rows[rows >= 0]):
+        g = grads[rows == r].astype(np.float64).sum(0)
+        if not g.any():
+            continue
+        g = g + wd * table[r]
+        momentum[r] += np.mean(g * g)
+        table[r] -= lr * g / (np.sqrt(momentum[r]) + eps)
+    return table, momentum
+
+
+@unittest.skipUnless(jax.default_backend() == "tpu", "needs a TPU with SparseCores")
+class WeightDecayAdagradTest(unittest.TestCase):
+    def test_weight_decay_matches_the_reference(self) -> None:
+        rng = np.random.default_rng(2)
+        rows_in_table, n, dim = 4096, 2048, 256
+        rows = rng.integers(0, rows_in_table // 2, size=n).astype(np.int32)
+        rows[rng.random(n) < 0.1] = -1
+        grads = (rng.standard_normal((n, dim)) * 0.03).astype(np.float32)
+        # Rows whose summed gradient is exactly zero: one all-zero entry, and a
+        # pair of entries that cancel.
+        rows[:3] = [rows_in_table - 1, rows_in_table - 2, rows_in_table - 2]
+        grads[0] = 0
+        grads[2] = -grads[1]
+        table = (rng.standard_normal((rows_in_table, dim)) * 0.05).astype(np.float32)
+        momentum = rng.random(rows_in_table).astype(np.float32) * 0.01
+        lr, eps = 0.05, 1e-4
+
+        for wd in (0.0, 1e-8, 1e-2):
+            with self.subTest(wd=wd):
+                got_table, got_momentum = jax.jit(
+                    lambda r, g, t, m, wd=wd: rowwise_adagrad_update(
+                        r, g, t, m, jnp.float32(lr), eps, weight_decay=wd
+                    )
+                )(rows, grads, table, momentum)
+                want_table, want_momentum = _reference_adagrad(
+                    rows, grads, table, momentum, lr, eps, wd
+                )
+
+                np.testing.assert_allclose(
+                    np.asarray(got_momentum), want_momentum, rtol=1e-6, atol=1e-12
+                )
+                np.testing.assert_allclose(
+                    np.asarray(got_table), want_table, rtol=1e-5, atol=1e-7
+                )
+                untouched = [rows_in_table - 1, rows_in_table - 2]
+                np.testing.assert_array_equal(
+                    np.asarray(got_table)[untouched], table[untouched]
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got_momentum)[untouched], momentum[untouched]
+                )
