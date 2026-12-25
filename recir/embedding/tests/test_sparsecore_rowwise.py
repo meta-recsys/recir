@@ -11,6 +11,7 @@ import os
 import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
@@ -510,6 +511,100 @@ class SendToOwnersTest(unittest.TestCase):
             np.testing.assert_array_equal(ragged.reshape(padded.shape), padded)
 
 
+@dataclass(frozen=True)
+class _StackedSpec:
+    suggested_coo_buffer_size_per_device: int = 0
+
+
+class TableLimitsTest(unittest.TestCase):
+    """The max ids per partition each stack's TableSpec and buffer get, with and
+    without RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE."""
+
+    _ENV = "RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE"
+
+    def _specs(self, env: Dict[str, str]) -> Dict[str, Tuple[int, int, int]]:
+        """stack -> (max ids, max unique ids, buffer size) for 2 hosts of 4
+        devices; table "big" (two sub-tables) has 96 ids per host, "small" 16."""
+        tables = [
+            SparseCoreTable("big", 100, 4, ("a", "b"), 0.1),
+            SparseCoreTable("small", 100, 4, ("c",), 0.1),
+        ]
+        sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
+        sc._limits, sc._stack_limits = (8192, 2048), {}
+        sc._world, sc._local_devices, sc._num_sc = 8, 4, _NUM_SC
+        sc._tables = {t.name: t for t in tables}
+        sc._feature_table = {f: t.name for t in tables for f in t.feature_names}
+        sc._subs = {
+            "big": [
+                _SubTable("big@0", "big", 0, 50),
+                _SubTable("big@1", "big", 50, 50),
+            ],
+            "small": [_SubTable("small@0", "small", 0, 100)],
+        }
+
+        def stack_tables(specs: Any, table_names: Any, **kwargs: Any) -> None:
+            for spec in specs.values():
+                if spec.table_spec.name in table_names:
+                    spec.table_spec.setting_in_stack = True
+                    spec.table_spec.stacked_table_spec = _StackedSpec()
+
+        def ceiling(max_ids: int, world: int, num_sc: int) -> int:
+            return 1 << 30
+
+        sc._jte_spec = SimpleNamespace(
+            TableSpec=lambda **kw: SimpleNamespace(setting_in_stack=None, **kw),
+            FeatureSpec=lambda **kw: SimpleNamespace(**kw),
+            SGDOptimizerSpec=lambda **kw: None,
+        )
+        sc._jte_stacking = SimpleNamespace(stack_tables=stack_tables)
+        sc._jte_embedding = SimpleNamespace(
+            pybind_input_preprocessing=SimpleNamespace(
+                compute_theoretical_max_coo_buffer_size=ceiling
+            )
+        )
+        with mock.patch.dict(os.environ, env):
+            if not env:
+                os.environ.pop(self._ENV, None)
+            specs = sc._feature_specs({"a": 64, "b": 128, "c": 32}, {})
+        out: Dict[str, Tuple[int, int, int]] = {}
+        for spec in specs.values():
+            ts = spec.table_spec
+            out[ts.name] = (
+                ts.max_ids_per_partition,
+                ts.max_unique_ids_per_partition,
+                ts.stacked_table_spec.suggested_coo_buffer_size_per_device,
+            )
+        return out
+
+    def test_unset_keeps_the_global_limits(self) -> None:
+        # The buffer is the global limit's floor, 8192 per SparseCore.
+        self.assertEqual(
+            {s: (8192, 2048, 8192 * _NUM_SC) for s in ("big@0", "big@1", "small@0")},
+            self._specs({}),
+        )
+
+    def test_set_caps_each_table_by_its_per_host_ids_and_the_overrides(self) -> None:
+        # Per host: big 4 x (64 + 128) / 8 = 96 ids, small 4 x 32 / 8 = 16; plus
+        # the 8-id padding. "small=8" lowers small further. The buffers drop
+        # from the global floor to the stack's needed size (ids per device plus
+        # 8 per SparseCore partition).
+        for value, small in (("", 24), ("small=8", 8)):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    {
+                        "big@0": (104, 104, 288),
+                        "big@1": (104, 104, 288),
+                        "small@0": (small, small, 272),
+                    },
+                    self._specs({self._ENV: value}),
+                )
+
+    def test_rejects_a_malformed_entry(self) -> None:
+        for value in ("small", "small=x", "small=-1", "small=0", "small=8,other=1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self._specs({self._ENV: value})
+
+
 class _Variables(NamedTuple):
     table: Any
 
@@ -913,6 +1008,7 @@ class PrefetchTest(unittest.TestCase):
     def setUp(self) -> None:
         sc = SparseCoreRowwiseTables.__new__(SparseCoreRowwiseTables)
         sc._local_devices, sc._num_sc, sc._limits = 2, _NUM_SC, (8, 8)
+        sc._stack_limits = {}
         sc._exchange_fill, sc._lookups = 0.0, 0
         sc._prefetcher, sc._prefetched, sc._prefetch_end = None, [], None
         sc._prefetch_lock = threading.Lock()
