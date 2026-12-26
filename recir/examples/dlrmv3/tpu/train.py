@@ -219,7 +219,7 @@ def _trace_scope(
 
     @contextlib.contextmanager
     def scope() -> Iterator[None]:
-        with attention(), recir_jagged_ops():
+        with attention(), recir_jagged_ops(positions=jagged_ops == "recir"):
             yield
 
     return scope
