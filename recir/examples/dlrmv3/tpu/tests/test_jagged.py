@@ -8,16 +8,25 @@ import unittest
 from typing import Any
 
 import generative_recommenders.ops.jagged_tensors as gr_jagged_tensors
+import jax.numpy as jnp
+import numpy as np
 import torch
 from generative_recommenders.common import HammerKernel, set_dev_mode
 from generative_recommenders.ops.pytorch.pt_jagged_tensors import (
     pytorch_concat_2D_jagged,
     pytorch_split_2D_jagged,
 )
+from generative_recommenders.ops.pytorch.pt_position import (
+    pytorch_add_timestamp_positional_embeddings,
+)
 from recir.examples.dlrmv3.common.config import DLRMv3TrainConfig
 from recir.examples.dlrmv3.common.data import make_dataset, TokenBudgetCollate
 from recir.examples.dlrmv3.common.model import DlrmV3TrainModule
 from recir.examples.dlrmv3.tpu.jagged import (
+    _padded_rows_jax,
+    _position_indices_jax,
+    _register_position_op,
+    add_timestamp_positional_embeddings,
     concat_2D_jagged,
     recir_jagged_ops,
     split_2D_jagged,
@@ -59,6 +68,85 @@ class OpsTest(unittest.TestCase):
             torch.testing.assert_close(got, want)
 
 
+def _position_inputs() -> dict[str, Any]:
+    torch.manual_seed(0)
+    lengths = torch.tensor([6, 0, 9, 1, 4])
+    num_targets = torch.tensor([2, 0, 3, 1, 0])
+    offsets = _offsets(lengths.tolist())
+    n = int(lengths.sum())
+    return {
+        "seq_embeddings": torch.randn(n, 8, requires_grad=True),
+        "seq_offsets": offsets,
+        "pos_embeddings": torch.randn(12, 8, requires_grad=True),
+        "ts_embeddings": torch.randn(20, 8, requires_grad=True),
+        "timestamps": torch.randint(0, 50_000, (n,)),
+        "max_seq_len": 9,
+        "max_contextual_seq_len": 1,
+        "seq_lengths": lengths,
+        "num_targets": num_targets,
+        "interleave_targets": False,
+        "time_bucket_fn": "sqrt",
+    }
+
+
+class PositionTest(unittest.TestCase):
+    def test_matches_gr(self) -> None:
+        _register_position_op()
+        # Without num_targets GR's padded positions index its table out of
+        # range, so only the targets form is compared.
+        for time_bucket_fn in ("sqrt", "log"):
+            inputs = _position_inputs()
+            inputs["time_bucket_fn"] = time_bucket_fn
+            tensors = [
+                inputs[k] for k in ("seq_embeddings", "pos_embeddings", "ts_embeddings")
+            ]
+            got = add_timestamp_positional_embeddings(**inputs)
+            got_grads = torch.autograd.grad(got.square().sum(), tensors)
+            want = pytorch_add_timestamp_positional_embeddings(**inputs)
+            want_grads = torch.autograd.grad(want.square().sum(), tensors)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            for g, w in zip(got_grads, want_grads):
+                torch.testing.assert_close(g, w, rtol=0, atol=0)
+
+    def test_lowering_matches_eager(self) -> None:
+        _register_position_op()
+        inputs = _position_inputs()
+        offsets, num_targets, timestamps = (
+            inputs["seq_offsets"],
+            inputs["num_targets"],
+            inputs["timestamps"],
+        )
+        for log_buckets in (False, True):
+            want = torch.ops.dlrmv3.position_indices(
+                offsets, num_targets, timestamps, 1, 12, 7, log_buckets
+            )
+            got = _position_indices_jax(
+                jnp.asarray(offsets.numpy()),
+                jnp.asarray(num_targets.numpy()),
+                jnp.asarray(timestamps.numpy()),
+                1,
+                12,
+                7,
+                log_buckets,
+            )
+            for g, w in zip(got, want):
+                np.testing.assert_array_equal(np.asarray(g), w.numpy())
+
+
+class PaddedRowsTest(unittest.TestCase):
+    def test_lowering_matches_eager(self) -> None:
+        _register_position_op()
+        torch.manual_seed(0)
+        lengths = [3, 0, 5, 2]
+        values = torch.randn(sum(lengths), 4)
+        offsets = _offsets(lengths)
+        want = torch.ops.dlrmv3.padded_rows(values, offsets, 6)
+        got = _padded_rows_jax(
+            jnp.asarray(values.numpy()), jnp.asarray(offsets.numpy()), 6
+        )
+        np.testing.assert_array_equal(np.asarray(got), want.numpy())
+
+
 class ModelTest(unittest.TestCase):
     def test_step_matches_gr(self) -> None:
         torch.manual_seed(0)
@@ -95,14 +183,15 @@ class ModelTest(unittest.TestCase):
             }
             return loss.detach(), grads
 
-        with recir_jagged_ops():
+        with recir_jagged_ops(positions=True):
             graph = make_fx(lambda *xs: module(*xs)[0].sum())(*batch.flat())
         targets = [n.target for n in graph.graph.nodes]
         self.assertGreater(targets.count(torch.ops.recir.concat_2d_jagged.default), 0)
         self.assertGreater(targets.count(torch.ops.recir.split_2d_jagged.default), 0)
+        self.assertGreater(targets.count(torch.ops.dlrmv3.position_indices.default), 0)
 
         want_loss, want_grads = step()
-        with recir_jagged_ops():
+        with recir_jagged_ops(positions=True):
             got_loss, got_grads = step()
         self.assertIs(
             gr_jagged_tensors.pytorch_concat_2D_jagged, pytorch_concat_2D_jagged

@@ -122,6 +122,26 @@ class FeatureLayout:
         return totals
 
 
+class _PerKeyKJT(KeyedJaggedTensor):
+    """A KJT whose keyed access returns each key's own values and lengths, not
+    slices of the concatenated ones. Traced on TPU, slicing a key out of the
+    concatenation of batch-sharded per-key arrays makes GSPMD gather the whole
+    concatenation on every device (four 100 MB all-reduces per DLRMv3 step)."""
+
+    def __init__(
+        self,
+        *args: Any,
+        per_key: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._per_key = per_key
+
+    def __getitem__(self, key: str) -> JaggedTensor:
+        values, lengths = self._per_key[key]
+        return JaggedTensor(values=values, lengths=lengths)
+
+
 class DlrmV3TrainModule(nn.Module):
     """``forward(uih_seq, uih_lengths, ctx, cand, cand_weight)``
     ``-> (losses[num_tasks], {"prediction", "label", "weight"})``.
@@ -160,21 +180,22 @@ class DlrmV3TrainModule(nn.Module):
     @staticmethod
     def _kjt(
         keys: List[str],
-        values: torch.Tensor,
-        lengths: torch.Tensor,
-        length_per_key: List[int],
+        values: List[torch.Tensor],
+        lengths: List[torch.Tensor],
     ) -> KeyedJaggedTensor:
         # Both per-key lists are given: torchrec otherwise derives offsets from
         # a lengths tensor (.tolist()) when it detects a compile/trace context.
+        length_per_key = [int(v.shape[0]) for v in values]
         offset_per_key = [0]
         for n in length_per_key:
             offset_per_key.append(offset_per_key[-1] + n)
-        return KeyedJaggedTensor(
+        return _PerKeyKJT(
             keys=keys,
-            values=values,
-            lengths=lengths,
+            values=torch.cat(values),
+            lengths=torch.cat(lengths),
             length_per_key=length_per_key,
             offset_per_key=offset_per_key,
+            per_key=dict(zip(keys, zip(values, lengths))),
         )
 
     def _kjts(
@@ -190,7 +211,6 @@ class DlrmV3TrainModule(nn.Module):
         # Python ints (the batch layout is fixed): the per-key sizes must stay
         # valid when a region transform re-traces the embedding lookup alone.
         rows = int(uih_lengths.shape[0])
-        tokens = int(uih_seq.shape[0])
         # TPU Mosaic cannot vectorize sharded int64 count tensors; sequence
         # lengths are bounded by the static batch geometry and fit in int32.
         uih_lengths = uih_lengths.to(torch.int32)
@@ -198,34 +218,21 @@ class DlrmV3TrainModule(nn.Module):
         def full(n: int) -> torch.Tensor:
             return uih_lengths.new_full((rows,), n)
 
-        uih_values, uih_lens, uih_per_key = [], [], []
+        uih_values, uih_lens = [], []
         start = 0
         for n in L.contextual_lens:
             uih_values.append(ctx[:, start : start + n].reshape(-1))
             uih_lens.append(full(n))
-            uih_per_key.append(rows * n)
             start += n
         for i in range(len(L.seq_keys)):
             uih_values.append(uih_seq[:, i])
             uih_lens.append(uih_lengths)
-            uih_per_key.append(tokens)
         C = L.num_candidates
-        uih = self._kjt(
-            list(L.contextual_keys + L.seq_keys),
-            torch.cat(uih_values),
-            torch.cat(uih_lens),
-            uih_per_key,
-        )
+        uih = self._kjt(list(L.contextual_keys + L.seq_keys), uih_values, uih_lens)
         candidates = self._kjt(
             list(L.cand_keys),
-            torch.cat(
-                [
-                    cand[:, i * C : (i + 1) * C].reshape(-1)
-                    for i in range(len(L.cand_keys))
-                ]
-            ),
-            torch.cat([full(C) for _ in L.cand_keys]),
-            [rows * C] * len(L.cand_keys),
+            [cand[:, i * C : (i + 1) * C].reshape(-1) for i in range(len(L.cand_keys))],
+            [full(C) for _ in L.cand_keys],
         )
         return uih, candidates
 
