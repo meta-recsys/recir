@@ -347,7 +347,11 @@ class TPUSparseArch(nn.Module):
         return self._table_sharding[table] is not TableSharding.REPLICATED
 
     def init_sparsecore(
-        self, lr: Callable[[], float], eps: float, grad_scale: float
+        self,
+        lr: Callable[[], float],
+        eps: float,
+        grad_scale: float,
+        weight_decay: float,
     ) -> None:
         """Create the SparseCore tables; after any seeding of the host weights."""
         from recir.lowering.xla_lower import _get_global_devices, _gspmd_mesh
@@ -365,6 +369,7 @@ class TPUSparseArch(nn.Module):
             max_ids_per_partition=limit,
             max_unique_ids_per_partition=limit,
             grad_scale=grad_scale,
+            weight_decay=weight_decay,
         )
         self.sparsecore.initialize(
             {
@@ -1283,6 +1288,7 @@ class TPUEmbeddingBackend(EmbeddingBackend):
                 lr=_scheduled_lr(model, sparse_config),
                 eps=sparse_config.eps,
                 grad_scale=self._sparse_grad_scale,
+                weight_decay=sparse_config.weight_decay,
             )
             new_ec.sparse_optimizer_args = (
                 sparse_config,

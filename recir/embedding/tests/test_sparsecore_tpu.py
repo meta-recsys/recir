@@ -62,7 +62,7 @@ from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.optim.warmup import WarmupPolicy, WarmupStage
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
-_LR, _EPS, _D, _CHIPS = 0.05, 0.001, 4, 8
+_LR, _EPS, _WD, _D, _CHIPS = 0.05, 0.001, 1e-8, 4, 8
 _KEYS = ["f0", "f1", "f2"]
 _SEQ = {"f0": 3, "f1": 2, "f2": 1}
 _SPARSECORE_PLAN = TablePlan(
@@ -454,7 +454,9 @@ class SparseCoreInGraphTest(unittest.TestCase):
                 model,
                 tables,
                 # pyrefly: ignore[bad-argument-type]
-                SimpleNamespace(lr=_LR, eps=_EPS, lr_warmup_schedule=schedule),
+                SimpleNamespace(
+                    lr=_LR, eps=_EPS, weight_decay=_WD, lr_warmup_schedule=schedule
+                ),
                 torch.device("cpu"),
                 _CHIPS,
             )
@@ -471,6 +473,11 @@ class SparseCoreInGraphTest(unittest.TestCase):
         _, _, init_kwargs = self._setup_all_on_sparsecore(None, grad_scale=0.5)
 
         self.assertEqual(0.5, init_kwargs["grad_scale"])
+
+    def test_sparsecore_trains_with_the_sparse_weight_decay(self) -> None:
+        _, _, init_kwargs = self._setup_all_on_sparsecore(None)
+
+        self.assertEqual(_WD, init_kwargs["weight_decay"])
 
     def test_sparsecore_lr_follows_the_warmup_from_the_restored_iteration(
         self,

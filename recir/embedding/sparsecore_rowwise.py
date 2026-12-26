@@ -308,6 +308,25 @@ def _preproc_lookahead() -> int:
     return max(1, int(os.environ.get("RECIR_PREPROC_LOOKAHEAD", "1")))
 
 
+def _max_ids_by_table() -> Optional[Dict[str, int]]:
+    """RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE (default unset): when set,
+    every table's max ids per partition drops to its per-host id count, and each
+    ``table=limit`` entry (comma-separated; may be empty) lowers that table
+    further. None when unset."""
+    value = os.environ.get("RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE")
+    if value is None:
+        return None
+    limits: Dict[str, int] = {}
+    for entry in filter(None, value.split(",")):
+        table, sep, limit = entry.partition("=")
+        if not sep or not limit.isdigit() or int(limit) < 1:
+            raise ValueError(
+                f"Invalid RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE entry: {entry!r}"
+            )
+        limits[table] = int(limit)
+    return limits
+
+
 def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
 
@@ -914,6 +933,9 @@ class SparseCoreRowwiseTables:
             input limits.
         grad_scale: multiplies the gradients before the update, as the tpu
             backend's sparse optimizer's ``grad_scale`` does.
+        weight_decay: row-wise Adagrad's L2 weight decay, on the rows with a
+            nonzero gradient (FBGEMM ``EXACT_ROWWISE_ADAGRAD``); recir's ring-shift
+            ``TensorLRRowWiseAdagrad`` decays every row.
     """
 
     def __init__(
@@ -926,6 +948,7 @@ class SparseCoreRowwiseTables:
         max_ids_per_partition: int,
         max_unique_ids_per_partition: int,
         grad_scale: float = 1.0,
+        weight_decay: float = 0.0,
     ) -> None:
         jte_embedding, jte_spec, jte_stacking, jte_utils = _jte()
         self._jte_embedding = jte_embedding
@@ -936,7 +959,11 @@ class SparseCoreRowwiseTables:
         self._eps = eps
         self._lr = lr
         self._grad_scale = grad_scale
+        self._weight_decay = weight_decay
         self._limits = (max_ids_per_partition, max_unique_ids_per_partition)
+        # Per stack, with RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE (see
+        # `_table_limits`); stacks not in it use `_limits`.
+        self._stack_limits: Dict[str, Tuple[int, int]] = {}
         self._exchange_fill: float = 0.0
         self._num_sc: int = jte_utils.num_sparsecores_per_device()
         self._world: int = mesh.size
@@ -1083,10 +1110,29 @@ class SparseCoreRowwiseTables:
     def feature_names(self) -> List[str]:
         return list(self._feature_table)
 
+    def _table_limits(
+        self, table: str, ids_per_host: int, overrides: Dict[str, int]
+    ) -> Tuple[int, int]:
+        """The table's (max ids, max unique ids) per partition under
+        RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE.
+
+        A partition never receives more ids in a step than one host's input holds
+        for the table (plus the 8-id segment padding), so that bound cannot
+        overflow; ``overrides[table]`` lowers a table's limits further. The
+        SparseCore lookup buffers are sized by these limits.
+        """
+        ids = min(
+            self._limits[0],
+            overrides.get(table, self._limits[0]),
+            _round_up(ids_per_host + 8, 8),
+        )
+        return ids, min(self._limits[1], ids)
+
     def _table_spec(
         self, sub: _SubTable, initializer: Any, rows: Optional[int] = None
     ) -> Any:
         t = self._tables[sub.table]
+        limits = self._stack_limits.get(sub.stack, self._limits)
         return self._jte_spec.TableSpec(
             vocabulary_size=rows or sub.rows,
             embedding_dim=t.embedding_dim,
@@ -1094,8 +1140,8 @@ class SparseCoreRowwiseTables:
             optimizer=self._jte_spec.SGDOptimizerSpec(learning_rate=1.0),
             combiner="sum",
             name=sub.stack,
-            max_ids_per_partition=self._limits[0],
-            max_unique_ids_per_partition=self._limits[1],
+            max_ids_per_partition=limits[0],
+            max_unique_ids_per_partition=limits[1],
         )
 
     def _feature_specs(
@@ -1114,6 +1160,22 @@ class SparseCoreRowwiseTables:
         for f, n in global_sizes.items():
             t = self._feature_table[f]
             per_device[t] = per_device.get(t, 0) + n // self._world
+        overrides = _max_ids_by_table()
+        if overrides is not None:
+            unknown = sorted(set(overrides) - set(self._tables))
+            if unknown:
+                raise ValueError(
+                    f"RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE names no SparseCore table: {unknown}"
+                )
+            self._stack_limits = {
+                sub.stack: self._table_limits(
+                    sub.table,
+                    per_device.get(sub.table, 0) * self._local_devices,
+                    overrides,
+                )
+                for subs in self._subs.values()
+                for sub in subs
+            }
         table_specs = {
             sub.stack: self._table_spec(
                 sub,
@@ -1145,15 +1207,15 @@ class SparseCoreRowwiseTables:
             )
         # stack_tables does not carry the buffer size over from the TableSpec. The
         # SparseCore kernel needs at least max_ids_per_partition per SparseCore.
-        floor = _round_up(self._limits[0], 8) * self._num_sc
-        ceiling = self._jte_embedding.pybind_input_preprocessing.compute_theoretical_max_coo_buffer_size(
-            self._limits[0], self._world, self._num_sc
-        )
+        compute_ceiling = self._jte_embedding.pybind_input_preprocessing.compute_theoretical_max_coo_buffer_size
         for subs in self._subs.values():
             for sub in subs:
                 ts = table_specs[sub.stack]
                 if ts.setting_in_stack is None:
                     continue
+                max_ids = self._stack_limits.get(sub.stack, self._limits)[0]
+                floor = _round_up(max_ids, 8) * self._num_sc
+                ceiling = compute_ceiling(max_ids, self._world, self._num_sc)
                 needed = per_device.get(sub.table, 0) + 8 * num_scs * self._num_sc
                 ts.stacked_table_spec = dataclasses.replace(
                     ts.stacked_table_spec,
@@ -1889,6 +1951,7 @@ class SparseCoreRowwiseTables:
                 self._eps,
                 rounding_key,
                 table_rows=table_rows,
+                weight_decay=self._weight_decay,
             )
 
         fp16_stacks = {
@@ -2152,7 +2215,7 @@ class SparseCoreRowwiseTables:
         if self._lookups <= 3 or self._lookups % 100 == 0:
             stats = inputs.stats
             logger.info(
-                "[sparsecore] lookup %d: max ids / unique ids per partition %s (limit %d); max exchange fill %.3f",
+                "[sparsecore] lookup %d: max ids / unique ids per partition %s (limit %s); max exchange fill %.3f",
                 self._lookups,
                 {
                     stack: (
@@ -2161,7 +2224,8 @@ class SparseCoreRowwiseTables:
                     )
                     for stack in stats.max_ids_per_partition
                 },
-                self._limits[0],
+                {s: limits[0] for s, limits in self._stack_limits.items()}
+                or self._limits[0],
                 self._exchange_fill,
             )
         self._step_inputs = (sizes, inputs.exchange)
