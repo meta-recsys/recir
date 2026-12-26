@@ -234,6 +234,20 @@ def _collect_markers_by_name(gm: fx.GraphModule, marker_name: str) -> List[fx.No
     return out
 
 
+def backward_indices(gm: fx.GraphModule, prefix: str) -> List[int]:
+    """The output indices of break ``prefix`` whose ``::bwd::<idx>`` markers are
+    in ``gm``: the outputs the loss gives a gradient."""
+    bwd = f"{prefix}::bwd::"
+    return sorted(
+        int(node.args[1][len(bwd) :])
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+        and node.target is torch.ops.recir.mark_boundary.default
+        and isinstance(node.args[1], str)
+        and node.args[1].startswith(bwd)
+    )
+
+
 def _collect_marker_groups(
     gm: fx.GraphModule, marker_prefix: str
 ) -> Tuple[List[fx.Node], List[fx.Node]]:
@@ -274,7 +288,8 @@ def _replace_input_markers(gm: fx.GraphModule, marker_prefix: str) -> List[fx.No
     """Strip and return ``{prefix}::input::<idx>`` markers, ordered by idx.
 
     The returned nodes are the *upstream* nodes (i.e. ``marker.args[0]``)
-    after the marker itself has been removed from the graph.
+    after the marker itself has been removed from the graph, one per idx: a
+    region transform that recomputes the marked forward copies its markers.
     """
     inputs: List[Tuple[int, fx.Node, fx.Node]] = []
     for node in list(gm.graph.nodes):
@@ -297,12 +312,15 @@ def _replace_input_markers(gm: fx.GraphModule, marker_prefix: str) -> List[fx.No
         inputs.append((idx, node, node.args[0]))
 
     inputs.sort(key=lambda t: t[0])
-    upstream: List[fx.Node] = []
-    for _idx, marker, src in inputs:
+    upstream: Dict[int, fx.Node] = {}
+    for idx, marker, src in inputs:
+        if upstream.setdefault(idx, src) is not src:
+            raise ValueError(
+                f"{marker_prefix}::input::{idx} marks both {upstream[idx]} and {src}"
+            )
         marker.replace_all_uses_with(src)
         gm.graph.erase_node(marker)
-        upstream.append(src)
-    return upstream
+    return list(upstream.values())
 
 
 def install_graph_break_dispatch(  # noqa: C901

@@ -203,6 +203,36 @@ class TestOverride(unittest.TestCase):
         self.assertEqual([(early, 5), (None, 9)], seen)
         self.assertTrue(torch.equal(result, torch.full((3,), 8.0)))
 
+    def test_copies_of_an_input_marker_are_one_dispatch_input(self):
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("x"), graph.placeholder("y")
+        x.meta["val"], y.meta["val"] = torch.ones(3), torch.ones(3)
+
+        def mark(value, name):
+            node = graph.call_function(
+                torch.ops.recir.mark_boundary.default, args=(value, name)
+            )
+            node.meta["val"] = torch.ones(3)
+            return node
+
+        # A recomputed forward marks each input a second time.
+        marks = [mark(x, "d::input::0"), mark(y, "d::input::1")]
+        marks += [mark(x, "d::input::0"), mark(y, "d::input::1")]
+        both = graph.call_function(operator.add, (marks[0], marks[3]))
+        graph.output((mark(both, "d::output::0"),))
+        gm = torch.fx.GraphModule({}, graph)
+        install_graph_break_dispatch(
+            gm,
+            "d",
+            lambda a, b: (a - b,),
+            num_state_tensors=0,
+            register_backward=False,
+        )
+
+        (result,) = gm(torch.full((3,), 5.0), torch.full((3,), 2.0))
+
+        self.assertTrue(torch.equal(result, torch.full((3,), 3.0)))
+
     def test_install_without_backward_removes_backward_markers(self):
         graph = torch.fx.Graph()
         x = graph.placeholder("x")

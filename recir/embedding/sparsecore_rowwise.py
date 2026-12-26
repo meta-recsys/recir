@@ -260,6 +260,64 @@ class _HostInputs:
     stats: Any
 
 
+@dataclass(frozen=True)
+class _Bags:
+    """A pooled feature's bags on device: each position's bag (``count`` for
+    none) and, for a weighted feature, its weight."""
+
+    count: int  # bags per device
+    index: jax.Array
+    weights: Optional[jax.Array]
+
+
+def _pooling(bags: Mapping[str, _Bags]) -> Tuple[Tuple[str, int, bool], ...]:
+    """The program key's part for the pooled features: (feature, bags per
+    device, weighted)."""
+    return tuple(sorted((f, b.count, b.weights is not None) for f, b in bags.items()))
+
+
+def _bag_index(lengths: np.ndarray, local: int, positions: int) -> np.ndarray:
+    """Each position's bag on its device ([local * positions]), from every bag's
+    length in local-device order (the same number of bags per device); a
+    position past its device's bags gets the bag count."""
+    if lengths.size % local:
+        raise ValueError(f"{lengths.size} bags do not split over {local} devices")
+    per_device = lengths.reshape(local, -1).astype(np.int64)
+    count = per_device.shape[1]
+    out = np.full((local, positions), count, np.int32)
+    for d in range(local):
+        index = np.repeat(np.arange(count, dtype=np.int32), per_device[d])
+        if index.size > positions:
+            raise ValueError(
+                f"device {d}'s bags hold {index.size} ids, more than its "
+                f"{positions} positions"
+            )
+        out[d, : index.size] = index
+    return out.reshape(-1)
+
+
+def _pool_rows(
+    rows: jax.Array, bag: jax.Array, weight: Optional[jax.Array], count: int
+) -> jax.Array:
+    """``rows`` times their weights, summed in f32 into ``count`` bags by each
+    row's (nondecreasing) ``bag``; a row of bag ``count`` is dropped."""
+    rows = rows.astype(jnp.float32)
+    if weight is not None:
+        rows = rows * weight[:, None]
+    return jax.ops.segment_sum(
+        rows, bag, num_segments=count + 1, indices_are_sorted=True
+    )[:count]
+
+
+def _fan_out(grad: jax.Array, bag: jax.Array, weight: Optional[jax.Array]) -> jax.Array:
+    """`_pool_rows`' backward: each row's gradient from its bag's ``grad``."""
+    zero = jnp.zeros((1, grad.shape[1]), grad.dtype)
+    rows = _take_rows(jnp.concatenate([grad, zero]), bag)
+    if weight is None:
+        return rows
+    return (rows.astype(jnp.float32) * weight[:, None]).astype(grad.dtype)
+
+
 def _same_arrays(a: Dict[str, np.ndarray], b: Dict[str, np.ndarray]) -> bool:
     """Whether ``a`` and ``b`` view the same memory, feature by feature."""
     return a.keys() == b.keys() and all(
@@ -306,6 +364,25 @@ def _preproc_lookahead() -> int:
     point this module at an example.
     """
     return max(1, int(os.environ.get("RECIR_PREPROC_LOOKAHEAD", "1")))
+
+
+def _max_ids_by_table() -> Optional[Dict[str, int]]:
+    """RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE (default unset): when set,
+    every table's max ids per partition drops to its per-host id count, and each
+    ``table=limit`` entry (comma-separated; may be empty) lowers that table
+    further. None when unset."""
+    value = os.environ.get("RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE")
+    if value is None:
+        return None
+    limits: Dict[str, int] = {}
+    for entry in filter(None, value.split(",")):
+        table, sep, limit = entry.partition("=")
+        if not sep or not limit.isdigit() or int(limit) < 1:
+            raise ValueError(
+                f"Invalid RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE entry: {entry!r}"
+            )
+        limits[table] = int(limit)
+    return limits
 
 
 def _round_up(x: int, m: int) -> int:
@@ -914,6 +991,9 @@ class SparseCoreRowwiseTables:
             input limits.
         grad_scale: multiplies the gradients before the update, as the tpu
             backend's sparse optimizer's ``grad_scale`` does.
+        weight_decay: row-wise Adagrad's L2 weight decay, on the rows with a
+            nonzero gradient (FBGEMM ``EXACT_ROWWISE_ADAGRAD``); recir's ring-shift
+            ``TensorLRRowWiseAdagrad`` decays every row.
     """
 
     def __init__(
@@ -926,6 +1006,7 @@ class SparseCoreRowwiseTables:
         max_ids_per_partition: int,
         max_unique_ids_per_partition: int,
         grad_scale: float = 1.0,
+        weight_decay: float = 0.0,
     ) -> None:
         jte_embedding, jte_spec, jte_stacking, jte_utils = _jte()
         self._jte_embedding = jte_embedding
@@ -936,7 +1017,11 @@ class SparseCoreRowwiseTables:
         self._eps = eps
         self._lr = lr
         self._grad_scale = grad_scale
+        self._weight_decay = weight_decay
         self._limits = (max_ids_per_partition, max_unique_ids_per_partition)
+        # Per stack, with RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE (see
+        # `_table_limits`); stacks not in it use `_limits`.
+        self._stack_limits: Dict[str, Tuple[int, int]] = {}
         self._exchange_fill: float = 0.0
         self._num_sc: int = jte_utils.num_sparsecores_per_device()
         self._world: int = mesh.size
@@ -954,6 +1039,8 @@ class SparseCoreRowwiseTables:
         for t in tables:
             self._subs[t.name] = _split_table(t, max_rows, self._world, self._num_sc)
         self._programs: Dict[Any, Any] = {}
+        # Per sizes key: `_host_plan`.
+        self._host_plans: Dict[Any, Any] = {}
         # Per program key: its backward's sort and exchange as one function.
         self._merged_bwd: Dict[Any, Any] = {}
         self._pending: Dict[int, jax.Array] = {}
@@ -1083,10 +1170,29 @@ class SparseCoreRowwiseTables:
     def feature_names(self) -> List[str]:
         return list(self._feature_table)
 
+    def _table_limits(
+        self, table: str, ids_per_host: int, overrides: Dict[str, int]
+    ) -> Tuple[int, int]:
+        """The table's (max ids, max unique ids) per partition under
+        RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE.
+
+        A partition never receives more ids in a step than one host's input holds
+        for the table (plus the 8-id segment padding), so that bound cannot
+        overflow; ``overrides[table]`` lowers a table's limits further. The
+        SparseCore lookup buffers are sized by these limits.
+        """
+        ids = min(
+            self._limits[0],
+            overrides.get(table, self._limits[0]),
+            _round_up(ids_per_host + 8, 8),
+        )
+        return ids, min(self._limits[1], ids)
+
     def _table_spec(
         self, sub: _SubTable, initializer: Any, rows: Optional[int] = None
     ) -> Any:
         t = self._tables[sub.table]
+        limits = self._stack_limits.get(sub.stack, self._limits)
         return self._jte_spec.TableSpec(
             vocabulary_size=rows or sub.rows,
             embedding_dim=t.embedding_dim,
@@ -1094,8 +1200,8 @@ class SparseCoreRowwiseTables:
             optimizer=self._jte_spec.SGDOptimizerSpec(learning_rate=1.0),
             combiner="sum",
             name=sub.stack,
-            max_ids_per_partition=self._limits[0],
-            max_unique_ids_per_partition=self._limits[1],
+            max_ids_per_partition=limits[0],
+            max_unique_ids_per_partition=limits[1],
         )
 
     def _feature_specs(
@@ -1114,6 +1220,22 @@ class SparseCoreRowwiseTables:
         for f, n in global_sizes.items():
             t = self._feature_table[f]
             per_device[t] = per_device.get(t, 0) + n // self._world
+        overrides = _max_ids_by_table()
+        if overrides is not None:
+            unknown = sorted(set(overrides) - set(self._tables))
+            if unknown:
+                raise ValueError(
+                    f"RECIR_SPARSECORE_MAX_IDS_PER_PARTITION_BY_TABLE names no SparseCore table: {unknown}"
+                )
+            self._stack_limits = {
+                sub.stack: self._table_limits(
+                    sub.table,
+                    per_device.get(sub.table, 0) * self._local_devices,
+                    overrides,
+                )
+                for subs in self._subs.values()
+                for sub in subs
+            }
         table_specs = {
             sub.stack: self._table_spec(
                 sub,
@@ -1145,15 +1267,15 @@ class SparseCoreRowwiseTables:
             )
         # stack_tables does not carry the buffer size over from the TableSpec. The
         # SparseCore kernel needs at least max_ids_per_partition per SparseCore.
-        floor = _round_up(self._limits[0], 8) * self._num_sc
-        ceiling = self._jte_embedding.pybind_input_preprocessing.compute_theoretical_max_coo_buffer_size(
-            self._limits[0], self._world, self._num_sc
-        )
+        compute_ceiling = self._jte_embedding.pybind_input_preprocessing.compute_theoretical_max_coo_buffer_size
         for subs in self._subs.values():
             for sub in subs:
                 ts = table_specs[sub.stack]
                 if ts.setting_in_stack is None:
                     continue
+                max_ids = self._stack_limits.get(sub.stack, self._limits)[0]
+                floor = _round_up(max_ids, 8) * self._num_sc
+                ceiling = compute_ceiling(max_ids, self._world, self._num_sc)
                 needed = per_device.get(sub.table, 0) + 8 * num_scs * self._num_sc
                 ts.stacked_table_spec = dataclasses.replace(
                     ts.stacked_table_spec,
@@ -1354,7 +1476,7 @@ class SparseCoreRowwiseTables:
         owners' windows on the io thread (`_uvm_plan`). ``ids``: the step's host
         ids, which its lookup checks."""
         self._uvm_req_ids[step] = ids
-        caps = self._program(sizes)[3][1]
+        caps = self._host_plan(sizes)[1][1]
         stacks = tuple(self._uvm_stacks)
         key = tuple(caps[s] for s in stacks)
         request = self._uvm_requests.get(key)
@@ -1667,17 +1789,80 @@ class SparseCoreRowwiseTables:
                 out_shardings=fmt,
             )(ev, jnp.asarray(phys, jnp.int32), jnp.asarray(values))
 
-    def _program(self, sizes: Dict[str, Tuple[int, int]]) -> Any:
+    def _program(
+        self,
+        sizes: Dict[str, Tuple[int, int]],
+        pooling: Tuple[Tuple[str, int, bool], ...] = (),
+    ) -> Any:
         with self._program_lock:
-            return self._build_program(sizes)
+            return self._build_program(sizes, pooling)
 
-    def _build_program(self, sizes: Dict[str, Tuple[int, int]]) -> Any:  # noqa: C901
-        """``sizes``: per feature, (positions, positions padded to JTE's per-device multiple)."""
+    def _host_plan(self, sizes: Dict[str, Tuple[int, int]]) -> Any:
+        """(specs, (stack features, exchange caps, layout)) of ``sizes``'
+        programs, whatever their pooling: what the host inputs need."""
         key = tuple(sorted(sizes.items()))
+        plan = self._host_plans.get(key)
+        if plan is not None:
+            return plan
+        with self._program_lock:
+            if key not in self._host_plans:
+                self._host_plans[key] = self._build_host_plan(sizes)
+            return self._host_plans[key]
+
+    def _build_host_plan(self, sizes: Dict[str, Tuple[int, int]]) -> Any:
+        world, num_sc = self._world, self._num_sc
+        global_sizes = {f: padded * world for f, (_, padded) in sizes.items()}
+        specs = self._feature_specs(global_sizes, {})
+        layout = {}
+        for s in specs.values():
+            ts = s.table_spec
+            layout[ts.name] = (
+                ts.stacked_table_spec.stack_vocab_size // (world * num_sc),
+                ts.setting_in_stack.shard_rotation,
+                ts.setting_in_stack.row_offset_in_shard,
+            )
+        sub_of = {f: [s for s in specs if s.startswith(f + "@")] for f in sizes}
+        stack_features = {
+            stack: [
+                f
+                for f, subs in sub_of.items()
+                if any(specs[s].table_spec.name == stack for s in subs)
+            ]
+            for stack in sorted(self.ev_w)
+        }
+        # Unique rows a device sends one owner; a device's rows spread evenly
+        # over owners, so twice the mean (every position unique) leaves room for
+        # skew. RECIR_SPARSECORE_EXCHANGE_CAP_SCALE shrinks it toward the logged
+        # max exchange fill; the host refuses a step that would overflow.
+        scale = float(os.environ.get("RECIR_SPARSECORE_EXCHANGE_CAP_SCALE", "1"))
+        caps = {
+            stack: _round_up(
+                int(
+                    scale
+                    * (
+                        2 * sum(sizes[f][1] for f in stack_features[stack]) // world
+                        + 1024
+                    )
+                ),
+                128,
+            )
+            for stack in stack_features
+        }
+        return specs, (stack_features, caps, layout)
+
+    def _build_program(  # noqa: C901
+        self,
+        sizes: Dict[str, Tuple[int, int]],
+        pooling: Tuple[Tuple[str, int, bool], ...],
+    ) -> Any:
+        """``sizes``: per feature, (positions, positions padded to JTE's
+        per-device multiple); ``pooling``: the pooled features (`_pooling`)."""
+        key = (tuple(sorted(sizes.items())), pooling)
         if key in self._programs:
             return self._programs[key]
         global_sizes = {f: padded * self._world for f, (_, padded) in sizes.items()}
-        specs = self._feature_specs(global_sizes, {})
+        specs, plan = self._host_plan(sizes)
+        stack_features, caps, layout = plan
         # The lookup reads window stacks from their HBM windows.
         lookup_specs = (
             self._feature_specs(global_sizes, {}, window=True)
@@ -1695,16 +1880,9 @@ class SparseCoreRowwiseTables:
         sub_of = {f: [s for s in specs if s.startswith(f + "@")] for f in sizes}
         sums = _summable_stacks(lookup_specs, sub_of)
         logger.info("[sparsecore] stacks summed before unstacking: %s", sums)
-        layout = {}
-        for s in specs.values():
-            ts = s.table_spec
-            layout[ts.name] = (
-                ts.stacked_table_spec.stack_vocab_size // (world * num_sc),
-                ts.setting_in_stack.shard_rotation,
-                ts.setting_in_stack.row_offset_in_shard,
-            )
 
         fused_unstack = os.environ.get("RECIR_SPARSECORE_FUSED_UNSTACK", "0") == "1"
+        bag_counts = {f: count for f, count, _ in pooling}
         bf16_features = frozenset(self._bf16_features)
 
         def out_dtype(f: str) -> Any:
@@ -1751,9 +1929,24 @@ class SparseCoreRowwiseTables:
             return out
 
         def expand_local(
-            unique: Dict[str, jax.Array], slots: Dict[str, jax.Array]
+            unique: Dict[str, jax.Array],
+            slots: Dict[str, jax.Array],
+            bags: Dict[str, jax.Array],
+            weights: Dict[str, jax.Array],
         ) -> Dict[str, jax.Array]:
-            return {f: _take_rows(u, slots[f]) for f, u in unique.items()}
+            return {
+                f: (
+                    _pool_rows(
+                        _take_rows(u, slots[f]),
+                        bags[f],
+                        weights.get(f),
+                        bag_counts[f],
+                    ).astype(u.dtype)
+                    if f in bag_counts
+                    else _take_rows(u, slots[f])
+                )
+                for f, u in unique.items()
+            }
 
         batch = P(axis)
         lookup_unique = jax.jit(
@@ -1770,7 +1963,7 @@ class SparseCoreRowwiseTables:
             jax.shard_map(
                 expand_local,
                 mesh=mesh,
-                in_specs=(batch, batch),
+                in_specs=(batch, batch, batch, batch),
                 out_specs=batch,
                 check_vma=False,
             ),
@@ -1790,9 +1983,12 @@ class SparseCoreRowwiseTables:
             csr: Any,
             ev_w: Any,
             slots: Dict[str, jax.Array],
+            bags: Dict[str, jax.Array],
+            weights: Dict[str, jax.Array],
             replies: Optional[Dict[str, jax.Array]] = None,
         ) -> Dict[str, jax.Array]:
-            """``replies``: each window stack's install reply."""
+            """``bags`` / ``weights``: the pooled features' (`_Bags`);
+            ``replies``: each window stack's install reply."""
             if replies:
                 m = csr.sparse_dense_matmul_input
                 ids = remap({s: m.lhs_embedding_ids[s] for s in replies}, replies)
@@ -1801,34 +1997,7 @@ class SparseCoreRowwiseTables:
                         lhs_embedding_ids={**m.lhs_embedding_ids, **ids}
                     )
                 )
-            return expand(lookup_unique(csr, ev_w), slots)
-
-        stack_features = {
-            stack: [
-                f
-                for f, subs in sub_of.items()
-                if any(specs[s].table_spec.name == stack for s in subs)
-            ]
-            for stack in stacks
-        }
-        # Unique rows a device sends one owner; a device's rows spread evenly
-        # over owners, so twice the mean (every position unique) leaves room for
-        # skew. RECIR_SPARSECORE_EXCHANGE_CAP_SCALE shrinks it toward the logged
-        # max exchange fill; the host refuses a step that would overflow.
-        scale = float(os.environ.get("RECIR_SPARSECORE_EXCHANGE_CAP_SCALE", "1"))
-        caps = {
-            stack: _round_up(
-                int(
-                    scale
-                    * (
-                        2 * sum(sizes[f][1] for f in stack_features[stack]) // world
-                        + 1024
-                    )
-                ),
-                128,
-            )
-            for stack in stacks
-        }
+            return expand(lookup_unique(csr, ev_w), slots, bags, weights)
 
         # The transfer is bf16 when the ring-shift exchange is (the baseline's
         # setting); rows are summed before it and accumulated after it in f32.
@@ -1889,6 +2058,7 @@ class SparseCoreRowwiseTables:
                 self._eps,
                 rounding_key,
                 table_rows=table_rows,
+                weight_decay=self._weight_decay,
             )
 
         fp16_stacks = {
@@ -1908,13 +2078,21 @@ class SparseCoreRowwiseTables:
                 grads_of[group[1]] = group[0]
 
         def sort_local(
-            grads: Dict[str, jax.Array], dest: Dict[str, jax.Array]
+            grads: Dict[str, jax.Array],
+            dest: Dict[str, jax.Array],
+            bags: Dict[str, jax.Array],
+            weights: Dict[str, jax.Array],
         ) -> Tuple[Dict[str, jax.Array], Dict[str, jax.Array]]:
             """Each stack's position gradients and send-buffer slots, ordered by
             slot. A sorted scatter-add takes half the time of an unsorted one, and
             the stable sort keeps the order in which rows sharing a slot are summed.
             The sub-tables of one table see the same positions, so with
-            RECIR_SORTED_SEGMENT_SUM=1 a pair of them is sorted once (`_sort_pair`)."""
+            RECIR_SORTED_SEGMENT_SUM=1 a pair of them is sorted once (`_sort_pair`).
+            A pooled feature's bag gradients first fan out to its positions."""
+            grads = {
+                f: _fan_out(g, bags[f], weights.get(f)) if f in bag_counts else g
+                for f, g in grads.items()
+            }
             sorted_grads, sorted_dest = {}, {}
             for features, group in groups.items():
                 splits = np.cumsum([grads[f].shape[0] for f in features])[:-1]
@@ -1996,7 +2174,7 @@ class SparseCoreRowwiseTables:
             jax.shard_map(
                 sort_local,
                 mesh=mesh,
-                in_specs=(batch, batch),
+                in_specs=(batch, batch, batch, batch),
                 out_specs=batch,
                 check_vma=False,
             )
@@ -2016,24 +2194,26 @@ class SparseCoreRowwiseTables:
         def bwd(
             grads: Dict[str, jax.Array],
             dest: Dict[str, jax.Array],
+            bags: Dict[str, jax.Array],
+            weights: Dict[str, jax.Array],
             *rest: Any,
             replies: Optional[Dict[str, jax.Array]] = None,
         ) -> Any:
             """``replies``: each window stack's install reply."""
-            return exchange(*sort(grads, dest), *rest, replies or {})
+            return exchange(*sort(grads, dest, bags, weights), *rest, replies or {})
 
         # The sort and the exchange as one function, for `overlap_companion`:
         # libtpu still offloads the sort's gathers next to the exchange's
         # SparseCore kernels (it does not next to a lookup).
         self._merged_bwd[key] = jax.shard_map(
-            lambda g, d, *r: exchange_local(*sort_local(g, d), *r),
+            lambda g, d, b, w, *r: exchange_local(*sort_local(g, d, b, w), *r),
             mesh=mesh,
-            in_specs=(batch, batch, batch, P(), P(), batch, batch, batch),
+            in_specs=(batch,) * 5 + (P(), P(), batch, batch, batch),
             out_specs=batch,
             check_vma=False,
         )
 
-        self._programs[key] = (specs, fwd, bwd, (stack_features, caps, layout))
+        self._programs[key] = (specs, fwd, bwd, plan)
         return self._programs[key]
 
     def _global(self, local: np.ndarray) -> jax.Array:
@@ -2063,12 +2243,12 @@ class SparseCoreRowwiseTables:
         its steps come in order.
         """
         sizes = self._sizes(host_ids)
-        program = self._programs.get(tuple(sorted(sizes.items())))
-        if program is None:
-            if not self._uvm_stacks:
-                return
-            program = self._program(sizes)
-        specs, _, _, exchange = program
+        if (
+            tuple(sorted(sizes.items())) not in self._host_plans
+            and not self._uvm_stacks
+        ):
+            return
+        specs, exchange = self._host_plan(sizes)
         with self._prefetch_lock:
             if self._prefetcher is None:
                 self._prefetcher = ThreadPoolExecutor(
@@ -2133,16 +2313,25 @@ class SparseCoreRowwiseTables:
                 ]
         return future.result(), step
 
-    def lookup(self, host_ids: Dict[str, np.ndarray]) -> List[jax.Array]:
+    def lookup(
+        self,
+        host_ids: Dict[str, np.ndarray],
+        bags: Optional[Dict[str, np.ndarray]] = None,
+        weights: Optional[Dict[str, np.ndarray]] = None,
+    ) -> List[jax.Array]:
         """Forward. ``host_ids``: this host's ids per feature, flat in local-device order.
 
         Returns one batch-sharded [global positions, D] activation per feature, in
-        ``host_ids`` order, and keeps what the backward needs.
+        ``host_ids`` order, and keeps what the backward needs. A feature in
+        ``bags`` (each bag's length, flat in local-device order, as many bags per
+        device) is pooled instead: [global bags, D] sums of its positions' rows,
+        each times its ``weights`` entry (flat as ``host_ids``) where given.
         """
         if not self.ev_w:
             raise RuntimeError("SparseCoreRowwiseTables.initialize() must run first")
         sizes = self._sizes(host_ids)
-        specs, fwd, _, exchange = self._program(sizes)
+        pooled = self._bags(sizes, bags or {}, weights or {})
+        specs, fwd, _, exchange = self._program(sizes, _pooling(pooled))
         inputs, producer_step = self._take_prefetched(host_ids)
         if inputs is None:
             inputs = self._host_inputs(host_ids, sizes, specs, exchange)
@@ -2152,7 +2341,7 @@ class SparseCoreRowwiseTables:
         if self._lookups <= 3 or self._lookups % 100 == 0:
             stats = inputs.stats
             logger.info(
-                "[sparsecore] lookup %d: max ids / unique ids per partition %s (limit %d); max exchange fill %.3f",
+                "[sparsecore] lookup %d: max ids / unique ids per partition %s (limit %s); max exchange fill %.3f",
                 self._lookups,
                 {
                     stack: (
@@ -2161,19 +2350,54 @@ class SparseCoreRowwiseTables:
                     )
                     for stack in stats.max_ids_per_partition
                 },
-                self._limits[0],
+                {s: limits[0] for s, limits in self._stack_limits.items()}
+                or self._limits[0],
                 self._exchange_fill,
             )
-        self._step_inputs = (sizes, inputs.exchange)
+        self._step_inputs = (sizes, inputs.exchange, pooled)
         self._pending = {}
         self._overlap_done = False
+        index = {f: b.index for f, b in pooled.items()}
+        weight = {f: b.weights for f, b in pooled.items() if b.weights is not None}
         if not self._uvm_stacks:
-            acts = fwd(inputs.csr, self.ev_w, inputs.slots)
+            acts = fwd(inputs.csr, self.ev_w, inputs.slots, index, weight)
             return [acts[f] for f in host_ids]
         replies = self._uvm_before_lookup(inputs, sizes, host_ids)
-        acts = fwd(inputs.csr, self.ev_w, inputs.slots, replies)
+        acts = fwd(inputs.csr, self.ev_w, inputs.slots, index, weight, replies)
         self._uvm_after_lookup()
         return [acts[f] for f in host_ids]
+
+    def _bags(
+        self,
+        sizes: Dict[str, Tuple[int, int]],
+        bags: Dict[str, np.ndarray],
+        weights: Dict[str, np.ndarray],
+    ) -> Dict[str, _Bags]:
+        if not set(weights) <= set(bags):
+            raise ValueError(
+                f"weights for unpooled features {set(weights) - set(bags)}"
+            )
+        out = {}
+        for f, lengths in bags.items():
+            index = _bag_index(lengths, self._local_devices, sizes[f][0])
+            weight = weights.get(f)
+            out[f] = _Bags(
+                count=lengths.size // self._local_devices,
+                index=self._global(index),
+                weights=(
+                    None
+                    if weight is None
+                    else self._global(weight.astype(np.float32, copy=False))
+                ),
+            )
+        return out
+
+    def _out_rows(
+        self, f: str, sizes: Dict[str, Tuple[int, int]], pooled: Dict[str, _Bags]
+    ) -> int:
+        """Rows of feature ``f``'s global activation (and gradient)."""
+        per_device = pooled[f].count if f in pooled else sizes[f][0]
+        return per_device * self._world
 
     def _feature_subs(
         self, host_ids: Dict[str, np.ndarray]
@@ -2336,7 +2560,7 @@ class SparseCoreRowwiseTables:
         expected gradient gets zeros, as in `_apply`."""
         if self._step_inputs is None or self._overlap_done:
             return None
-        sizes, exchange_future = self._step_inputs
+        sizes, exchange_future, pooled = self._step_inputs
         expected = (
             self._expected if self._expected is not None else set(range(len(sizes)))
         )
@@ -2352,11 +2576,14 @@ class SparseCoreRowwiseTables:
             return None
         exchange = exchange_future.result()
         self._exchange_fill = max(self._exchange_fill, exchange.fill)
-        key = tuple(sorted(sizes.items()))
-        merged = self._merged_bwd[key]
+        merged = self._merged_bwd[(tuple(sorted(sizes.items())), _pooling(pooled))]
         shapes = [
-            (f, n * self._world, self._tables[self._feature_table[f]].embedding_dim)
-            for f, (n, _) in sizes.items()
+            (
+                f,
+                self._out_rows(f, sizes, pooled),
+                self._tables[self._feature_table[f]].embedding_dim,
+            )
+            for f in sizes
         ]
 
         def update(grads: Tuple[Any, ...], *args: Any) -> Any:
@@ -2372,10 +2599,18 @@ class SparseCoreRowwiseTables:
         self._rounding_counter = (self._rounding_counter + 1) % (2**31)
         replies = self._uvm_replies if self._uvm_stacks else {}
         return companion_lib.Companion(
-            key=("sparsecore-backward", id(self), key, grad_indices),
+            key=(
+                "sparsecore-backward",
+                id(self),
+                tuple(sorted(sizes.items())),
+                _pooling(pooled),
+                grad_indices,
+            ),
             fn=update,
             args=(
                 exchange.dest,
+                {f: b.index for f, b in pooled.items()},
+                {f: b.weights for f, b in pooled.items() if b.weights is not None},
                 exchange.send_rows,
                 lr,
                 counter,
@@ -2383,21 +2618,21 @@ class SparseCoreRowwiseTables:
                 self.momentum,
                 replies or {},
             ),
-            donate=(4, 5),
+            donate=(6, 7),
             out_shardings=_keep_formats((self.ev_w, self.momentum)),
             on_result=self._overlap_ran,
         )
 
     def _apply(self, pending: Dict[int, Any]) -> None:
-        sizes, exchange_future = self._step_inputs
+        sizes, exchange_future, pooled = self._step_inputs
         exchange = exchange_future.result()
         self._exchange_fill = max(self._exchange_fill, exchange.fill)
         grads = {}
-        for i, (f, (n, _)) in enumerate(sizes.items()):
+        for i, f in enumerate(sizes):
             grad = pending.get(i)
             if grad is None:
                 shape = (
-                    n * self._world,
+                    self._out_rows(f, sizes, pooled),
                     self._tables[self._feature_table[f]].embedding_dim,
                 )
                 grad = self._zero_grads.get(shape)
@@ -2423,7 +2658,7 @@ class SparseCoreRowwiseTables:
                 sorted({str(getattr(g, "sharding", None)) for g in pending.values()}),
             )
             self._logged_grad_type = True
-        _, _, bwd, _ = self._program(sizes)
+        _, _, bwd, _ = self._program(sizes, _pooling(pooled))
         # Host scalars: made with jnp, each would be a program on the default
         # device, queued behind the step, whose output the exchange on every other
         # device would wait for.
@@ -2433,6 +2668,8 @@ class SparseCoreRowwiseTables:
         self.ev_w, self.momentum = bwd(
             grads,
             exchange.dest,
+            {f: b.index for f, b in pooled.items()},
+            {f: b.weights for f, b in pooled.items() if b.weights is not None},
             exchange.send_rows,
             lr,
             counter,

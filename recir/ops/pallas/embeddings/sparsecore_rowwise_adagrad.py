@@ -6,10 +6,14 @@
 """Row-wise Adagrad on SparseCore, applied in place to a table's rows.
 
 For gradient rows that may repeat, the kernel sums each row's gradients and
-applies FBGEMM ``EXACT_ROWWISE_ADAGRAD`` (weight decay 0):
+applies FBGEMM ``EXACT_ROWWISE_ADAGRAD`` with L2 weight decay ``wd``:
 
+    g[r] += wd * w[r]
     momentum[r] += mean(g[r] ** 2)
     w[r] -= lr * g[r] / (sqrt(momentum[r]) + eps)
+
+With ``wd`` > 0, a row whose summed gradient is all zero (e.g. the padding id's)
+is left unchanged instead of decayed.
 
 It reads and writes the table in whatever layout it arrives in, so it can run
 directly on JAX TPU Embedding's SparseCore-layout tables.
@@ -102,6 +106,7 @@ def rowwise_adagrad_update(
     eps: float,
     rounding_key: jax.Array | None = None,
     table_rows: jax.Array | None = None,
+    weight_decay: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Row-wise Adagrad for gradient rows that may repeat; returns (emb, momentum).
 
@@ -136,6 +141,7 @@ def rowwise_adagrad_update(
             else rounding_key.astype(jnp.int32),
             eps,
             rounding_key is not None,
+            weight_decay,
         )
 
 
@@ -181,7 +187,7 @@ def _row_runs(
     return unique_rows, unique_table_rows, positions, run % 16, run_offsets
 
 
-@functools.partial(jax.jit, static_argnames=["eps", "round_fp16"])
+@functools.partial(jax.jit, static_argnames=["eps", "round_fp16", "weight_decay"])
 def _batched_rowwise_adagrad_update(  # noqa: C901
     unique_rows: jax.Array,
     unique_table_rows: jax.Array,
@@ -195,6 +201,7 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
     rounding_key: jax.Array,
     eps: float,
     round_fp16: bool,
+    weight_decay: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Row-wise Adagrad on SparseCore over runs of equal rows, 16 runs per subcore iteration.
 
@@ -374,6 +381,20 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                                     k, pl.ds(c, L)
                                 ].astype(jnp.float32)
 
+                touched = jnp.ones((L,), jnp.bool_)
+                if weight_decay:
+                    absolute = jnp.zeros((L,), jnp.float32)
+                    for j in range(L):
+                        a = jnp.float32(0)
+                        for c in range(0, emb_dim, L):
+                            g = acc_vmem[j, pl.ds(c, L)]
+                            a += jnp.sum(jnp.abs(g))
+                            acc_vmem[j, pl.ds(c, L)] = g + jnp.float32(
+                                weight_decay
+                            ) * emb_vmem[j, pl.ds(c, L)].astype(jnp.float32)
+                        absolute = jnp.where(lanes == j, a, absolute)
+                    # A NaN gradient counts as touched, so it still surfaces.
+                    touched = jnp.logical_not(absolute == 0)
                 sums = jnp.zeros((L,), jnp.float32)
                 for j in range(L):
                     s = jnp.float32(0)
@@ -383,6 +404,9 @@ def _batched_rowwise_adagrad_update(  # noqa: C901
                     sums = jnp.where(lanes == j, s, sums)
                 new_m = momentum_vmem[...] + sums * (1.0 / emb_dim)
                 step = lr_vmem[...] / (new_m * _rsqrt(new_m) + jnp.float32(eps))
+                if weight_decay:
+                    new_m = jnp.where(touched, new_m, momentum_vmem[...])
+                    step = jnp.where(touched, step, 0.0)
                 for j in range(L):
                     step_j = jnp.full(
                         (L,), jnp.sum(jnp.where(lanes == j, step, 0.0)), jnp.float32
