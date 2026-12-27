@@ -110,13 +110,17 @@ def create_subgraph_module(
         subgraph_inp.meta = inp.meta
         node_to_subgraph_node[inp] = subgraph_inp
 
+    # A set, not the list: one list scan per body node is O(body x outputs),
+    # tens of seconds for a train step with ~1e5 nodes and thousands of state
+    # outputs. fx.Node compares by identity, so the answers are the same.
+    output_set = set(outputs)
     for node in body:
         subgraph_node = subgraph.node_copy(
             node, arg_transform=lambda x: node_to_subgraph_node[x]
         )
         # Output placement resolved during compilation is a boundary contract.
         # Share it with the parent node consumed by downstream subgraphs.
-        if node in outputs:
+        if node in output_set:
             subgraph_node.meta = node.meta
         node_to_subgraph_node[node] = subgraph_node
 
